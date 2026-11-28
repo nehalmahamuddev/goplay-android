@@ -35,7 +35,34 @@ class StreamDecryptor {
   static final enc.IV _ivPx =
       enc.IV(Uint8List.fromList(utf8.encode('WTlEvckd2UR41sdk')));
 
-  static const String baseProUrl = 'https://pabbdyzone.shop/';
+  static const String defaultBaseProUrl = 'https://pabbdyzone.shop/';
+  static String _activeBaseProUrl = defaultBaseProUrl;
+
+  /// Active base URL used for `events.txt`, `event_cats.txt`, and `pro/` streams.
+  static String get baseProUrl => _activeBaseProUrl;
+
+  /// Normalizes a domain/base URL to always end with a single `/`.
+  static String normalizeBaseUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return defaultBaseProUrl;
+    return trimmed.endsWith('/') ? trimmed : '$trimmed/';
+  }
+
+  /// Updates the active base URL in-memory and drops stale caches when changed.
+  static bool setBaseProUrl(String newUrl) {
+    final normalized = normalizeBaseUrl(newUrl);
+    if (normalized == _activeBaseProUrl) return false;
+    _activeBaseProUrl = normalized;
+    clearEventsCaches();
+    return true;
+  }
+
+  /// Clears in-memory event and stream caches (e.g., on admin domain swap).
+  static void clearEventsCaches() {
+    _lastRawEventsData = '';
+    _cachedLiveEvents = [];
+    _streamCache.clear();
+  }
 
   static void _init() {
     if (_initialized) return;
@@ -164,7 +191,7 @@ class StreamDecryptor {
   }
 
   // ── In-Memory Caches for Instant (0ms) Response ───────────────────
-  static final Map<String, ({DateTime cachedAt, List<Channel> channels})> _streamCache = {};
+  static final Map<String, ({DateTime cachedAt, String rawPayload, List<Channel> channels})> _streamCache = {};
   static String _lastRawEventsData = '';
   static List<SportEvent> _cachedLiveEvents = [];
 
@@ -178,42 +205,64 @@ class StreamDecryptor {
     return null;
   }
 
-  /// Fetches the raw encrypted file from `pabbdyzone.shop/{linksPath}`,
+  /// Fetches the raw encrypted file from `{baseProUrl}/{linksPath}`,
   /// decrypts it on the fly, and returns parsed [Channel] objects.
-  /// Includes an in-memory 3-minute TTL cache for 0ms instant stream launching.
+  ///
+  /// When [forceRefresh] is `true`, performs raw-payload diffing so unchanged
+  /// stream files cost 0ms CPU while channel updates propagate immediately.
   static Future<List<Channel>> fetchAndDecryptStreams({
     required String linksPath,
     required String eventId,
     String? eventTitle,
     String? logo,
+    String? customBaseUrl,
+    bool forceRefresh = false,
   }) async {
     if (linksPath.isEmpty) return const [];
 
     final cacheKey = '$linksPath::$eventId';
     final cached = _streamCache[cacheKey];
-    if (cached != null && DateTime.now().difference(cached.cachedAt).inSeconds < 180) {
+    if (!forceRefresh &&
+        cached != null &&
+        DateTime.now().difference(cached.cachedAt).inSeconds < 180) {
       return cached.channels;
     }
 
+    final resolvedBase = normalizeBaseUrl(customBaseUrl ?? _activeBaseProUrl);
+    final timestamp = DateTime.now().millisecondsSinceEpoch;
     final fullUrl = linksPath.startsWith('http')
         ? linksPath
-        : '${baseProUrl.replaceAll(RegExp(r'/+$'), '')}/${linksPath.replaceAll(RegExp(r'^/+'), '')}';
+        : '${resolvedBase.replaceAll(RegExp(r'/+$'), '')}/${linksPath.replaceAll(RegExp(r'^/+'), '')}?_t=$timestamp';
 
     try {
       final dio = Dio(BaseOptions(
         connectTimeout: const Duration(seconds: 10),
         receiveTimeout: const Duration(seconds: 10),
-        headers: {'User-Agent': 'Dalvik/2.1.0'},
+        headers: {
+          'User-Agent': 'Dalvik/2.1.0',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'Pragma': 'no-cache',
+        },
       ));
 
       final response = await dio.get<String>(fullUrl);
       final raw = response.data?.trim() ?? '';
-      if (raw.isEmpty) return const [];
+      if (raw.isEmpty) return cached?.channels ?? const [];
+
+      // Fast 0ms path if stream payload is identical to cached raw string
+      if (cached != null && raw == cached.rawPayload && cached.channels.isNotEmpty) {
+        _streamCache[cacheKey] = (
+          cachedAt: DateTime.now(),
+          rawPayload: raw,
+          channels: cached.channels,
+        );
+        return cached.channels;
+      }
 
       final decrypted = decryptAuto(raw);
       final dynamic decoded = json.decode(decrypted);
 
-      if (decoded is! List) return const [];
+      if (decoded is! List) return cached?.channels ?? const [];
 
       final channels = <Channel>[];
       for (int i = 0; i < decoded.length; i++) {
@@ -255,7 +304,11 @@ class StreamDecryptor {
       }
 
       if (channels.isNotEmpty) {
-        _streamCache[cacheKey] = (cachedAt: DateTime.now(), channels: channels);
+        _streamCache[cacheKey] = (
+          cachedAt: DateTime.now(),
+          rawPayload: raw,
+          channels: channels,
+        );
       }
       return channels;
     } catch (_) {
@@ -305,17 +358,14 @@ class StreamDecryptor {
     }
   }
 
-  /// Fetches raw encrypted `events.txt` directly from `https://pabbdyzone.shop/events.txt`,
-  /// decrypts it using Tier-1 AES-128-CBC / substitution cipher, and maps to [SportEvent] objects.
-  ///
-  /// Performance Optimizations:
-  /// - Runs decryption and 200+ JSON decodes in a background isolate (`compute`), ensuring 0 UI jank.
-  /// - Compares raw payload before decryption: identical data returns cached events in 0ms.
-  static Future<List<SportEvent>> fetchLiveEvents({
+  /// Fetches raw encrypted `events.txt` from the active [baseProUrl] (or [customBaseUrl]),
+  /// decrypts it in a background isolate, and returns `{events, changed, succeeded}`.
+  static Future<({List<SportEvent> events, bool changed, bool succeeded})>
+      fetchLiveEventsWithResult({
     String? customBaseUrl,
     bool forceRefresh = false,
   }) async {
-    final baseUrl = customBaseUrl ?? baseProUrl;
+    final baseUrl = normalizeBaseUrl(customBaseUrl ?? _activeBaseProUrl);
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
 
@@ -333,27 +383,61 @@ class StreamDecryptor {
 
       final response = await dio.get<String>(url);
       final raw = response.data?.trim() ?? '';
-      if (raw.isEmpty) return List<SportEvent>.from(_cachedLiveEvents);
+      if (raw.isEmpty) {
+        return (
+          events: List<SportEvent>.from(_cachedLiveEvents),
+          changed: false,
+          succeeded: false,
+        );
+      }
 
       // 1. Fast zero-cost return if backend payload hasn't changed (saves CPU on unchanged polls)
-      // Returns a fresh list shallow-copy so Riverpod detects state update when invalidated
       if (!forceRefresh && raw == _lastRawEventsData && _cachedLiveEvents.isNotEmpty) {
-        return List<SportEvent>.from(_cachedLiveEvents);
+        return (
+          events: List<SportEvent>.from(_cachedLiveEvents),
+          changed: false,
+          succeeded: true,
+        );
       }
 
       // 2. Offload heavy crypto + JSON decodes to background worker isolate
       final parsedEvents = await compute(StreamDecryptor.parseEventsFromRaw, raw);
       if (parsedEvents.isNotEmpty) {
+        final payloadChanged = raw != _lastRawEventsData;
         _lastRawEventsData = raw;
         _cachedLiveEvents = parsedEvents;
+        return (
+          events: List<SportEvent>.from(parsedEvents),
+          changed: payloadChanged,
+          succeeded: true,
+        );
       }
 
-      return parsedEvents.isNotEmpty
-          ? List<SportEvent>.from(parsedEvents)
-          : List<SportEvent>.from(_cachedLiveEvents);
+      return (
+        events: List<SportEvent>.from(_cachedLiveEvents),
+        changed: false,
+        succeeded: false,
+      );
     } catch (e) {
-      return List<SportEvent>.from(_cachedLiveEvents);
+      return (
+        events: List<SportEvent>.from(_cachedLiveEvents),
+        changed: false,
+        succeeded: false,
+      );
     }
+  }
+
+  /// Fetches raw encrypted `events.txt` directly from active [baseProUrl],
+  /// decrypts it using Tier-1 AES-128-CBC / substitution cipher, and maps to [SportEvent] objects.
+  static Future<List<SportEvent>> fetchLiveEvents({
+    String? customBaseUrl,
+    bool forceRefresh = false,
+  }) async {
+    final res = await fetchLiveEventsWithResult(
+      customBaseUrl: customBaseUrl,
+      forceRefresh: forceRefresh,
+    );
+    return res.events;
   }
 
 

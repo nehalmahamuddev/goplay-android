@@ -10,6 +10,7 @@ import '../../models/event.dart';
 import '../../models/hero_banner_item.dart';
 import '../../utils/channel_name.dart';
 import '../category_m3u_service.dart';
+import '../stream_decryptor.dart';
 import 'catalog_store.dart';
 import 'remote_catalog_adapter.dart';
 
@@ -50,6 +51,7 @@ class CatalogRepository {
 
   Future<void>? _activeSync;
   DateTime? _lastCategoryVersionCheckAt;
+  DateTime? _lastEventsDbFallbackCheckAt;
   final Map<(String, String), DateTime> _lastCategorySyncAttemptAt = {};
 
   bool hasAnyLocalChannelData() => _store.hasAnyLocalChannelData();
@@ -60,9 +62,50 @@ class CatalogRepository {
 
   int? getLocalEventsVersion() => _store.getLocalEventsVersion();
 
+  String? getLocalEventsBaseUrl() => _store.getLocalEventsBaseUrl();
+
   int? getLocalUiConfigVersion() => _store.getLocalUiConfigVersion();
 
   Stream<void> watchRemoteCatalogChanges() => _remote.watchAppSettingsChanges();
+
+  Stream<String> watchEventsBaseUrlChanges() =>
+      _remote.watchEventsBaseUrlChanges();
+
+  /// Resolves the active events base URL from local storage first (never hits DB).
+  String getEffectiveEventsBaseUrl() {
+    final local = _store.getLocalEventsBaseUrl();
+    final effective = StreamDecryptor.normalizeBaseUrl(
+      local ?? StreamDecryptor.defaultBaseProUrl,
+    );
+    StreamDecryptor.setBaseProUrl(effective);
+    return effective;
+  }
+
+  /// Applies a remote `events_base_url` if it differs from the locally saved one.
+  /// Returns `true` when the URL actually changed.
+  Future<bool> applyRemoteEventsBaseUrl(String rawUrl) async {
+    final normalized = StreamDecryptor.normalizeBaseUrl(rawUrl);
+    final currentLocal = _store.getLocalEventsBaseUrl();
+    if (currentLocal != null &&
+        StreamDecryptor.normalizeBaseUrl(currentLocal) == normalized) {
+      StreamDecryptor.setBaseProUrl(normalized);
+      return false;
+    }
+    await _store.saveLocalEventsBaseUrl(normalized);
+    StreamDecryptor.setBaseProUrl(normalized);
+    return true;
+  }
+
+  /// Handles an immediate Realtime push when the admin changes `events_base_url`.
+  Future<void> onRemoteEventsBaseUrlChanged(String rawUrl) async {
+    final changed = await applyRemoteEventsBaseUrl(rawUrl);
+    if (changed) {
+      debugPrint(
+        'CatalogRepository: Admin updated events_base_url -> $rawUrl; refreshing events...',
+      );
+      await refreshEventsDirectly(force: true);
+    }
+  }
 
   // ─── Unified Channel & Category Catalog ─────────────────────────────────
 
@@ -362,22 +405,94 @@ class CatalogRepository {
   // ─── Events, Announcements, Hero Banners, UI Config ─────────────────────
 
   Future<Map<String, String>> loadEventCategories() =>
-      _remote.fetchEventCategories();
+      _remote.fetchEventCategories(baseUrl: getEffectiveEventsBaseUrl());
 
   Future<List<SportEvent>> loadEvents() async {
     final localEvents = _store.getLocalEvents();
     if (localEvents.isNotEmpty) return localEvents;
 
+    await refreshEventsDirectly(force: true);
+    return _store.getLocalEvents();
+  }
+
+  /// Refreshes live events directly from the locally saved `events_base_url`
+  /// without querying Supabase DB on every poll.
+  ///
+  /// Only writes to Hive and notifies listeners when events actually changed.
+  /// If fetching fails, preserves cached events and runs a throttled (max 1x / 2 min)
+  /// DB check for `events_base_url` in case Realtime missed an admin domain swap.
+  Future<bool> refreshEventsDirectly({bool force = false}) async {
+    var baseUrl = getEffectiveEventsBaseUrl();
+
     try {
-      final directEvents = await _remote.fetchLiveEvents();
-      if (directEvents.isNotEmpty) {
-        await _store.saveLocalEvents(directEvents);
-        return _store.getLocalEvents();
+      var directEvents = await _remote.fetchLiveEvents(
+        baseUrl: baseUrl,
+        forceRefresh: force,
+      );
+
+      if (directEvents.isEmpty) {
+        final recovered = await _tryRecoverEventsBaseUrlOnError();
+        if (recovered != null) {
+          baseUrl = recovered;
+          directEvents = await _remote.fetchLiveEvents(
+            baseUrl: baseUrl,
+            forceRefresh: true,
+          );
+        }
       }
+
+      if (directEvents.isEmpty) return false;
+
+      final existing = _store.getLocalEvents();
+      if (!force && !_eventsChanged(existing, directEvents)) {
+        return false;
+      }
+
+      await _store.saveLocalEvents(directEvents);
+      _notify({CatalogSection.events});
+      return true;
     } catch (e) {
-      debugPrint('CatalogRepository: live events fallback failed: $e');
+      debugPrint('CatalogRepository: refreshEventsDirectly error: $e');
+      await _tryRecoverEventsBaseUrlOnError();
+      return false;
     }
-    return localEvents;
+  }
+
+  Future<String?> _tryRecoverEventsBaseUrlOnError() async {
+    final now = _now();
+    if (_lastEventsDbFallbackCheckAt != null &&
+        now.difference(_lastEventsDbFallbackCheckAt!) <
+            const Duration(minutes: 2)) {
+      return null;
+    }
+    _lastEventsDbFallbackCheckAt = now;
+
+    try {
+      final remoteUrl = await _remote.getEventsBaseUrl();
+      if (remoteUrl == null || remoteUrl.trim().isEmpty) return null;
+      final changed = await applyRemoteEventsBaseUrl(remoteUrl);
+      return changed ? getEffectiveEventsBaseUrl() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  bool _eventsChanged(List<SportEvent> prev, List<SportEvent> next) {
+    if (prev.length != next.length) return true;
+    for (int i = 0; i < prev.length; i++) {
+      final a = prev[i];
+      final b = next[i];
+      if (a.id != b.id ||
+          a.status != b.status ||
+          a.links != b.links ||
+          a.startTime != b.startTime ||
+          a.endTime != b.endTime ||
+          a.linkNames.length != b.linkNames.length ||
+          a.channels.length != b.channels.length) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<List<Announcement>> loadAnnouncements() async {
@@ -469,6 +584,16 @@ class CatalogRepository {
       final remoteChannelsVer = remoteVersions['channels_version'] as int?;
       final remoteEventsVer = remoteVersions['events_version'] as int?;
       final remoteUiVer = remoteVersions['ui_config_version'] as int?;
+      final remoteEventsBaseUrl = remoteVersions['events_base_url'] as String?;
+
+      var eventsBaseUrlChanged = false;
+      if (remoteEventsBaseUrl != null && remoteEventsBaseUrl.trim().isNotEmpty) {
+        eventsBaseUrlChanged =
+            await applyRemoteEventsBaseUrl(remoteEventsBaseUrl);
+      } else {
+        // Ensure local/default base URL is primed into StreamDecryptor
+        getEffectiveEventsBaseUrl();
+      }
 
       final localChannelsVer = _store.getLocalChannelsVersion();
       final localEventsVer = _store.getLocalEventsVersion();
@@ -519,10 +644,15 @@ class CatalogRepository {
         }
       }
 
-      if (remoteEventsVer != localEventsVer || _store.getLocalEvents().isEmpty) {
+      if (eventsBaseUrlChanged ||
+          remoteEventsVer != localEventsVer ||
+          _store.getLocalEvents().isEmpty) {
         try {
           debugPrint('CatalogRepository: Syncing live events...');
-          final directEvents = await _remote.fetchLiveEvents();
+          final directEvents = await _remote.fetchLiveEvents(
+            baseUrl: getEffectiveEventsBaseUrl(),
+            forceRefresh: eventsBaseUrlChanged,
+          );
           if (directEvents.isNotEmpty) {
             await _store.saveLocalEvents(directEvents);
             if (remoteEventsVer != null) {

@@ -36,6 +36,7 @@ class CacheService implements CatalogStore, PreferencesStore {
   Map<String, CategoryM3uMeta?>? _m3uMetaMemo;
   AppUiConfig? _uiConfigMemo;
   int? _channelsVersionMemo;
+  String? _eventsBaseUrlMemo;
 
   static const String _m3uChannelsPrefix = 'm3u_channels_';
   static const String _m3uMetaPrefix = 'm3u_meta_';
@@ -53,6 +54,7 @@ class CacheService implements CatalogStore, PreferencesStore {
     _m3uMetaMemo = null;
     _uiConfigMemo = null;
     _channelsVersionMemo = null;
+    _eventsBaseUrlMemo = null;
   }
 
   /// Reads a Hive box without throwing when the box failed to open at startup.
@@ -403,6 +405,24 @@ class CacheService implements CatalogStore, PreferencesStore {
   }
 
   @override
+  String? getLocalEventsBaseUrl() {
+    if (_eventsBaseUrlMemo != null) return _eventsBaseUrlMemo;
+    final raw = _boxOrNull(AppConstants.settingsBox)?.get('events_base_url');
+    if (raw is String && raw.trim().isNotEmpty) {
+      return _eventsBaseUrlMemo = raw.trim();
+    }
+    return null;
+  }
+
+  @override
+  Future<void> saveLocalEventsBaseUrl(String baseUrl) async {
+    final trimmed = baseUrl.trim();
+    if (trimmed.isEmpty) return;
+    _eventsBaseUrlMemo = trimmed;
+    await _boxOrNull(AppConstants.settingsBox)?.put('events_base_url', trimmed);
+  }
+
+  @override
   Future<void> clearAllCache() async {
     invalidateMemo();
     _uiConfigMemo = null;
@@ -413,6 +433,7 @@ class CacheService implements CatalogStore, PreferencesStore {
     final settingsBox = _boxOrNull(AppConstants.settingsBox);
     await settingsBox?.delete('channels_version');
     await settingsBox?.delete('events_version');
+    await settingsBox?.delete('events_base_url');
     await settingsBox?.delete('ui_config');
     await settingsBox?.delete('ui_config_json');
     await settingsBox?.delete('ui_config_version');

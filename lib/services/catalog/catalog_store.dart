@@ -77,6 +77,9 @@ abstract interface class CatalogStore {
   int? getLocalEventsVersion();
   Future<void> saveLocalEventsVersion(int version);
 
+  String? getLocalEventsBaseUrl();
+  Future<void> saveLocalEventsBaseUrl(String baseUrl);
+
   bool hasLocalUiConfig();
   AppUiConfig getLocalUiConfig();
   Future<void> saveLocalUiConfig(AppUiConfig config);
@@ -99,6 +102,7 @@ class InMemoryCatalogStore implements CatalogStore {
   final Map<String, CategoryM3uMeta> _m3uMeta = {};
   int? _channelsVersion;
   int? _eventsVersion;
+  String? _eventsBaseUrl;
   AppUiConfig? _uiConfig;
   int? _uiConfigVersion;
 
@@ -205,6 +209,14 @@ class InMemoryCatalogStore implements CatalogStore {
   }
 
   @override
+  String? getLocalEventsBaseUrl() => _eventsBaseUrl;
+
+  @override
+  Future<void> saveLocalEventsBaseUrl(String baseUrl) async {
+    _eventsBaseUrl = baseUrl;
+  }
+
+  @override
   bool hasLocalUiConfig() => _uiConfig != null;
 
   @override
@@ -240,6 +252,7 @@ class InMemoryCatalogStore implements CatalogStore {
     _m3uMeta.clear();
     _channelsVersion = null;
     _eventsVersion = null;
+    _eventsBaseUrl = null;
     _uiConfig = null;
     _uiConfigVersion = null;
   }

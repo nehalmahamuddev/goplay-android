@@ -21,10 +21,27 @@ class SupabaseService {
     try {
       final response = await client
           .from('app_settings')
-          .select('channels_version, events_version, ui_config_version, ui_config')
+          .select('channels_version, events_version, ui_config_version, ui_config, events_base_url')
           .eq('id', 1)
           .maybeSingle();
       return response;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /// Lightweight fetch of just the admin-configured events base URL.
+  Future<String?> getEventsBaseUrl() async {
+    final client = _client;
+    if (client == null) return null;
+    try {
+      final response = await client
+          .from('app_settings')
+          .select('events_base_url')
+          .eq('id', 1)
+          .maybeSingle();
+      final url = response?['events_base_url'] as String?;
+      return url != null && url.trim().isNotEmpty ? url.trim() : null;
     } catch (e) {
       return null;
     }

@@ -10,12 +10,14 @@ import '../providers/app_providers.dart';
 class CategoryM3uAutoSyncObserver extends ConsumerStatefulWidget {
   final Widget child;
   final Duration pollInterval;
+  final Duration eventsPollInterval;
   final Duration resumeVersionCooldown;
 
   const CategoryM3uAutoSyncObserver({
     super.key,
     required this.child,
     this.pollInterval = const Duration(minutes: 15),
+    this.eventsPollInterval = const Duration(seconds: 30),
     this.resumeVersionCooldown = const Duration(minutes: 2),
   });
 
@@ -28,25 +30,46 @@ class _CategoryM3uAutoSyncObserverState
     extends ConsumerState<CategoryM3uAutoSyncObserver>
     with WidgetsBindingObserver {
   Timer? _timer;
+  Timer? _eventsTimer;
   StreamSubscription<void>? _remoteSub;
+  StreamSubscription<String>? _eventsUrlSub;
   bool _inFlight = false;
+  bool _eventsInFlight = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _timer = Timer.periodic(widget.pollInterval, (_) => _pollM3u());
+    _startEventsTimer();
     _subscribeRemoteChanges();
   }
 
+  void _startEventsTimer() {
+    _eventsTimer?.cancel();
+    _eventsTimer = Timer.periodic(
+      widget.eventsPollInterval,
+      (_) => _pollEvents(),
+    );
+  }
+
+  void _stopEventsTimer() {
+    _eventsTimer?.cancel();
+    _eventsTimer = null;
+  }
+
   void _subscribeRemoteChanges() {
-    _remoteSub = ref
-        .read(catalogRepositoryProvider)
-        .watchRemoteCatalogChanges()
-        .listen(
+    final repo = ref.read(catalogRepositoryProvider);
+    _remoteSub = repo.watchRemoteCatalogChanges().listen(
       (_) => _checkCategoryVersions(forceM3uIfUnchanged: true),
       onError: (Object e) {
         debugPrint('CategoryM3uAutoSyncObserver: realtime stream error: $e');
+      },
+    );
+    _eventsUrlSub = repo.watchEventsBaseUrlChanges().listen(
+      (newUrl) => unawaited(repo.onRemoteEventsBaseUrlChanged(newUrl)),
+      onError: (Object e) {
+        debugPrint('CategoryM3uAutoSyncObserver: events url realtime error: $e');
       },
     );
   }
@@ -54,13 +77,34 @@ class _CategoryM3uAutoSyncObserverState
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _startEventsTimer();
       unawaited(_onAppResumed());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _stopEventsTimer();
     }
   }
 
   Future<void> _onAppResumed() async {
-    await _pollM3u();
+    await Future.wait([
+      _pollM3u(),
+      _pollEvents(),
+    ]);
     await _checkCategoryVersions(cooldown: widget.resumeVersionCooldown);
+  }
+
+  Future<void> _pollEvents() async {
+    if (_eventsInFlight || !mounted) return;
+    _eventsInFlight = true;
+    try {
+      await ref.read(catalogRepositoryProvider).refreshEventsDirectly();
+    } catch (e) {
+      debugPrint('CategoryM3uAutoSyncObserver: events poll failed: $e');
+    } finally {
+      _eventsInFlight = false;
+    }
   }
 
   Future<void> _pollM3u() async {
@@ -97,7 +141,9 @@ class _CategoryM3uAutoSyncObserverState
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _eventsTimer?.cancel();
     unawaited(_remoteSub?.cancel());
+    unawaited(_eventsUrlSub?.cancel());
     super.dispose();
   }
 

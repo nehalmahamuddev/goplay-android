@@ -11,7 +11,10 @@ abstract class StreamResolver {
 
   List<Channel>? getCachedEventStreams(SportEvent event);
 
-  Future<List<Channel>> resolveSportEvent(SportEvent event);
+  Future<List<Channel>> resolveSportEvent(
+    SportEvent event, {
+    bool forceRefresh = false,
+  });
 
   Future<Channel> resolveIptvChannel(Channel channel, {IptvService? iptvService});
 }
@@ -46,7 +49,10 @@ class DefaultStreamResolver implements StreamResolver {
   }
 
   @override
-  Future<List<Channel>> resolveSportEvent(SportEvent event) async {
+  Future<List<Channel>> resolveSportEvent(
+    SportEvent event, {
+    bool forceRefresh = false,
+  }) async {
     final linksPath = event.links;
     if (linksPath == null || linksPath.isEmpty) return const <Channel>[];
     return StreamDecryptor.fetchAndDecryptStreams(
@@ -54,6 +60,7 @@ class DefaultStreamResolver implements StreamResolver {
       eventId: event.id,
       eventTitle: '${event.homeTeam.name} vs ${event.awayTeam.name}',
       logo: event.banner,
+      forceRefresh: forceRefresh,
     );
   }
 

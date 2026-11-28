@@ -424,4 +424,49 @@ class PlaybackSessionCoordinator {
       resolutionFailed: true,
     );
   }
+
+  /// Silently refreshes streams for an active [SportEvent] without interrupting
+  /// the currently playing channel, keeping the server switcher live.
+  Future<PlaybackSessionState?> refreshSportEventStreams(
+    PlaybackSessionState current,
+    SportEvent event,
+  ) async {
+    final linksPath = event.links;
+    if (linksPath == null || linksPath.isEmpty) return null;
+
+    try {
+      final streams = await resolver.resolveSportEvent(
+        event,
+        forceRefresh: true,
+      );
+      if (streams.isEmpty) return null;
+
+      final currentUrl = (current.activeServerIndex >= 0 &&
+              current.activeServerIndex < current.servers.length)
+          ? current.servers[current.activeServerIndex].streamUrl
+          : null;
+      final matchedIdx = currentUrl == null
+          ? -1
+          : streams.indexWhere((s) => s.streamUrl == currentUrl);
+      final nextIndex = matchedIdx >= 0
+          ? matchedIdx
+          : (current.activeServerIndex < streams.length
+              ? current.activeServerIndex
+              : 0);
+
+      final prefix = 'live_${event.id.replaceAll('/', '_')}';
+      final mergedDynamic = [
+        ...current.resolvedDynamicChannels.where((c) => !c.id.startsWith(prefix)),
+        ...streams,
+      ];
+
+      return current.copyWith(
+        servers: streams,
+        activeServerIndex: nextIndex,
+        resolvedDynamicChannels: mergedDynamic,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }

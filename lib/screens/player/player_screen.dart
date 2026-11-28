@@ -254,7 +254,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     setState(() => _session = next);
     if (!next.resolutionFailed) {
       _startControlsTimer();
+      _startEventStreamsRefreshTimer(event);
     }
+  }
+
+  Timer? _eventStreamsRefreshTimer;
+
+  void _startEventStreamsRefreshTimer(SportEvent event) {
+    _eventStreamsRefreshTimer?.cancel();
+    _eventStreamsRefreshTimer = Timer.periodic(
+      const Duration(seconds: 20),
+      (_) => _refreshSportEventStreams(event),
+    );
+  }
+
+  Future<void> _refreshSportEventStreams(SportEvent event) async {
+    if (!mounted) return;
+    final next =
+        await _sessionCoordinator.refreshSportEventStreams(_session, event);
+    if (!mounted || next == null) return;
+    setState(() => _session = next);
   }
 
   @override
@@ -271,6 +290,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     );
     if (_session.isResolving && widget.sportEvent != null) {
       _resolveSportEvent(widget.sportEvent!);
+    } else if (widget.sportEvent != null) {
+      _startEventStreamsRefreshTimer(widget.sportEvent!);
     }
     _startControlsTimer();
 
@@ -382,6 +403,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   void dispose() {
     _controlsTimer?.cancel();
     _unlockButtonTimer?.cancel();
+    _eventStreamsRefreshTimer?.cancel();
     _channelPanelFocusScope.dispose();
     _playPauseFocusNode.dispose();
     _pipChannel.invokeMethod('setPlayerActive', false);

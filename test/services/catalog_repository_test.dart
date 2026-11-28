@@ -73,14 +73,35 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   @override
   Future<List<HeroBannerItem>> getHeroBanners() async => banners;
 
+  String? eventsBaseUrl;
+  int getEventsBaseUrlCalls = 0;
+  int fetchLiveEventsCalls = 0;
+  String? lastFetchedEventsBaseUrl;
+  final StreamController<String> eventsBaseUrlChangesController =
+      StreamController<String>.broadcast();
+
   @override
   Future<AppUiConfig?> getUiConfig() async => uiConfig;
 
   @override
-  Future<List<SportEvent>> fetchLiveEvents() async => liveEvents;
+  Future<List<SportEvent>> fetchLiveEvents({
+    String? baseUrl,
+    bool forceRefresh = false,
+  }) async {
+    fetchLiveEventsCalls++;
+    lastFetchedEventsBaseUrl = baseUrl;
+    return liveEvents;
+  }
 
   @override
-  Future<Map<String, String>> fetchEventCategories() async => eventCategories;
+  Future<Map<String, String>> fetchEventCategories({String? baseUrl}) async =>
+      eventCategories;
+
+  @override
+  Future<String?> getEventsBaseUrl() async {
+    getEventsBaseUrlCalls++;
+    return eventsBaseUrl;
+  }
 
   @override
   Future<List<Channel>> fetchPlayzCategoryChannels({
@@ -91,6 +112,10 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
 
   @override
   Stream<void> watchAppSettingsChanges() => settingsChangesController.stream;
+
+  @override
+  Stream<String> watchEventsBaseUrlChanges() =>
+      eventsBaseUrlChangesController.stream;
 }
 
 Channel _channel(
@@ -334,6 +359,115 @@ void main() {
       );
 
       expect(resolved.map((c) => c.id), ['local_pin']);
+    });
+
+    test('refreshEventsDirectly uses local events_base_url without querying DB', () async {
+      final store = InMemoryCatalogStore();
+      await store.saveLocalEventsBaseUrl('https://cached-mirror.example/');
+
+      final remote = _FakeRemoteCatalogAdapter()
+        ..liveEvents = [
+          SportEvent(
+            id: 'ev1',
+            sport: 'Football',
+            league: 'UCL',
+            homeTeam: const Team(name: 'Team A'),
+            awayTeam: const Team(name: 'Team B'),
+            startTime: DateTime.utc(2026, 11, 28, 15, 0),
+            status: 'live',
+            links: 'pro/match1.txt',
+          ),
+        ];
+
+      final changedSections = <CatalogSection>[];
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+        onSectionsChanged: (s) => changedSections.addAll(s),
+      );
+
+      final updated = await repo.refreshEventsDirectly();
+      expect(updated, isTrue);
+      expect(remote.fetchLiveEventsCalls, 1);
+      expect(remote.lastFetchedEventsBaseUrl, 'https://cached-mirror.example/');
+      expect(remote.getEventsBaseUrlCalls, 0);
+      expect(changedSections, [CatalogSection.events]);
+
+      // Second poll with identical events skips save & UI notification
+      final second = await repo.refreshEventsDirectly();
+      expect(second, isFalse);
+      expect(remote.getEventsBaseUrlCalls, 0);
+      expect(changedSections.length, 1);
+    });
+
+    test('onRemoteEventsBaseUrlChanged persists new URL locally and immediately refreshes', () async {
+      final store = InMemoryCatalogStore();
+      await store.saveLocalEventsBaseUrl('https://old.example/');
+
+      final remote = _FakeRemoteCatalogAdapter()
+        ..liveEvents = [
+          SportEvent(
+            id: 'ev2',
+            sport: 'Cricket',
+            league: 'T20',
+            homeTeam: const Team(name: 'IND'),
+            awayTeam: const Team(name: 'AUS'),
+            startTime: DateTime.utc(2026, 11, 28, 16, 0),
+            status: 'live',
+            links: 'pro/cricket.txt',
+          ),
+        ];
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+      );
+
+      await repo.onRemoteEventsBaseUrlChanged('https://new-admin-domain.shop');
+      expect(store.getLocalEventsBaseUrl(), 'https://new-admin-domain.shop/');
+      expect(remote.lastFetchedEventsBaseUrl, 'https://new-admin-domain.shop/');
+      expect(remote.fetchLiveEventsCalls, 1);
+      expect(remote.getEventsBaseUrlCalls, 0);
+    });
+
+    test('refreshEventsDirectly falls back to throttled DB check only on error/empty', () async {
+      var now = DateTime.utc(2026, 11, 28, 15, 0);
+      final store = InMemoryCatalogStore();
+      await store.saveLocalEventsBaseUrl('https://down.example/');
+
+      final remote = _FakeRemoteCatalogAdapter()
+        ..eventsBaseUrl = 'https://recovered.example/';
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+        now: () => now,
+      );
+
+      await repo.refreshEventsDirectly();
+      expect(remote.getEventsBaseUrlCalls, 1);
+      expect(store.getLocalEventsBaseUrl(), 'https://recovered.example/');
+      expect(remote.lastFetchedEventsBaseUrl, 'https://recovered.example/');
+
+      // Within 2 minute cooldown, subsequent empty fetches do NOT hammer DB
+      now = now.add(const Duration(seconds: 30));
+      await repo.refreshEventsDirectly();
+      expect(remote.getEventsBaseUrlCalls, 1);
     });
   });
 }

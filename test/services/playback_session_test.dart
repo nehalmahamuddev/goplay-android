@@ -31,7 +31,10 @@ class _FakeStreamResolver implements StreamResolver {
   List<Channel>? getCachedEventStreams(SportEvent event) => cachedEventStreams;
 
   @override
-  Future<List<Channel>> resolveSportEvent(SportEvent event) async {
+  Future<List<Channel>> resolveSportEvent(
+    SportEvent event, {
+    bool forceRefresh = false,
+  }) async {
     if (throwOnEventResolve) throw Exception('event failed');
     return resolvedEventStreams;
   }
@@ -182,6 +185,55 @@ void main() {
       );
       expect(launch.routeLocation, '/player/iptv%3Astalker%2F42');
       expect(launch.dynamicChannels!.single.streamUrl, 'https://cdn.test/resolved.m3u8');
+    });
+
+    test('refreshSportEventStreams updates servers while keeping active stream selected', () async {
+      final event = SportEvent(
+        id: 'ev_live',
+        sport: 'Football',
+        league: 'EPL',
+        homeTeam: const Team(name: 'Man Utd'),
+        awayTeam: const Team(name: 'Brentford'),
+        startTime: DateTime.utc(2026, 11, 28, 15, 0),
+        status: 'live',
+        links: 'pro/epl.txt',
+      );
+
+      final s1 = Channel(
+        id: 'live_ev_live_0',
+        name: 'Server 1',
+        streamUrl: 'https://cdn.test/s1.m3u8',
+      );
+      final s2 = Channel(
+        id: 'live_ev_live_1',
+        name: 'Server 2',
+        streamUrl: 'https://cdn.test/s2.m3u8',
+      );
+      final s3New = Channel(
+        id: 'live_ev_live_2',
+        name: 'Server 3 FHD',
+        streamUrl: 'https://cdn.test/s3.m3u8',
+      );
+
+      final fakeResolver = _FakeStreamResolver()..resolvedEventStreams = [s1, s2];
+      final coordinator = PlaybackSessionCoordinator(resolver: fakeResolver);
+
+      final initial = PlaybackSessionState(
+        currentChannelId: s2.id,
+        servers: [s1, s2],
+        activeServerIndex: 1,
+        resolvedDynamicChannels: [s1, s2],
+      );
+
+      // Update streams: s2 moved to index 0, s3New added
+      fakeResolver.resolvedEventStreams = [s2, s1, s3New];
+      final refreshed = await coordinator.refreshSportEventStreams(initial, event);
+
+      expect(refreshed, isNotNull);
+      expect(refreshed!.servers.length, 3);
+      expect(refreshed.activeServerIndex, 0);
+      expect(refreshed.servers[refreshed.activeServerIndex].streamUrl,
+          'https://cdn.test/s2.m3u8');
     });
   });
 }
