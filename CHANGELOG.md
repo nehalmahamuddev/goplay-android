@@ -9,10 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.6.0] - 2026-11-30
 
-• Hot Matches on Top: The biggest, most anticipated live and upcoming games now always show first on the home screen.
-• Sleeker IPTV Experience: Redesigned playlist cards with clean curved accents, smoother navigation, and simple batch actions.
-• Instant M3U Channel Loading: Custom playlists and M3U categories now open immediately from cache with automatic background updates.
-• Smarter Match Updates: Game schedules and streaming links stay current automatically without needing to restart the app.
+• Added New IPTV Playlist Manager: Easily add, organize, and watch your own M3U & Xtream playlists in one place.
+• Faster & More Reliable Channels: Optimized channel loading and auto-recovery for a higher stream working rate.
+• Hot Matches on Top: Featured live and upcoming games now always show first on the home screen.
 • Smoother & More Reliable: General speed boosts, crash fixes, and overall playback improvements.
 
 ---
