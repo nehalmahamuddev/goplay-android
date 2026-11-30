@@ -213,7 +213,7 @@ class CategoryM3uSyncService {
   }) async {
     final m3uCategories = _cache
         .getLocalCategories()
-        .where((c) => c.active && c.hasM3uUrl)
+        .where((c) => c.active && c.isDirectM3u)
         .toList(growable: false);
 
     if (m3uCategories.isEmpty) return false;
@@ -258,7 +258,7 @@ class CategoryM3uSyncService {
     final cachedIds = _cache.getCachedM3uCategoryIds();
     for (final id in cachedIds) {
       final nextCat = nextById[id];
-      if (nextCat == null || !nextCat.active || !nextCat.hasM3uUrl) {
+      if (nextCat == null || !nextCat.active || !nextCat.isDirectM3u) {
         final hadChannels = _cache.getCategoryM3uChannels(id).isNotEmpty;
         await _cache.clearCategoryM3uData(id);
         if (hadChannels) anyChanged = true;
@@ -268,7 +268,7 @@ class CategoryM3uSyncService {
     // 2. Refresh categories whose m3uUrl is new, changed, or uncached
     final toRefresh = <Category>[
       for (final cat in nextCategories)
-        if (cat.active && cat.hasM3uUrl && _isCategoryStaleOrUrlChanged(cat)) cat,
+        if (cat.active && cat.isDirectM3u && _isCategoryStaleOrUrlChanged(cat)) cat,
     ];
 
     if (toRefresh.isNotEmpty) {

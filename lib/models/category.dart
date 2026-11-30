@@ -31,6 +31,11 @@ class Category {
   bool get isM3u => type == 'm3u';
   bool get isCustom => type == 'custom';
   bool get hasM3uUrl => m3uUrl != null && m3uUrl!.trim().isNotEmpty;
+
+  /// True when the category architecture is configured for Direct M3U Sync.
+  /// Matches if the type is explicitly 'm3u' OR if an m3u_url is populated.
+  bool get isDirectM3u => isM3u || hasM3uUrl;
+
   String? get effectiveM3uUrl => hasM3uUrl ? m3uUrl!.trim() : null;
   bool get isPlayzDirect =>
       (playzEndpoint != null && playzEndpoint!.isNotEmpty) || hasM3uUrl;

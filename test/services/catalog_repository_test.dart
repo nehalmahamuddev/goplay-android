@@ -469,5 +469,95 @@ void main() {
       await repo.refreshEventsDirectly();
       expect(remote.getEventsBaseUrlCalls, 1);
     });
+
+    test('loadCategoryChannels strictly prioritizes Direct M3U and never falls back to DB', () async {
+      final store = InMemoryCatalogStore();
+      final remote = _FakeRemoteCatalogAdapter()
+        ..channels = [
+          _channel('db_kids', 'Old DB Kids Channel', category: 'kids'),
+        ];
+
+      const kidsCategory = Category(
+        id: 'kids',
+        name: 'Kids',
+        type: 'm3u',
+        m3uUrl: 'https://m3u.test/kids.m3u',
+        active: true,
+      );
+
+      await store.saveLocalCategories([kidsCategory]);
+      // Simulate stale DB channels stored in cache under 'kids'
+      await store.saveLocalChannels([
+        _channel('db_kids_cached', 'Stale DB Kids in Cache', category: 'kids'),
+      ]);
+
+      var m3uFetchCalled = false;
+      final m3uSync = CategoryM3uSyncService(
+        cache: store,
+        fetcher: (url, {ifNoneMatch, ifModifiedSince}) async {
+          m3uFetchCalled = true;
+          return const CategoryM3uHttpResponse(
+            statusCode: 200,
+            body: '#EXTM3U\n#EXTINF:-1 tvg-id="k1",Cartoons Live\nhttps://m3u.test/stream.m3u8',
+          );
+        },
+      );
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: m3uSync,
+      );
+
+      final channels = await repo.loadCategoryChannels(kidsCategory);
+
+      // Must have fetched M3U immediately and returned ONLY M3U channels
+      expect(m3uFetchCalled, isTrue);
+      expect(channels, hasLength(1));
+      expect(channels.single.name, 'Cartoons Live');
+      expect(channels.single.id, contains('m3u_kids_'));
+      expect(remote.getCategoryChannelsCalls, 0);
+    });
+
+    test('sync purges DB channels belonging to active Direct M3U categories from store', () async {
+      final store = InMemoryCatalogStore();
+      final remote = _FakeRemoteCatalogAdapter()
+        ..versions = {'channels_version': 10}
+        ..categories = const [
+          Category(
+            id: 'bangla',
+            name: 'Bangla',
+            type: 'm3u',
+            m3uUrl: 'https://m3u.test/bangla.m3u',
+            active: true,
+          ),
+          Category(
+            id: 'music',
+            name: 'Music',
+            type: 'custom',
+            active: true,
+          ),
+        ]
+        ..channels = [
+          _channel('b1', 'Bangla Channel from DB', category: 'bangla'),
+          _channel('m1', 'Music Channel from DB', category: 'music'),
+        ];
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+      );
+
+      await repo.sync();
+
+      final localDbChannels = store.getLocalChannels();
+      // b1 (belonging to Direct M3U 'bangla') must have been expunged
+      expect(localDbChannels.map((c) => c.id), ['m1']);
+    });
   });
 }

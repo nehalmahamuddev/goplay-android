@@ -305,11 +305,11 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
           },
           onLongPress: selectionMode ? null : onLongPress,
           borderRadius: cardRadius,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            border: Border(
-              left: BorderSide(color: borderColor, width: 3),
-            ),
+        child: CustomPaint(
+          foregroundPainter: _PlaylistCardBorderPainter(
+            borderColor: borderColor,
+            radius: 12.0,
+            strokeWidth: 1.5,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -664,5 +664,77 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
       ),
     );
   }
+}
+
+/// Custom painter that draws a 1.5dp left-side accent border wrapping smoothly
+/// around the top-left and bottom-left 12dp corners and fading to 0% alpha
+/// at the top and bottom endpoints.
+class _PlaylistCardBorderPainter extends CustomPainter {
+  final Color borderColor;
+  final double radius;
+  final double strokeWidth;
+
+  const _PlaylistCardBorderPainter({
+    required this.borderColor,
+    this.radius = 12.0,
+    this.strokeWidth = 1.5,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0 || borderColor.a == 0) return;
+
+    final halfStroke = strokeWidth / 2.0;
+    final cornerRadius = (radius - halfStroke).clamp(1.0, radius);
+    final fadeEndX = (radius * 1.75).clamp(radius, size.width);
+
+    final leftPath = Path()
+      ..moveTo(fadeEndX, halfStroke)
+      ..lineTo(radius, halfStroke)
+      ..arcToPoint(
+        Offset(halfStroke, radius),
+        radius: Radius.circular(cornerRadius),
+        clockwise: false,
+      )
+      ..lineTo(halfStroke, size.height - radius)
+      ..arcToPoint(
+        Offset(radius, size.height - halfStroke),
+        radius: Radius.circular(cornerRadius),
+        clockwise: false,
+      )
+      ..lineTo(fadeEndX, size.height - halfStroke);
+
+    final cornerStop = ((radius * 0.85) / size.width).clamp(0.0, 1.0);
+    final fadeEndStop = (fadeEndX / size.width).clamp(cornerStop, 1.0);
+
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..shader = LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [
+          borderColor,
+          borderColor.withValues(alpha: borderColor.a * 0.45),
+          borderColor.withValues(alpha: 0.0),
+          borderColor.withValues(alpha: 0.0),
+        ],
+        stops: [
+          0.0,
+          cornerStop,
+          fadeEndStop,
+          1.0,
+        ],
+      ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
+
+    canvas.drawPath(leftPath, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlaylistCardBorderPainter oldDelegate) =>
+      oldDelegate.borderColor != borderColor ||
+      oldDelegate.radius != radius ||
+      oldDelegate.strokeWidth != strokeWidth;
 }
 

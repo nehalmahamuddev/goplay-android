@@ -7,6 +7,7 @@ import 'package:goplay/models/channel.dart';
 import 'package:goplay/providers/app_providers.dart';
 import 'package:goplay/providers/playz_providers.dart';
 import 'package:goplay/services/cache_service.dart';
+import 'package:goplay/services/catalog/remote_catalog_adapter.dart';
 import 'package:goplay/services/category_m3u_service.dart';
 import 'package:goplay/services/channel_stream_launcher.dart';
 import 'package:goplay/services/supabase_service.dart';
@@ -284,6 +285,9 @@ https://cdn.test/ss1_b.m3u8
           cacheServiceProvider.overrideWithValue(cache),
           supabaseServiceProvider.overrideWithValue(supabase),
           categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          remoteCatalogAdapterProvider.overrideWithValue(
+            SupabaseRemoteCatalogAdapter(supabase: supabase),
+          ),
         ],
       );
       addTearDown(container.dispose);
@@ -357,6 +361,9 @@ https://cdn.test/ss1_b.m3u8
           cacheServiceProvider.overrideWithValue(cache),
           supabaseServiceProvider.overrideWithValue(supabase),
           categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          remoteCatalogAdapterProvider.overrideWithValue(
+            SupabaseRemoteCatalogAdapter(supabase: supabase),
+          ),
         ],
       );
       addTearDown(container.dispose);
@@ -448,6 +455,9 @@ https://cdn.test/ss1_b.m3u8
           cacheServiceProvider.overrideWithValue(cache),
           supabaseServiceProvider.overrideWithValue(supabase),
           categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          remoteCatalogAdapterProvider.overrideWithValue(
+            SupabaseRemoteCatalogAdapter(supabase: supabase),
+          ),
         ],
       );
       addTearDown(container.dispose);
@@ -601,6 +611,9 @@ https://cdn.test/ss1_b.m3u8
           cacheServiceProvider.overrideWithValue(cache),
           supabaseServiceProvider.overrideWithValue(supabase),
           categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          remoteCatalogAdapterProvider.overrideWithValue(
+            SupabaseRemoteCatalogAdapter(supabase: supabase),
+          ),
         ],
       );
       addTearDown(container.dispose);
@@ -611,6 +624,7 @@ https://cdn.test/ss1_b.m3u8
           child: const MaterialApp(
             home: CategoryM3uAutoSyncObserver(
               pollInterval: Duration(minutes: 15),
+              resumeVersionCooldown: Duration.zero,
               child: SizedBox.shrink(),
             ),
           ),
@@ -627,7 +641,8 @@ https://cdn.test/ss1_b.m3u8
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pumpAndSettle();
 
       expect(m3uFetches, 1); // Throttled within 15s minInterval after just-finished poll
       expect(supabase.getSyncVersionsCalls, 1);

@@ -284,11 +284,17 @@ final todayEventsProvider = Provider<AsyncValue<List<SportEvent>>>((ref) {
       return e.isLive || e.lifecycleStatus == EventLifecycleStatus.todays;
     }).toList();
 
-    // Sort: Live fixtures first, then by priority/sortOrder
+    // Sort: Hot (isFeatured) first, then Live, then sortOrder ascending, then earliest startTime
     list.sort((a, b) {
-      if (a.isLive && !b.isLive) return -1;
-      if (!a.isLive && b.isLive) return 1;
-      return a.sortOrder.compareTo(b.sortOrder);
+      if (a.isFeatured != b.isFeatured) {
+        return b.isFeatured ? 1 : -1;
+      }
+      if (a.isLive != b.isLive) {
+        return a.isLive ? -1 : 1;
+      }
+      final orderCmp = a.sortOrder.compareTo(b.sortOrder);
+      if (orderCmp != 0) return orderCmp;
+      return a.startTime.compareTo(b.startTime);
     });
     return list;
   });

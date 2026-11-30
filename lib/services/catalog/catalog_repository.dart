@@ -117,7 +117,7 @@ class CatalogRepository {
 
     final categories = _store.getLocalCategories();
     final hasM3uCategories =
-        categories.any((c) => c.active && c.hasM3uUrl);
+        categories.any((c) => c.active && c.isDirectM3u);
     if (hasM3uCategories) {
       await _m3uSync.syncAllActiveCategories(
         minInterval: const Duration(minutes: 15),
@@ -158,7 +158,7 @@ class CatalogRepository {
   }
 
   /// Combines [dbChannels] with cached M3U playlists for active M3U-backed
-  /// categories, replacing stale DB rows for those categories while keeping
+  /// categories, strictly replacing and excluding DB rows for those categories while keeping
   /// standard custom categories intact.
   static List<Channel> mergeDbAndCategoryM3uChannels({
     required List<Channel> dbChannels,
@@ -166,7 +166,7 @@ class CatalogRepository {
     required List<Channel> Function(String categoryId) readCategoryM3u,
   }) {
     final m3uCategories = categories
-        .where((c) => c.active && c.hasM3uUrl)
+        .where((c) => c.active && c.isDirectM3u)
         .toList(growable: false);
 
     if (m3uCategories.isEmpty) {
@@ -252,34 +252,40 @@ class CatalogRepository {
     return sorted;
   }
 
-  /// Resolves channels for [category] from the unified [liveCatalog] first,
-  /// hydrating uncached M3U or direct endpoints only when missing.
+  /// Resolves channels for [category]. If [category] is configured for Direct M3U Sync
+  /// (`isDirectM3u`), channels are STRICTLY loaded from the M3U source and never fall
+  /// back to database channels.
   Future<List<Channel>> loadCategoryChannels(
     Category category, {
     List<Channel>? liveCatalog,
   }) async {
     if (!category.active) return const [];
+
+    // ── Direct M3U Sync: Strict Isolation & Zero DB Fallback ──
+    if (category.isDirectM3u) {
+      var m3uChannels = _store.getCategoryM3uChannels(category.id);
+      final meta = _store.getCategoryM3uMeta(category.id);
+
+      // Cold start or empty cache: synchronously sync immediately
+      if (m3uChannels.isEmpty || meta == null) {
+        final changed = await _m3uSync.syncCategory(category, force: true);
+        if (changed) {
+          _notify({CatalogSection.channels});
+        }
+        m3uChannels = _store.getCategoryM3uChannels(category.id);
+      } else {
+        // Trigger background refresh if due
+        unawaited(refreshM3uCategoryIfDue(category).catchError((_) => false));
+      }
+
+      return m3uChannels.where((c) => c.isLive).toList(growable: false);
+    }
+
     final catalog = liveCatalog ??
         mergeLocalChannels().where((c) => c.isLive).toList(growable: false);
     final fromCatalog = catalog
         .where((ch) => channelMatchesCategory(ch, category))
         .toList(growable: false);
-
-    if (category.hasM3uUrl) {
-      if (fromCatalog.isEmpty && _store.getCategoryM3uMeta(category.id) == null) {
-        final changed = await _m3uSync.syncCategory(category, force: true);
-        if (changed) {
-          _notify({CatalogSection.channels});
-        }
-        return _store
-            .getCategoryM3uChannels(category.id)
-            .where((c) => c.isLive)
-            .toList(growable: false);
-      }
-
-      unawaited(refreshM3uCategoryIfDue(category).catchError((_) => false));
-      return fromCatalog;
-    }
 
     if (fromCatalog.isNotEmpty) return fromCatalog;
 
@@ -603,7 +609,7 @@ class CatalogRepository {
       );
 
       final cachedCategories = _store.getLocalCategories();
-      final hasM3uCategories = cachedCategories.any((c) => c.active && c.hasM3uUrl);
+      final hasM3uCategories = cachedCategories.any((c) => c.active && c.isDirectM3u);
       final channelsOutdated = remoteChannelsVer == null ||
           remoteChannelsVer != localChannelsVer ||
           cachedCategories.isEmpty ||
@@ -620,7 +626,21 @@ class CatalogRepository {
         final remoteChannels = results[0] as List<Channel>;
         final remoteCategories = results[1] as List<Category>;
 
-        await _store.saveLocalChannels(remoteChannels);
+        // Clean up any DB channels belonging to active Direct M3U categories
+        final m3uCategoryKeys = <String>{};
+        for (final cat in remoteCategories.where((c) => c.active && c.isDirectM3u)) {
+          final idKey = cat.id.trim().toLowerCase();
+          final nameKey = cat.name.trim().toLowerCase();
+          if (idKey.isNotEmpty) m3uCategoryKeys.add(idKey);
+          if (nameKey.isNotEmpty) m3uCategoryKeys.add(nameKey);
+        }
+
+        final filteredChannels = remoteChannels.where((ch) {
+          final chCat = (ch.category ?? '').trim().toLowerCase();
+          return !m3uCategoryKeys.contains(chCat);
+        }).toList(growable: false);
+
+        await _store.saveLocalChannels(filteredChannels);
         await _store.saveLocalCategories(remoteCategories);
         if (remoteChannelsVer != null) {
           await _store.saveLocalChannelsVersion(remoteChannelsVer);
