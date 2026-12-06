@@ -686,6 +686,26 @@ class ShowSportCategoryIconsNotifier extends Notifier<bool> {
   }
 }
 
+// ─── User Preference: Show Sport Category Counters ───────────────
+final showSportCategoryCountersProvider =
+    NotifierProvider<ShowSportCategoryCountersNotifier, bool>(
+  ShowSportCategoryCountersNotifier.new,
+);
+
+class ShowSportCategoryCountersNotifier extends Notifier<bool> {
+  @override
+  bool build() {
+    return ref.read(preferencesStoreProvider).getShowSportCategoryCountersUserPref();
+  }
+
+  Future<void> toggle(bool enabled) async {
+    state = enabled;
+    await ref
+        .read(preferencesStoreProvider)
+        .saveShowSportCategoryCountersUserPref(enabled);
+  }
+}
+
 // ─── User Preference: Navigation Tabs ───────────────────────────
 final customNavTabsProvider =
     NotifierProvider<CustomNavTabsNotifier, List<NavDestination>>(

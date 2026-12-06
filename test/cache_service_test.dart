@@ -20,6 +20,7 @@ void main() {
       expect(cache.getFavoriteChannelIds(), isEmpty);
       expect(cache.getShowTrendingTabUserPref(), isTrue);
       expect(cache.getShowLiveTabCounterUserPref(), isFalse);
+      expect(cache.getShowSportCategoryCountersUserPref(), isTrue);
       expect(cache.getLocalChannelsVersion(), isNull);
       expect(cache.getLocalEventsVersion(), isNull);
     });

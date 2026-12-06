@@ -331,6 +331,20 @@ class CacheService implements CatalogStore, PreferencesStore {
     await box.put('user_show_sport_category_icons', enabled);
   }
 
+  // ─── User Preference: Show Sport Category Counters ───────────
+  @override
+  bool getShowSportCategoryCountersUserPref() {
+    final box = _boxOrNull(AppConstants.settingsBox);
+    return box?.get('user_show_sport_category_counters') as bool? ?? true;
+  }
+
+  @override
+  Future<void> saveShowSportCategoryCountersUserPref(bool enabled) async {
+    final box = _boxOrNull(AppConstants.settingsBox);
+    if (box == null) return;
+    await box.put('user_show_sport_category_counters', enabled);
+  }
+
   // ─── User Preference: Navigation Tabs & Launch Screen ────────
   @override
   List<String> getCustomNavTabsUserPref() {

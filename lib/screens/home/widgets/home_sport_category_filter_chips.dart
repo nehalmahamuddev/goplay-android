@@ -13,14 +13,14 @@ class HomeSportCategoryFilterChips extends ConsumerWidget {
   final bool isHome;
   final double height;
   final EdgeInsetsGeometry padding;
-  final bool showCounts;
+  final bool? showCounts;
 
   const HomeSportCategoryFilterChips({
     super.key,
     this.isHome = true,
     this.height = 34.0,
     this.padding = const EdgeInsets.symmetric(horizontal: 10),
-    this.showCounts = true,
+    this.showCounts,
   });
 
   Widget _buildLeadingIcon(
@@ -56,6 +56,8 @@ class HomeSportCategoryFilterChips extends ConsumerWidget {
     final groupsAsync = ref.watch(sportCategoryGroupsProvider);
     final selectedSport = ref.watch(selectedSportFilterProvider);
     final showIcons = ref.watch(showSportCategoryIconsProvider);
+    final showCountersPref = ref.watch(showSportCategoryCountersProvider);
+    final effectiveShowCounts = showCounts ?? showCountersPref;
     final uiConfig = ref.watch(uiConfigProvider);
 
     final theme = Theme.of(context);
@@ -149,7 +151,7 @@ class HomeSportCategoryFilterChips extends ConsumerWidget {
                             height: GoPlayType.leadingSnug,
                           ),
                         ),
-                        if (showCounts && group.totalCount > 0) ...[
+                        if (effectiveShowCounts && group.totalCount > 0) ...[
                           const SizedBox(width: 5),
                           Container(
                             padding: const EdgeInsets.symmetric(

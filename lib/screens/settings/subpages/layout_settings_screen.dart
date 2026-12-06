@@ -127,6 +127,7 @@ class LayoutSettingsScreen extends ConsumerWidget {
     final showTrending = ref.watch(showTrendingTabProvider);
     final showLiveTabCounter = ref.watch(showLiveTabCounterProvider);
     final showSportCategoryIcons = ref.watch(showSportCategoryIconsProvider);
+    final showSportCategoryCounters = ref.watch(showSportCategoryCountersProvider);
     final uiConfig = ref.watch(uiConfigProvider);
     final tabConfig = uiConfig.channelsTab;
     final customTabs = ref.watch(customNavTabsProvider);
@@ -297,6 +298,15 @@ class LayoutSettingsScreen extends ConsumerWidget {
                 value: showSportCategoryIcons,
                 onChanged: (val) {
                   ref.read(showSportCategoryIconsProvider.notifier).toggle(val);
+                },
+              ),
+              SettingSwitchTile(
+                icon: Icons.format_list_numbered_rounded,
+                title: 'Sport Category Counters',
+                subtitle: 'Display event counts inside sport category filter pills',
+                value: showSportCategoryCounters,
+                onChanged: (val) {
+                  ref.read(showSportCategoryCountersProvider.notifier).toggle(val);
                 },
               ),
               SettingSwitchTile(

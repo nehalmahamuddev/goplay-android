@@ -18,6 +18,9 @@ abstract interface class PreferencesStore {
   bool getShowSportCategoryIconsUserPref();
   Future<void> saveShowSportCategoryIconsUserPref(bool enabled);
 
+  bool getShowSportCategoryCountersUserPref();
+  Future<void> saveShowSportCategoryCountersUserPref(bool enabled);
+
   List<String> getCustomNavTabsUserPref();
   Future<void> saveCustomNavTabsUserPref(List<String> tabs);
 
@@ -34,6 +37,7 @@ class InMemoryPreferencesStore implements PreferencesStore {
   bool _showTrendingTab = true;
   bool _showLiveTabCounter = false;
   bool _showSportCategoryIcons = true;
+  bool _showSportCategoryCounters = true;
   List<String> _customNavTabs = List<String>.from(NavDestination.defaultTabIds);
   String _defaultLaunchPage = 'home';
   String _lastActiveNavTab = 'home';
@@ -68,6 +72,14 @@ class InMemoryPreferencesStore implements PreferencesStore {
   @override
   Future<void> saveShowSportCategoryIconsUserPref(bool enabled) async {
     _showSportCategoryIcons = enabled;
+  }
+
+  @override
+  bool getShowSportCategoryCountersUserPref() => _showSportCategoryCounters;
+
+  @override
+  Future<void> saveShowSportCategoryCountersUserPref(bool enabled) async {
+    _showSportCategoryCounters = enabled;
   }
 
   @override
