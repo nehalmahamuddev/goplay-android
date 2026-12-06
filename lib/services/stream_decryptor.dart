@@ -80,11 +80,10 @@ class StreamDecryptor {
   static final enc.IV _ivPx =
       enc.IV(Uint8List.fromList(utf8.encode('WTlEvckd2UR41sdk')));
 
-  static const String defaultEventsApiUrl = 'https://tourniquest.site/';
-  static const String defaultEventsProxyUrl =
-      'https://late-star-9f28.test33644.workers.dev/';
-  static const String defaultBaseProUrl =
-      'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/';
+  static const String defaultEventsApiUrl =
+      'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
+  static const String defaultEventsProxyUrl = '';
+  static const String defaultBaseProUrl = defaultEventsApiUrl;
 
   static String _activeEventsApiUrl = defaultEventsApiUrl;
   static String _activeEventsProxyUrl = defaultEventsProxyUrl;
@@ -106,17 +105,31 @@ class StreamDecryptor {
         proxyUrl: _activeEventsProxyUrl,
       );
 
-  /// Normalizes a domain/base URL to always end with a single `/`.
+  /// Normalizes a domain/feed URL (`/` suffix for directories, no trailing `/`
+  /// for direct `.json`/`.txt`/`.m3u` files).
   static String normalizeBaseUrl(String rawUrl) {
     final norm = normalizeOptionalUrl(rawUrl);
     return norm.isEmpty ? defaultBaseProUrl : norm;
   }
 
-  /// Normalizes an optional URL (`''` stays `''`, otherwise guarantees trailing `/`).
+  /// Returns `true` when [rawUrl] points directly to a feed file (e.g. `.json`,
+  /// `.txt`, `.m3u`, `.m3u8`) rather than a directory base URL.
+  static bool isDirectFeedFileUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final cleanPath = trimmed.split('#').first.split('?').first.replaceAll(RegExp(r'/+$'), '');
+    return RegExp(r'\.(json|txt|m3u8?)$', caseSensitive: false)
+        .hasMatch(cleanPath);
+  }
+
+  /// Normalizes an optional URL (`''` stays `''`; directory URLs keep a single
+  /// trailing `/` while direct `.json`/`.txt`/`.m3u` file URLs omit it).
   static String normalizeOptionalUrl(String? rawUrl) {
     final trimmed = rawUrl?.trim() ?? '';
     if (trimmed.isEmpty) return '';
-    return '${trimmed.replaceAll(RegExp(r'/+$'), '')}/';
+    final noTrailingSlash = trimmed.replaceAll(RegExp(r'/+$'), '');
+    if (isDirectFeedFileUrl(noTrailingSlash)) return noTrailingSlash;
+    return '$noTrailingSlash/';
   }
 
   static ({String proxyUrl, String apiUrl}) _splitProxiedBaseUrl(String baseUrl) {
@@ -470,6 +483,71 @@ class StreamDecryptor {
     return merged;
   }
 
+  /// Converts either PlayZ `[{"name","link","api"}]` items or `Sports_data.json`
+  /// `[{"channel_name","stream_url","user_agent","referer","kid","key"}]` items
+  /// into playable [Channel] servers.
+  static List<Channel> channelsFromRawStreams(
+    List<dynamic> rawStreams, {
+    required String eventId,
+    String? logo,
+  }) {
+    final channels = <Channel>[];
+    final safeEventId = eventId.replaceAll('/', '_');
+
+    for (int i = 0; i < rawStreams.length; i++) {
+      final item = rawStreams[i];
+      if (item is! Map) continue;
+
+      final map = Map<String, dynamic>.from(item);
+      final rawLink =
+          (map['stream_url'] as String? ?? map['link'] as String? ?? '').trim();
+      if (rawLink.isEmpty) continue;
+
+      final parsed = parseStreamUrl(rawLink);
+      final headers = Map<String, String>.from(parsed.headers);
+      final userAgent = (map['user_agent'] as String? ?? '').trim();
+      final referer = (map['referer'] as String? ?? '').trim();
+      final origin = (map['origin'] as String? ?? '').trim();
+      if (userAgent.isNotEmpty) headers.putIfAbsent('User-Agent', () => userAgent);
+      if (referer.isNotEmpty) headers.putIfAbsent('Referer', () => referer);
+      if (origin.isNotEmpty) headers.putIfAbsent('Origin', () => origin);
+
+      final rawName =
+          (map['channel_name'] as String? ?? map['name'] as String? ?? '').trim();
+      final streamName = rawName.isEmpty ? 'Stream ${i + 1}' : rawName;
+
+      Map<String, dynamic>? drmMap;
+      final kid = (map['kid'] as String? ?? '').trim();
+      final key = (map['key'] as String? ?? '').trim();
+      final apiKey = map['api'] as String?;
+      if (kid.isNotEmpty && key.isNotEmpty) {
+        drmMap = {'type': 'clearkey', 'kid': kid, 'key': key};
+      } else if (apiKey != null && apiKey.contains(':')) {
+        final tokens = apiKey.split(':');
+        if (tokens.length >= 2) {
+          drmMap = {
+            'type': 'clearkey',
+            'kid': tokens[0].trim(),
+            'key': tokens[1].trim(),
+          };
+        }
+      }
+
+      channels.add(Channel(
+        id: 'live_${safeEventId}_$i',
+        name: streamName,
+        logo: logo,
+        category: 'events',
+        streamUrl: parsed.url,
+        headers: headers,
+        drm: DrmConfig.fromJson(drmMap),
+        isLive: true,
+        quality: 'HD',
+      ));
+    }
+    return channels;
+  }
+
   /// Resolves an event's relative `links` path (e.g., `pro/MTc2NjcwNjkyMTM2OA==.txt`),
   /// trying `proxy + api` first and falling back to direct `api_url` on failure.
   ///
@@ -541,44 +619,11 @@ class StreamDecryptor {
         final dynamic decoded = json.decode(decrypted);
         if (decoded is! List) continue;
 
-        final channels = <Channel>[];
-        for (int i = 0; i < decoded.length; i++) {
-          final item = decoded[i];
-          if (item is! Map) continue;
-
-          final map = Map<String, dynamic>.from(item);
-          final rawLink = map['link'] as String? ?? '';
-          if (rawLink.isEmpty) continue;
-
-          final parsed = parseStreamUrl(rawLink);
-          final streamName = map['name'] as String? ?? 'Stream ${i + 1}';
-          final apiKey = map['api'] as String?;
-
-          Map<String, dynamic>? drmMap;
-          if (apiKey != null && apiKey.contains(':')) {
-            final tokens = apiKey.split(':');
-            if (tokens.length >= 2) {
-              drmMap = {
-                'type': 'clearkey',
-                'kid': tokens[0].trim(),
-                'key': tokens[1].trim(),
-              };
-            }
-          }
-
-          final safeEventId = eventId.replaceAll('/', '_');
-          channels.add(Channel(
-            id: 'live_${safeEventId}_$i',
-            name: streamName,
-            logo: logo,
-            category: 'events',
-            streamUrl: parsed.url,
-            headers: parsed.headers,
-            drm: DrmConfig.fromJson(drmMap),
-            isLive: true,
-            quality: 'HD',
-          ));
-        }
+        final channels = channelsFromRawStreams(
+          decoded,
+          eventId: eventId,
+          logo: logo,
+        );
 
         if (channels.isNotEmpty) {
           _streamCache[cacheKey] = (
@@ -596,11 +641,130 @@ class StreamDecryptor {
     return cached?.channels ?? const [];
   }
 
+  static DateTime _parseSportsDataStartTimeUtc(String? rawStartTime) {
+    final trimmed = rawStartTime?.trim() ?? '';
+    final match = RegExp(
+      r'^(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (match != null) {
+      final day = int.parse(match.group(1)!);
+      final month = int.parse(match.group(2)!);
+      final year = int.parse(match.group(3)!);
+      var hour = int.parse(match.group(4)!);
+      final minute = int.parse(match.group(5)!);
+      final second = int.parse(match.group(6) ?? '0');
+      final meridiem = match.group(7)!.toUpperCase();
+
+      if (meridiem == 'AM' && hour == 12) {
+        hour = 0;
+      } else if (meridiem == 'PM' && hour != 12) {
+        hour += 12;
+      }
+      // Sports_data.json timestamps are published in Asia/Dhaka (UTC+6).
+      return DateTime.utc(year, month, day, hour, minute, second)
+          .subtract(const Duration(hours: 6));
+    }
+    return DateTime.tryParse(trimmed)?.toUtc() ?? DateTime.now().toUtc();
+  }
+
+  static String _slugPart(String input) {
+    final slug = input
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    return slug.isEmpty ? 'x' : slug;
+  }
+
+  static SportEvent? _parseSportsDataEvent(
+    Map<String, dynamic> rawMatch,
+    Map<String, int> seenIds,
+  ) {
+    final infoRaw = rawMatch['eventInfo'];
+    final info = infoRaw is Map
+        ? Map<String, dynamic>.from(infoRaw)
+        : const <String, dynamic>{};
+
+    final category =
+        (rawMatch['Category'] as String? ?? rawMatch['sport'] as String? ?? 'Sports')
+            .trim();
+    final rawStatus = (rawMatch['status'] as String? ?? 'upcoming').trim().toLowerCase();
+    final teamA = (info['teamA'] as String? ?? '').trim();
+    final teamB = (info['teamB'] as String? ?? '').trim();
+    final eventTitle = (rawMatch['event_name'] as String? ?? '').trim();
+    final fallbackTeams = eventTitle.split(RegExp(r'\s+vs\.?\s+', caseSensitive: false));
+
+    final resolvedTeamA =
+        teamA.isNotEmpty ? teamA : (fallbackTeams.isNotEmpty ? fallbackTeams.first.trim() : 'Team A');
+    final resolvedTeamB = teamB.isNotEmpty
+        ? teamB
+        : (fallbackTeams.length > 1 ? fallbackTeams.sublist(1).join(' vs ').trim() : 'TBD');
+
+    final league =
+        (info['eventName'] as String? ?? rawMatch['event_name'] as String? ?? category)
+            .trim();
+    final startRaw = info['startTime'] as String?;
+    final startUtc = _parseSportsDataStartTimeUtc(startRaw);
+
+    final streamsRaw = rawMatch['streams'];
+    final inlineStreams = streamsRaw is List
+        ? streamsRaw
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList(growable: false)
+        : const <Map<String, dynamic>>[];
+
+    final linkNames = inlineStreams
+        .map((s) => (s['channel_name'] as String? ?? s['name'] as String? ?? '').trim())
+        .where((name) => name.isNotEmpty)
+        .toList(growable: false);
+
+    final baseId =
+        'sd_${_slugPart(category)}_${_slugPart(resolvedTeamA)}_${_slugPart(resolvedTeamB)}_${_slugPart(startRaw ?? startUtc.toIso8601String())}';
+    final count = (seenIds[baseId] ?? 0) + 1;
+    seenIds[baseId] = count;
+    final id = count == 1 ? baseId : '${baseId}_$count';
+
+    final rawFlagA = (info['teamAFlag'] as String? ?? '').trim();
+    final rawFlagB = (info['teamBFlag'] as String? ?? '').trim();
+    final rawBanner = (info['event_logo'] as String? ?? '').trim();
+
+    return SportEvent(
+      id: id,
+      sport: category.isEmpty ? 'Sports' : category,
+      league: league,
+      homeTeam: Team(name: resolvedTeamA, flag: rawFlagA.isEmpty ? null : rawFlagA),
+      awayTeam: Team(name: resolvedTeamB, flag: rawFlagB.isEmpty ? null : rawFlagB),
+      startTime: startUtc,
+      status: rawStatus,
+      linkNames: linkNames,
+      links: inlineStreams.isNotEmpty ? 'inline://$id' : null,
+      inlineStreams: inlineStreams,
+      banner: rawBanner.isEmpty ? null : rawBanner,
+    );
+  }
+
   /// Parses and decrypts event payload. Designed to run inside a background isolate.
   static List<SportEvent> parseEventsFromRaw(String raw) {
     try {
       final decrypted = decryptAuto(raw);
       final dynamic decoded = json.decode(decrypted);
+
+      if (decoded is Map && decoded['matches'] is List) {
+        final matches = decoded['matches'] as List;
+        final events = <SportEvent>[];
+        final seenIds = <String, int>{};
+        for (final item in matches) {
+          if (item is! Map) continue;
+          final parsed = _parseSportsDataEvent(
+            Map<String, dynamic>.from(item),
+            seenIds,
+          );
+          if (parsed != null) events.add(parsed);
+        }
+        return events;
+      }
 
       if (decoded is! List) return const [];
 
@@ -665,7 +829,9 @@ class StreamDecryptor {
     };
 
     for (final baseUrl in candidates) {
-      final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
+      final url = isDirectFeedFileUrl(baseUrl)
+          ? '$baseUrl${baseUrl.contains('?') ? '&' : '?'}_t=$timestamp'
+          : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
       try {
         final response = await fetch(url, headers);
         if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -735,6 +901,9 @@ class StreamDecryptor {
     StreamHttpFetcher? httpFetcher,
   }) async {
     final baseUrl = normalizeBaseUrl(customBaseUrl ?? _activeBaseProUrl);
+    if (isDirectFeedFileUrl(baseUrl)) {
+      return const {};
+    }
     if (!forceRetry && _missingEventCatsBaseUrls.contains(baseUrl)) {
       return const {};
     }

@@ -41,7 +41,8 @@ class SportEvent {
   final String status; // 'live', 'upcoming', 'finished', 'ended'
   final List<String> channels;
   final List<String> linkNames;
-  final String? links; // Encrypted path e.g. "pro/xxx.txt"
+  final String? links; // Encrypted path e.g. "pro/xxx.txt" or "inline://..."
+  final List<Map<String, dynamic>> inlineStreams;
   final String? banner;
   final String? categoryLogo;
   final String? strokeColor;
@@ -60,6 +61,7 @@ class SportEvent {
     this.channels = const [],
     this.linkNames = const [],
     this.links,
+    this.inlineStreams = const [],
     this.banner,
     this.categoryLogo,
     this.strokeColor,
@@ -203,6 +205,12 @@ class SportEvent {
           ? (json['link_names'] as List).map((e) => e.toString()).toList()
           : [],
       links: json['links'] as String?,
+      inlineStreams: json['inline_streams'] is List
+          ? (json['inline_streams'] as List)
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList(growable: false)
+          : const [],
       banner: json['banner'] as String? ?? json['eventLogo'] as String?,
       categoryLogo: json['categoryLogo'] as String?,
       strokeColor: json['strokeColor'] as String?,
@@ -223,6 +231,7 @@ class SportEvent {
     List<String>? channels,
     List<String>? linkNames,
     String? links,
+    List<Map<String, dynamic>>? inlineStreams,
     String? banner,
     String? categoryLogo,
     String? strokeColor,
@@ -241,6 +250,7 @@ class SportEvent {
       channels: channels ?? this.channels,
       linkNames: linkNames ?? this.linkNames,
       links: links ?? this.links,
+      inlineStreams: inlineStreams ?? this.inlineStreams,
       banner: banner ?? this.banner,
       categoryLogo: categoryLogo ?? this.categoryLogo,
       strokeColor: strokeColor ?? this.strokeColor,
@@ -261,6 +271,7 @@ class SportEvent {
         'channels': channels,
         'link_names': linkNames,
         if (links != null) 'links': links,
+        if (inlineStreams.isNotEmpty) 'inline_streams': inlineStreams,
         'banner': banner,
         if (categoryLogo != null) 'categoryLogo': categoryLogo,
         if (strokeColor != null) 'strokeColor': strokeColor,

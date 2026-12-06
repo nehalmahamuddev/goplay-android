@@ -1,30 +1,38 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:goplay/models/drm_config.dart';
+import 'package:goplay/models/event.dart';
+import 'package:goplay/services/playback/stream_resolver.dart';
 import 'package:goplay/services/stream_decryptor.dart';
 
 void main() {
-  group('StreamDecryptor endpoint resolution and failover', () {
+  group('StreamDecryptor endpoint resolution, Sports_data.json, and failover', () {
     setUp(() {
       StreamDecryptor.resetEndpointStateForTest();
     });
 
-    test('cold-start defaults use tourniquest.site via Cloudflare worker proxy with direct fallback', () {
-      expect(StreamDecryptor.defaultEventsApiUrl, 'https://tourniquest.site/');
-      expect(
-        StreamDecryptor.defaultEventsProxyUrl,
-        'https://late-star-9f28.test33644.workers.dev/',
-      );
-      expect(
-        StreamDecryptor.defaultBaseProUrl,
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-      );
+    test('cold-start defaults point to Sports_data.json without proxy and preserve file URLs without trailing slash', () {
+      const sportsDataUrl =
+          'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
 
-      final candidates = StreamDecryptor.resolveCandidateBaseUrls(
+      expect(StreamDecryptor.defaultEventsApiUrl, sportsDataUrl);
+      expect(StreamDecryptor.defaultEventsProxyUrl, '');
+      expect(StreamDecryptor.defaultBaseProUrl, sportsDataUrl);
+      expect(StreamDecryptor.isDirectFeedFileUrl(sportsDataUrl), isTrue);
+      expect(StreamDecryptor.normalizeBaseUrl(sportsDataUrl), sportsDataUrl);
+
+      final directCandidates = StreamDecryptor.resolveCandidateBaseUrls(
+        apiUrl: sportsDataUrl,
+        proxyUrl: '',
+      );
+      expect(directCandidates, [sportsDataUrl]);
+
+      final proxiedDir = StreamDecryptor.resolveCandidateBaseUrls(
         apiUrl: 'https://tourniquest.site',
         proxyUrl: 'https://late-star-9f28.test33644.workers.dev',
       );
-      expect(candidates, [
+      expect(proxiedDir, [
         'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
         'https://tourniquest.site/',
       ]);
@@ -33,11 +41,11 @@ void main() {
     test('resolveCandidateBaseUrls extracts direct apiUrl when only combined proxied baseUrl is supplied', () {
       final combined = StreamDecryptor.resolveCandidateBaseUrls(
         baseUrl:
-            'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+            'https://late-star-9f28.test33644.workers.dev/https://raw.githubusercontent.com/org/repo/main/Sports_data.json',
       );
       expect(combined, [
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-        'https://tourniquest.site/',
+        'https://late-star-9f28.test33644.workers.dev/https://raw.githubusercontent.com/org/repo/main/Sports_data.json',
+        'https://raw.githubusercontent.com/org/repo/main/Sports_data.json',
       ]);
 
       final directOnly = StreamDecryptor.resolveCandidateBaseUrls(
@@ -46,7 +54,111 @@ void main() {
       expect(directOnly, ['https://cached-mirror.example/']);
     });
 
-    test('fetchLiveEventsWithResult falls back to direct api_url when proxy fails', () async {
+    test('parses Sports_data.json matches directly, converts UTC+6 startTime, and resolves inline ClearKey streams', () async {
+      const feedUrl =
+          'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
+
+      final sportsDataPayload = jsonEncode({
+        'name': 'Live and Upcoming Sports Data',
+        'total_matches': 2,
+        'live_match': 1,
+        'matches': [
+          {
+            'status': 'LIVE',
+            'Category': 'Motorsports',
+            'event_name': 'Formula 1 Vs Formula 1',
+            'eventInfo': {
+              'teamA': 'Formula 1',
+              'teamB': 'Formula 1',
+              'teamAFlag': 'https://img.test/f1a.png',
+              'teamBFlag': 'https://img.test/f1b.png',
+              'eventName': 'Formula 1',
+              'event_logo': 'https://img.test/f1logo.jpg',
+              'startTime': '06/12/2026 09:00:00 PM',
+            },
+            'streams': [
+              {
+                'channel_name': 'FANCODE FHD',
+                'stream_url': 'https://cdn.example/cenc.mpd',
+                'user_agent': 'Mozilla/5.0 CustomAgent',
+                'referer': 'https://ref.example',
+                'kid': '1994b1df7dfd2e8a8d7b9bf3fb900285',
+                'key': '22a1444b3da18e139191665b3d652835',
+              },
+              {
+                'channel_name': 'BACKUP HLS',
+                'stream_url': 'https://cdn.example/live.m3u8',
+              },
+            ],
+          },
+          {
+            'status': 'UPCOMING',
+            'Category': 'Rugby',
+            'event_name': 'Sale Sharks Vs Exeter Chiefs',
+            'eventInfo': {
+              'teamA': 'Sale Sharks',
+              'teamB': 'Exeter Chiefs',
+              'eventName': 'Prem Rugby',
+              'startTime': '07/12/2026 12:30:00 AM',
+            },
+            'streams': [],
+          },
+        ],
+      });
+
+      final requestedUrls = <String>[];
+      final res = await StreamDecryptor.fetchLiveEventsWithResult(
+        customBaseUrl: feedUrl,
+        httpFetcher: (url, _) async {
+          requestedUrls.add(url);
+          return (statusCode: 200, body: sportsDataPayload);
+        },
+      );
+
+      expect(requestedUrls, hasLength(1));
+      expect(requestedUrls.single, startsWith('$feedUrl?_t='));
+      expect(requestedUrls.single, isNot(contains('events.txt')));
+      expect(res.succeeded, isTrue);
+      expect(res.events, hasLength(2));
+
+      final liveEvent = res.events.first;
+      expect(liveEvent.status, 'live');
+      expect(liveEvent.sport, 'Motorsports');
+      expect(liveEvent.league, 'Formula 1');
+      expect(liveEvent.homeTeam.name, 'Formula 1');
+      expect(liveEvent.banner, 'https://img.test/f1logo.jpg');
+      // 06/12/2026 09:00:00 PM UTC+6 == 2026-12-06T15:00:00Z
+      expect(liveEvent.startTime.toUtc(), DateTime.utc(2026, 12, 6, 15, 0, 0));
+      expect(liveEvent.linkNames, ['FANCODE FHD', 'BACKUP HLS']);
+      expect(liveEvent.links, startsWith('inline://'));
+      expect(liveEvent.inlineStreams, hasLength(2));
+
+      // Verify Hive JSON serialization round-trip preserves inline streams.
+      final roundTripped = SportEvent.fromJson(liveEvent.toJson());
+      expect(roundTripped.inlineStreams, hasLength(2));
+
+      const resolver = DefaultStreamResolver();
+      final cachedServers = resolver.getCachedEventStreams(roundTripped);
+      expect(cachedServers, isNotNull);
+      expect(cachedServers!, hasLength(2));
+      expect(cachedServers[0].name, 'FANCODE FHD');
+      expect(cachedServers[0].streamUrl, 'https://cdn.example/cenc.mpd');
+      expect(cachedServers[0].headers['User-Agent'], 'Mozilla/5.0 CustomAgent');
+      expect(cachedServers[0].headers['Referer'], 'https://ref.example');
+      expect(cachedServers[0].drm?.type, DrmType.clearkey);
+      expect(cachedServers[0].drm?.kid, '1994b1df7dfd2e8a8d7b9bf3fb900285');
+      expect(cachedServers[0].drm?.key, '22a1444b3da18e139191665b3d652835');
+
+      final upcomingEvent = res.events[1];
+      expect(upcomingEvent.status, 'upcoming');
+      // 07/12/2026 12:30:00 AM UTC+6 == 2026-12-06T18:30:00Z
+      expect(
+        upcomingEvent.startTime.toUtc(),
+        DateTime.utc(2026, 12, 6, 18, 30, 0),
+      );
+    });
+
+    test('fetchLiveEventsWithResult falls back to direct api_url when proxy fails on directory endpoint', () async {
       StreamDecryptor.setEventsEndpoints(
         apiUrl: 'https://tourniquest.site/',
         proxyUrl: 'https://late-star-9f28.test33644.workers.dev/',
@@ -137,7 +249,7 @@ void main() {
       expect(channels.single.streamUrl, 'https://cdn.example/stream.m3u8');
     });
 
-    test('fetchEventCategories caches 404 per baseUrl and skips duplicate network calls', () async {
+    test('fetchEventCategories skips direct file feeds and caches 404 on directory feeds', () async {
       var requests = 0;
       Future<({int statusCode, String body})> fakeFetch(
         String url,
@@ -147,13 +259,24 @@ void main() {
         return (statusCode: 404, body: 'Not Found');
       }
 
+      // Direct file URL (Sports_data.json) skips event_cats.txt entirely.
+      final skipped = await StreamDecryptor.fetchEventCategories(
+        httpFetcher: fakeFetch,
+      );
+      expect(skipped, isEmpty);
+      expect(requests, 0);
+
+      // Directory URL caches 404 per baseUrl.
+      StreamDecryptor.setEventsEndpoints(
+        apiUrl: 'https://dir-events.example/',
+        proxyUrl: '',
+      );
       final first = await StreamDecryptor.fetchEventCategories(
         httpFetcher: fakeFetch,
       );
       final second = await StreamDecryptor.fetchEventCategories(
         httpFetcher: fakeFetch,
       );
-
       expect(first, isEmpty);
       expect(second, isEmpty);
       expect(requests, 1);

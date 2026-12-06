@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, mapEquals;
 
 import '../../models/announcement.dart';
 import '../../models/app_ui_config.dart';
@@ -598,6 +598,17 @@ class CatalogRepository {
     }
   }
 
+  bool _inlineStreamsChanged(
+    List<Map<String, dynamic>> prev,
+    List<Map<String, dynamic>> next,
+  ) {
+    if (prev.length != next.length) return true;
+    for (int i = 0; i < prev.length; i++) {
+      if (!mapEquals(prev[i], next[i])) return true;
+    }
+    return false;
+  }
+
   bool _eventsChanged(List<SportEvent> prev, List<SportEvent> next) {
     if (prev.length != next.length) return true;
     for (int i = 0; i < prev.length; i++) {
@@ -609,6 +620,7 @@ class CatalogRepository {
           a.startTime != b.startTime ||
           a.endTime != b.endTime ||
           a.linkNames.length != b.linkNames.length ||
+          _inlineStreamsChanged(a.inlineStreams, b.inlineStreams) ||
           a.channels.length != b.channels.length) {
         return true;
       }

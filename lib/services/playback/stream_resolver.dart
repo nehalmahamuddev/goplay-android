@@ -41,10 +41,25 @@ class DefaultStreamResolver implements StreamResolver {
     );
   }
 
+  List<Channel>? _resolveInlineStreams(SportEvent event) {
+    if (event.inlineStreams.isEmpty) return null;
+    return StreamDecryptor.channelsFromRawStreams(
+      event.inlineStreams,
+      eventId: event.id,
+      logo: event.banner,
+    );
+  }
+
   @override
   List<Channel>? getCachedEventStreams(SportEvent event) {
+    final inline = _resolveInlineStreams(event);
+    if (inline != null) return inline;
     final linksPath = event.links;
-    if (linksPath == null || linksPath.isEmpty) return null;
+    if (linksPath == null ||
+        linksPath.isEmpty ||
+        linksPath.startsWith('inline://')) {
+      return null;
+    }
     return StreamDecryptor.getCachedStreams(linksPath, event.id);
   }
 
@@ -53,8 +68,12 @@ class DefaultStreamResolver implements StreamResolver {
     SportEvent event, {
     bool forceRefresh = false,
   }) async {
+    final inline = _resolveInlineStreams(event);
+    if (inline != null) return inline;
     final linksPath = event.links;
-    if (linksPath == null || linksPath.isEmpty) return const <Channel>[];
+    if (linksPath == null || linksPath.isEmpty || linksPath.startsWith('inline://')) {
+      return const <Channel>[];
+    }
     return StreamDecryptor.fetchAndDecryptStreams(
       linksPath: linksPath,
       eventId: event.id,
