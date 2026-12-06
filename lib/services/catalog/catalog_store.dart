@@ -80,6 +80,12 @@ abstract interface class CatalogStore {
   String? getLocalEventsBaseUrl();
   Future<void> saveLocalEventsBaseUrl(String baseUrl);
 
+  String? getLocalEventsApiUrl();
+  Future<void> saveLocalEventsApiUrl(String? apiUrl);
+
+  String? getLocalEventsProxyUrl();
+  Future<void> saveLocalEventsProxyUrl(String? proxyUrl);
+
   bool hasLocalUiConfig();
   AppUiConfig getLocalUiConfig();
   Future<void> saveLocalUiConfig(AppUiConfig config);
@@ -103,6 +109,8 @@ class InMemoryCatalogStore implements CatalogStore {
   int? _channelsVersion;
   int? _eventsVersion;
   String? _eventsBaseUrl;
+  String? _eventsApiUrl;
+  String? _eventsProxyUrl;
   AppUiConfig? _uiConfig;
   int? _uiConfigVersion;
 
@@ -217,6 +225,22 @@ class InMemoryCatalogStore implements CatalogStore {
   }
 
   @override
+  String? getLocalEventsApiUrl() => _eventsApiUrl;
+
+  @override
+  Future<void> saveLocalEventsApiUrl(String? apiUrl) async {
+    _eventsApiUrl = apiUrl;
+  }
+
+  @override
+  String? getLocalEventsProxyUrl() => _eventsProxyUrl;
+
+  @override
+  Future<void> saveLocalEventsProxyUrl(String? proxyUrl) async {
+    _eventsProxyUrl = proxyUrl;
+  }
+
+  @override
   bool hasLocalUiConfig() => _uiConfig != null;
 
   @override
@@ -253,6 +277,8 @@ class InMemoryCatalogStore implements CatalogStore {
     _channelsVersion = null;
     _eventsVersion = null;
     _eventsBaseUrl = null;
+    _eventsApiUrl = null;
+    _eventsProxyUrl = null;
     _uiConfig = null;
     _uiConfigVersion = null;
   }

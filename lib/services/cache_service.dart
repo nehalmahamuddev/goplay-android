@@ -37,6 +37,8 @@ class CacheService implements CatalogStore, PreferencesStore {
   AppUiConfig? _uiConfigMemo;
   int? _channelsVersionMemo;
   String? _eventsBaseUrlMemo;
+  String? _eventsApiUrlMemo;
+  String? _eventsProxyUrlMemo;
 
   static const String _m3uChannelsPrefix = 'm3u_channels_';
   static const String _m3uMetaPrefix = 'm3u_meta_';
@@ -55,6 +57,8 @@ class CacheService implements CatalogStore, PreferencesStore {
     _uiConfigMemo = null;
     _channelsVersionMemo = null;
     _eventsBaseUrlMemo = null;
+    _eventsApiUrlMemo = null;
+    _eventsProxyUrlMemo = null;
   }
 
   /// Reads a Hive box without throwing when the box failed to open at startup.
@@ -404,12 +408,20 @@ class CacheService implements CatalogStore, PreferencesStore {
     await _boxOrNull(AppConstants.settingsBox)?.put('events_version', version);
   }
 
+  String? _readSettingString(String key) {
+    final raw = _boxOrNull(AppConstants.settingsBox)?.get(key);
+    if (raw is String) {
+      return raw.trim();
+    }
+    return null;
+  }
+
   @override
   String? getLocalEventsBaseUrl() {
     if (_eventsBaseUrlMemo != null) return _eventsBaseUrlMemo;
-    final raw = _boxOrNull(AppConstants.settingsBox)?.get('events_base_url');
-    if (raw is String && raw.trim().isNotEmpty) {
-      return _eventsBaseUrlMemo = raw.trim();
+    final raw = _readSettingString('events_base_url');
+    if (raw != null && raw.isNotEmpty) {
+      return _eventsBaseUrlMemo = raw;
     }
     return null;
   }
@@ -420,6 +432,50 @@ class CacheService implements CatalogStore, PreferencesStore {
     if (trimmed.isEmpty) return;
     _eventsBaseUrlMemo = trimmed;
     await _boxOrNull(AppConstants.settingsBox)?.put('events_base_url', trimmed);
+  }
+
+  @override
+  String? getLocalEventsApiUrl() {
+    if (_eventsApiUrlMemo != null) return _eventsApiUrlMemo;
+    final raw = _readSettingString('events_api_url');
+    if (raw != null && raw.isNotEmpty) {
+      return _eventsApiUrlMemo = raw;
+    }
+    return null;
+  }
+
+  @override
+  Future<void> saveLocalEventsApiUrl(String? apiUrl) async {
+    final trimmed = apiUrl?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      _eventsApiUrlMemo = null;
+      await _boxOrNull(AppConstants.settingsBox)?.delete('events_api_url');
+      return;
+    }
+    _eventsApiUrlMemo = trimmed;
+    await _boxOrNull(AppConstants.settingsBox)?.put('events_api_url', trimmed);
+  }
+
+  @override
+  String? getLocalEventsProxyUrl() {
+    if (_eventsProxyUrlMemo != null) return _eventsProxyUrlMemo;
+    final raw = _readSettingString('events_proxy_url');
+    if (raw != null) {
+      return _eventsProxyUrlMemo = raw;
+    }
+    return null;
+  }
+
+  @override
+  Future<void> saveLocalEventsProxyUrl(String? proxyUrl) async {
+    if (proxyUrl == null) {
+      _eventsProxyUrlMemo = null;
+      await _boxOrNull(AppConstants.settingsBox)?.delete('events_proxy_url');
+      return;
+    }
+    final trimmed = proxyUrl.trim();
+    _eventsProxyUrlMemo = trimmed;
+    await _boxOrNull(AppConstants.settingsBox)?.put('events_proxy_url', trimmed);
   }
 
   @override
@@ -434,6 +490,8 @@ class CacheService implements CatalogStore, PreferencesStore {
     await settingsBox?.delete('channels_version');
     await settingsBox?.delete('events_version');
     await settingsBox?.delete('events_base_url');
+    await settingsBox?.delete('events_api_url');
+    await settingsBox?.delete('events_proxy_url');
     await settingsBox?.delete('ui_config');
     await settingsBox?.delete('ui_config_json');
     await settingsBox?.delete('ui_config_version');

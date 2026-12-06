@@ -31,10 +31,12 @@ abstract interface class RemoteCatalogAdapter {
   Future<AppUiConfig?> getUiConfig();
   Future<List<SportEvent>> fetchLiveEvents({
     String? baseUrl,
+    List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
   });
   Future<Map<String, String>> fetchEventCategories({String? baseUrl});
   Future<String?> getEventsBaseUrl();
+  Future<EventsEndpointConfig?> getEventsEndpointConfig();
   Future<List<Channel>> fetchPlayzCategoryChannels({
     required String endpoint,
     required String categoryId,
@@ -47,6 +49,10 @@ abstract interface class RemoteCatalogAdapter {
   /// Emits normalized `events_base_url` values pushed by Supabase Realtime
   /// whenever the admin updates `app_settings.events_base_url`.
   Stream<String> watchEventsBaseUrlChanges();
+
+  /// Emits structured [EventsEndpointConfig] pushed by Supabase Realtime whenever
+  /// `events_base_url`, `events_api_url`, or `events_proxy_url` changes.
+  Stream<EventsEndpointConfig> watchEventsEndpointChanges();
 }
 
 /// Production [RemoteCatalogAdapter] backed by [SupabaseService], Supabase
@@ -102,10 +108,12 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
   @override
   Future<List<SportEvent>> fetchLiveEvents({
     String? baseUrl,
+    List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
   }) =>
       StreamDecryptor.fetchLiveEvents(
         customBaseUrl: baseUrl,
+        fallbackBaseUrls: fallbackBaseUrls,
         forceRefresh: forceRefresh,
       );
 
@@ -115,6 +123,10 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
 
   @override
   Future<String?> getEventsBaseUrl() => _supabase.getEventsBaseUrl();
+
+  @override
+  Future<EventsEndpointConfig?> getEventsEndpointConfig() =>
+      _supabase.getEventsEndpointConfig();
 
   @override
   Future<List<Channel>> fetchPlayzCategoryChannels({
@@ -174,14 +186,23 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
   }
 
   @override
-  Stream<String> watchEventsBaseUrlChanges() {
-    final client = _resolveRealtimeClient();
-    if (client == null) return const Stream<String>.empty();
+  Stream<String> watchEventsBaseUrlChanges() =>
+      watchEventsEndpointChanges()
+          .map((config) {
+            final candidates = config.toCandidateBaseUrls();
+            return candidates.isNotEmpty ? candidates.first : '';
+          })
+          .where((url) => url.isNotEmpty);
 
-    late final StreamController<String> controller;
+  @override
+  Stream<EventsEndpointConfig> watchEventsEndpointChanges() {
+    final client = _resolveRealtimeClient();
+    if (client == null) return const Stream<EventsEndpointConfig>.empty();
+
+    late final StreamController<EventsEndpointConfig> controller;
     RealtimeChannel? channel;
 
-    controller = StreamController<String>.broadcast(
+    controller = StreamController<EventsEndpointConfig>.broadcast(
       onListen: () {
         try {
           channel = client
@@ -196,11 +217,14 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
                   value: 1,
                 ),
                 callback: (payload) {
-                  final rawUrl = payload.newRecord['events_base_url'];
-                  if (rawUrl is String && rawUrl.trim().isNotEmpty) {
-                    if (!controller.isClosed) {
-                      controller.add(rawUrl.trim());
-                    }
+                  final record = payload.newRecord;
+                  final config = EventsEndpointConfig(
+                    baseUrl: (record['events_base_url'] as String?)?.trim(),
+                    apiUrl: (record['events_api_url'] as String?)?.trim(),
+                    proxyUrl: (record['events_proxy_url'] as String?)?.trim(),
+                  );
+                  if (!config.isEmpty && !controller.isClosed) {
+                    controller.add(config);
                   }
                 },
               )

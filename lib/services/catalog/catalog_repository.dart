@@ -71,41 +71,144 @@ class CatalogRepository {
   Stream<String> watchEventsBaseUrlChanges() =>
       _remote.watchEventsBaseUrlChanges();
 
-  /// Resolves the active events base URL from local storage first (never hits DB).
-  String getEffectiveEventsBaseUrl() {
-    final local = _store.getLocalEventsBaseUrl();
-    final effective = StreamDecryptor.normalizeBaseUrl(
-      local ?? StreamDecryptor.defaultBaseProUrl,
+  Stream<EventsEndpointConfig> watchEventsEndpointChanges() =>
+      _remote.watchEventsEndpointChanges();
+
+  /// Resolves ordered candidate events base URLs (`proxy + api` first,
+  /// direct `api_url` fallback second) from local storage/defaults and primes
+  /// [StreamDecryptor] without querying DB.
+  List<String> getEffectiveEventsCandidateUrls() {
+    final localBase = _store.getLocalEventsBaseUrl();
+    final localApi = _store.getLocalEventsApiUrl();
+    final localProxy = _store.getLocalEventsProxyUrl();
+
+    if (localApi != null && localApi.trim().isNotEmpty) {
+      StreamDecryptor.setEventsEndpoints(
+        baseUrl: localBase,
+        apiUrl: localApi,
+        proxyUrl: localProxy ?? '',
+      );
+      return StreamDecryptor.activeCandidateBaseUrls;
+    }
+
+    if (localBase != null && localBase.trim().isNotEmpty) {
+      StreamDecryptor.setBaseProUrl(localBase);
+      return StreamDecryptor.activeCandidateBaseUrls;
+    }
+
+    StreamDecryptor.setEventsEndpoints(
+      apiUrl: StreamDecryptor.defaultEventsApiUrl,
+      proxyUrl: StreamDecryptor.defaultEventsProxyUrl,
     );
-    StreamDecryptor.setBaseProUrl(effective);
-    return effective;
+    return StreamDecryptor.activeCandidateBaseUrls;
+  }
+
+  /// Resolves the active primary events base URL from local storage first (never hits DB).
+  String getEffectiveEventsBaseUrl() => getEffectiveEventsCandidateUrls().first;
+
+  /// Applies remote structured events endpoint URLs (`api_url`, `proxy_url`, and
+  /// `events_base_url`) if any field differs from local storage.
+  Future<bool> applyRemoteEventsEndpoints({
+    String? baseUrl,
+    String? apiUrl,
+    String? proxyUrl,
+  }) async {
+    final hasApi = apiUrl != null && apiUrl.trim().isNotEmpty;
+    final hasBase = baseUrl != null && baseUrl.trim().isNotEmpty;
+    final hasProxy = proxyUrl != null && proxyUrl.trim().isNotEmpty;
+    if (!hasApi && !hasBase && !hasProxy) return false;
+
+    final effectiveApi = hasApi
+        ? apiUrl
+        : (hasProxy
+            ? (_store.getLocalEventsApiUrl() ??
+                StreamDecryptor.defaultEventsApiUrl)
+            : null);
+
+    final resolved = StreamDecryptor.normalizeEndpointConfig(
+      baseUrl: baseUrl,
+      apiUrl: effectiveApi,
+      proxyUrl: proxyUrl,
+    );
+    final nextBase = resolved.baseUrl;
+    final nextApi = resolved.apiUrl;
+    final nextProxy = resolved.proxyUrl;
+
+    final currentBase = _store.getLocalEventsBaseUrl();
+    final currentApi = _store.getLocalEventsApiUrl();
+    final currentProxy = _store.getLocalEventsProxyUrl();
+
+    final baseUnchanged = currentBase != null &&
+        StreamDecryptor.normalizeBaseUrl(currentBase) == nextBase;
+    final apiUnchanged = nextApi == null
+        ? true
+        : (currentApi != null &&
+            StreamDecryptor.normalizeBaseUrl(currentApi) == nextApi);
+    final proxyUnchanged = nextProxy == null
+        ? true
+        : StreamDecryptor.normalizeOptionalUrl(currentProxy) == nextProxy;
+
+    if (nextApi != null) {
+      StreamDecryptor.setEventsEndpoints(
+        baseUrl: nextBase,
+        apiUrl: nextApi,
+        proxyUrl: nextProxy ?? '',
+      );
+    } else {
+      StreamDecryptor.setBaseProUrl(nextBase);
+    }
+
+    if (baseUnchanged && apiUnchanged && proxyUnchanged) {
+      return false;
+    }
+
+    await _store.saveLocalEventsBaseUrl(nextBase);
+    if (nextApi != null) {
+      await _store.saveLocalEventsApiUrl(nextApi);
+      await _store.saveLocalEventsProxyUrl(nextProxy ?? '');
+    }
+    return true;
   }
 
   /// Applies a remote `events_base_url` if it differs from the locally saved one.
   /// Returns `true` when the URL actually changed.
-  Future<bool> applyRemoteEventsBaseUrl(String rawUrl) async {
-    final normalized = StreamDecryptor.normalizeBaseUrl(rawUrl);
-    final currentLocal = _store.getLocalEventsBaseUrl();
-    if (currentLocal != null &&
-        StreamDecryptor.normalizeBaseUrl(currentLocal) == normalized) {
-      StreamDecryptor.setBaseProUrl(normalized);
-      return false;
-    }
-    await _store.saveLocalEventsBaseUrl(normalized);
-    StreamDecryptor.setBaseProUrl(normalized);
-    return true;
-  }
+  Future<bool> applyRemoteEventsBaseUrl(String rawUrl) =>
+      applyRemoteEventsEndpoints(baseUrl: rawUrl);
 
-  /// Handles an immediate Realtime push when the admin changes `events_base_url`.
-  Future<void> onRemoteEventsBaseUrlChanged(String rawUrl) async {
-    final changed = await applyRemoteEventsBaseUrl(rawUrl);
+  Future<void> _handleRemoteEventsEndpointUpdate({
+    String? baseUrl,
+    String? apiUrl,
+    String? proxyUrl,
+    required String logDetail,
+  }) async {
+    final changed = await applyRemoteEventsEndpoints(
+      baseUrl: baseUrl,
+      apiUrl: apiUrl,
+      proxyUrl: proxyUrl,
+    );
     if (changed) {
       debugPrint(
-        'CatalogRepository: Admin updated events_base_url -> $rawUrl; refreshing events...',
+        'CatalogRepository: Admin updated $logDetail; refreshing events...',
       );
       await refreshEventsDirectly(force: true);
     }
   }
+
+  /// Handles an immediate Realtime push when the admin changes `events_base_url`.
+  Future<void> onRemoteEventsBaseUrlChanged(String rawUrl) =>
+      _handleRemoteEventsEndpointUpdate(
+        baseUrl: rawUrl,
+        logDetail: 'events_base_url -> $rawUrl',
+      );
+
+  /// Handles an immediate Realtime push when `events_api_url` or `events_proxy_url` changes.
+  Future<void> onRemoteEventsEndpointChanged(EventsEndpointConfig config) =>
+      _handleRemoteEventsEndpointUpdate(
+        baseUrl: config.baseUrl,
+        apiUrl: config.apiUrl,
+        proxyUrl: config.proxyUrl,
+        logDetail: 'events endpoint -> ${config.apiUrl ?? config.baseUrl}',
+      );
 
   // ─── Unified Channel & Category Catalog ─────────────────────────────────
 
@@ -428,20 +531,22 @@ class CatalogRepository {
   /// If fetching fails, preserves cached events and runs a throttled (max 1x / 2 min)
   /// DB check for `events_base_url` in case Realtime missed an admin domain swap.
   Future<bool> refreshEventsDirectly({bool force = false}) async {
-    var baseUrl = getEffectiveEventsBaseUrl();
+    var candidates = getEffectiveEventsCandidateUrls();
 
     try {
       var directEvents = await _remote.fetchLiveEvents(
-        baseUrl: baseUrl,
+        baseUrl: candidates.first,
+        fallbackBaseUrls: candidates.skip(1).toList(growable: false),
         forceRefresh: force,
       );
 
       if (directEvents.isEmpty) {
         final recovered = await _tryRecoverEventsBaseUrlOnError();
-        if (recovered != null) {
-          baseUrl = recovered;
+        if (recovered != null && recovered.isNotEmpty) {
+          candidates = recovered;
           directEvents = await _remote.fetchLiveEvents(
-            baseUrl: baseUrl,
+            baseUrl: candidates.first,
+            fallbackBaseUrls: candidates.skip(1).toList(growable: false),
             forceRefresh: true,
           );
         }
@@ -464,7 +569,7 @@ class CatalogRepository {
     }
   }
 
-  Future<String?> _tryRecoverEventsBaseUrlOnError() async {
+  Future<List<String>?> _tryRecoverEventsBaseUrlOnError() async {
     final now = _now();
     if (_lastEventsDbFallbackCheckAt != null &&
         now.difference(_lastEventsDbFallbackCheckAt!) <
@@ -474,10 +579,20 @@ class CatalogRepository {
     _lastEventsDbFallbackCheckAt = now;
 
     try {
+      final config = await _remote.getEventsEndpointConfig();
+      if (config != null && !config.isEmpty) {
+        final changed = await applyRemoteEventsEndpoints(
+          baseUrl: config.baseUrl,
+          apiUrl: config.apiUrl,
+          proxyUrl: config.proxyUrl,
+        );
+        return changed ? getEffectiveEventsCandidateUrls() : null;
+      }
+
       final remoteUrl = await _remote.getEventsBaseUrl();
       if (remoteUrl == null || remoteUrl.trim().isEmpty) return null;
       final changed = await applyRemoteEventsBaseUrl(remoteUrl);
-      return changed ? getEffectiveEventsBaseUrl() : null;
+      return changed ? getEffectiveEventsCandidateUrls() : null;
     } catch (_) {
       return null;
     }
@@ -539,6 +654,7 @@ class CatalogRepository {
 
   Future<void> clearAllCache() async {
     await _store.clearAllCache();
+    StreamDecryptor.clearEventsCaches();
     _notify(CatalogSection.values.toSet());
   }
 
@@ -591,14 +707,25 @@ class CatalogRepository {
       final remoteEventsVer = remoteVersions['events_version'] as int?;
       final remoteUiVer = remoteVersions['ui_config_version'] as int?;
       final remoteEventsBaseUrl = remoteVersions['events_base_url'] as String?;
+      final remoteEventsApiUrl = remoteVersions['events_api_url'] as String?;
+      final remoteEventsProxyUrl =
+          remoteVersions['events_proxy_url'] as String?;
 
       var eventsBaseUrlChanged = false;
-      if (remoteEventsBaseUrl != null && remoteEventsBaseUrl.trim().isNotEmpty) {
-        eventsBaseUrlChanged =
-            await applyRemoteEventsBaseUrl(remoteEventsBaseUrl);
+      if ((remoteEventsBaseUrl != null &&
+              remoteEventsBaseUrl.trim().isNotEmpty) ||
+          (remoteEventsApiUrl != null &&
+              remoteEventsApiUrl.trim().isNotEmpty) ||
+          (remoteEventsProxyUrl != null &&
+              remoteEventsProxyUrl.trim().isNotEmpty)) {
+        eventsBaseUrlChanged = await applyRemoteEventsEndpoints(
+          baseUrl: remoteEventsBaseUrl,
+          apiUrl: remoteEventsApiUrl,
+          proxyUrl: remoteEventsProxyUrl,
+        );
       } else {
-        // Ensure local/default base URL is primed into StreamDecryptor
-        getEffectiveEventsBaseUrl();
+        // Ensure local/default base URLs are primed into StreamDecryptor
+        getEffectiveEventsCandidateUrls();
       }
 
       final localChannelsVer = _store.getLocalChannelsVersion();
@@ -669,8 +796,10 @@ class CatalogRepository {
           _store.getLocalEvents().isEmpty) {
         try {
           debugPrint('CatalogRepository: Syncing live events...');
+          final candidates = getEffectiveEventsCandidateUrls();
           final directEvents = await _remote.fetchLiveEvents(
-            baseUrl: getEffectiveEventsBaseUrl(),
+            baseUrl: candidates.first,
+            fallbackBaseUrls: candidates.skip(1).toList(growable: false),
             forceRefresh: eventsBaseUrlChanged,
           );
           if (directEvents.isNotEmpty) {

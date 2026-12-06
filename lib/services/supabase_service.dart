@@ -7,6 +7,7 @@ import '../models/announcement.dart';
 import '../models/hero_banner_item.dart';
 import '../models/stream_server.dart';
 import '../models/app_ui_config.dart';
+import 'stream_decryptor.dart';
 
 /// Service for all Supabase database operations
 class SupabaseService {
@@ -21,7 +22,9 @@ class SupabaseService {
     try {
       final response = await client
           .from('app_settings')
-          .select('channels_version, events_version, ui_config_version, ui_config, events_base_url')
+          .select(
+            'channels_version, events_version, ui_config_version, ui_config, events_base_url, events_api_url, events_proxy_url',
+          )
           .eq('id', 1)
           .maybeSingle();
       return response;
@@ -30,21 +33,35 @@ class SupabaseService {
     }
   }
 
-  /// Lightweight fetch of just the admin-configured events base URL.
-  Future<String?> getEventsBaseUrl() async {
+  /// Fetches structured events `api_url`, `proxy_url`, and effective `baseUrl`.
+  Future<EventsEndpointConfig?> getEventsEndpointConfig() async {
     final client = _client;
     if (client == null) return null;
     try {
       final response = await client
           .from('app_settings')
-          .select('events_base_url')
+          .select('events_base_url, events_api_url, events_proxy_url')
           .eq('id', 1)
           .maybeSingle();
-      final url = response?['events_base_url'] as String?;
-      return url != null && url.trim().isNotEmpty ? url.trim() : null;
+      if (response == null) return null;
+
+      final config = EventsEndpointConfig(
+        baseUrl: (response['events_base_url'] as String?)?.trim(),
+        apiUrl: (response['events_api_url'] as String?)?.trim(),
+        proxyUrl: (response['events_proxy_url'] as String?)?.trim(),
+      );
+      return config.isEmpty ? null : config;
     } catch (e) {
       return null;
     }
+  }
+
+  /// Lightweight fetch of just the admin-configured events base URL.
+  Future<String?> getEventsBaseUrl() async {
+    final config = await getEventsEndpointConfig();
+    if (config == null) return null;
+    final candidates = config.toCandidateBaseUrls();
+    return candidates.isNotEmpty ? candidates.first : null;
   }
 
   // ─── Channels ───────────────────────────────────────────────

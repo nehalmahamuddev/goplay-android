@@ -12,6 +12,7 @@ import 'package:goplay/services/catalog/catalog_store.dart';
 import 'package:goplay/services/catalog/preferences_store.dart';
 import 'package:goplay/services/catalog/remote_catalog_adapter.dart';
 import 'package:goplay/services/category_m3u_service.dart';
+import 'package:goplay/services/stream_decryptor.dart';
 
 class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   Map<String, dynamic>? versions;
@@ -74,11 +75,17 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   Future<List<HeroBannerItem>> getHeroBanners() async => banners;
 
   String? eventsBaseUrl;
+  EventsEndpointConfig? eventsEndpointConfig;
   int getEventsBaseUrlCalls = 0;
+  int getEventsEndpointConfigCalls = 0;
   int fetchLiveEventsCalls = 0;
   String? lastFetchedEventsBaseUrl;
+  List<String>? lastFetchedFallbackBaseUrls;
   final StreamController<String> eventsBaseUrlChangesController =
       StreamController<String>.broadcast();
+  final StreamController<EventsEndpointConfig>
+      eventsEndpointChangesController =
+      StreamController<EventsEndpointConfig>.broadcast();
 
   @override
   Future<AppUiConfig?> getUiConfig() async => uiConfig;
@@ -86,10 +93,12 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   @override
   Future<List<SportEvent>> fetchLiveEvents({
     String? baseUrl,
+    List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
   }) async {
     fetchLiveEventsCalls++;
     lastFetchedEventsBaseUrl = baseUrl;
+    lastFetchedFallbackBaseUrls = fallbackBaseUrls;
     return liveEvents;
   }
 
@@ -101,6 +110,12 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   Future<String?> getEventsBaseUrl() async {
     getEventsBaseUrlCalls++;
     return eventsBaseUrl;
+  }
+
+  @override
+  Future<EventsEndpointConfig?> getEventsEndpointConfig() async {
+    getEventsEndpointConfigCalls++;
+    return eventsEndpointConfig;
   }
 
   @override
@@ -116,6 +131,10 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   @override
   Stream<String> watchEventsBaseUrlChanges() =>
       eventsBaseUrlChangesController.stream;
+
+  @override
+  Stream<EventsEndpointConfig> watchEventsEndpointChanges() =>
+      eventsEndpointChangesController.stream;
 }
 
 Channel _channel(
@@ -558,6 +577,218 @@ void main() {
       final localDbChannels = store.getLocalChannels();
       // b1 (belonging to Direct M3U 'bangla') must have been expunged
       expect(localDbChannels.map((c) => c.id), ['m1']);
+    });
+
+    test('sync persists events_api_url and events_proxy_url and passes direct fallback to live event fetch', () async {
+      StreamDecryptor.resetEndpointStateForTest();
+      final store = InMemoryCatalogStore();
+      final remote = _FakeRemoteCatalogAdapter()
+        ..versions = {
+          'channels_version': 1,
+          'events_version': 8180,
+          'events_api_url': 'https://tourniquest.site/',
+          'events_proxy_url': 'https://late-star-9f28.test33644.workers.dev/',
+          'events_base_url':
+              'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+        }
+        ..liveEvents = [
+          SportEvent(
+            id: 'ev_tq_1',
+            sport: 'Football',
+            league: 'UCL',
+            homeTeam: const Team(name: 'Arsenal'),
+            awayTeam: const Team(name: 'PSG'),
+            startTime: DateTime.utc(2026, 12, 6, 19, 0),
+            status: 'live',
+            links: 'pro/ucl.txt',
+          ),
+        ];
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+      );
+
+      await repo.sync();
+
+      expect(store.getLocalEventsApiUrl(), 'https://tourniquest.site/');
+      expect(
+        store.getLocalEventsProxyUrl(),
+        'https://late-star-9f28.test33644.workers.dev/',
+      );
+      expect(
+        store.getLocalEventsBaseUrl(),
+        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+      );
+      expect(
+        remote.lastFetchedEventsBaseUrl,
+        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+      );
+      expect(
+        remote.lastFetchedFallbackBaseUrls,
+        ['https://tourniquest.site/'],
+      );
+      expect(StreamDecryptor.eventsApiUrl, 'https://tourniquest.site/');
+      expect(
+        StreamDecryptor.eventsProxyUrl,
+        'https://late-star-9f28.test33644.workers.dev/',
+      );
+    });
+
+    test('onRemoteEventsEndpointChanged updates api/proxy URLs and refreshes immediately', () async {
+      StreamDecryptor.resetEndpointStateForTest();
+      final store = InMemoryCatalogStore();
+      await store.saveLocalEventsApiUrl('https://old-api.example/');
+      await store.saveLocalEventsProxyUrl('https://old-proxy.example/');
+      await store.saveLocalEventsBaseUrl(
+        'https://old-proxy.example/https://old-api.example/',
+      );
+
+      final remote = _FakeRemoteCatalogAdapter()
+        ..liveEvents = [
+          SportEvent(
+            id: 'ev_rt_1',
+            sport: 'Cricket',
+            league: 'BPL',
+            homeTeam: const Team(name: 'Dhaka'),
+            awayTeam: const Team(name: 'Sylhet'),
+            startTime: DateTime.utc(2026, 12, 6, 18, 0),
+            status: 'live',
+          ),
+        ];
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+      );
+
+      await repo.onRemoteEventsEndpointChanged(
+        const EventsEndpointConfig(
+          apiUrl: 'https://tourniquest.site',
+          proxyUrl: 'https://late-star-9f28.test33644.workers.dev',
+        ),
+      );
+
+      expect(store.getLocalEventsApiUrl(), 'https://tourniquest.site/');
+      expect(
+        store.getLocalEventsProxyUrl(),
+        'https://late-star-9f28.test33644.workers.dev/',
+      );
+      expect(
+        store.getLocalEventsBaseUrl(),
+        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+      );
+      expect(remote.fetchLiveEventsCalls, 1);
+      expect(
+        remote.lastFetchedFallbackBaseUrls,
+        ['https://tourniquest.site/'],
+      );
+    });
+
+    test('refreshEventsDirectly recovers structured api and proxy config when initial fetch is empty', () async {
+      StreamDecryptor.resetEndpointStateForTest();
+      final store = InMemoryCatalogStore();
+      await store.saveLocalEventsBaseUrl('https://dead.example/');
+
+      final remote = _FakeRemoteCatalogAdapter()
+        ..eventsEndpointConfig = const EventsEndpointConfig(
+          apiUrl: 'https://tourniquest.site/',
+          proxyUrl: 'https://late-star-9f28.test33644.workers.dev/',
+          baseUrl:
+              'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+        );
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+        now: () => DateTime.utc(2026, 12, 6, 15, 0),
+      );
+
+      await repo.refreshEventsDirectly();
+
+      expect(remote.getEventsEndpointConfigCalls, 1);
+      expect(store.getLocalEventsApiUrl(), 'https://tourniquest.site/');
+      expect(
+        store.getLocalEventsProxyUrl(),
+        'https://late-star-9f28.test33644.workers.dev/',
+      );
+      expect(
+        remote.lastFetchedEventsBaseUrl,
+        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+      );
+      expect(
+        remote.lastFetchedFallbackBaseUrls,
+        ['https://tourniquest.site/'],
+      );
+    });
+
+    test('clearAllCache resets event_cats 404 memo and null proxy disables old proxy cleanly', () async {
+      StreamDecryptor.resetEndpointStateForTest();
+      final store = InMemoryCatalogStore();
+      final remote = _FakeRemoteCatalogAdapter();
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+      );
+
+      // Simulate proxy disabled while stale events_base_url still holds proxy+api.
+      final changed = await repo.applyRemoteEventsEndpoints(
+        baseUrl: 'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+        apiUrl: 'https://tourniquest.site/',
+        proxyUrl: null,
+      );
+      expect(changed, isTrue);
+      expect(store.getLocalEventsBaseUrl(), 'https://tourniquest.site/');
+      expect(store.getLocalEventsProxyUrl(), '');
+      expect(repo.getEffectiveEventsCandidateUrls(), ['https://tourniquest.site/']);
+
+      // Simulate proxy-only update enabling worker prefix over existing api_url.
+      final proxyEnabled = await repo.applyRemoteEventsEndpoints(
+        proxyUrl: 'https://late-star-9f28.test33644.workers.dev/',
+      );
+      expect(proxyEnabled, isTrue);
+      expect(
+        store.getLocalEventsBaseUrl(),
+        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+      );
+
+      // Cache a 404 for event_cats.txt, verify skip, then clearAllCache must allow retry.
+      var reqCount = 0;
+      Future<({int statusCode, String body})> fakeFetch(
+        String url,
+        Map<String, String> headers,
+      ) async {
+        reqCount++;
+        return (statusCode: 404, body: 'Not Found');
+      }
+
+      await StreamDecryptor.fetchEventCategories(httpFetcher: fakeFetch);
+      await StreamDecryptor.fetchEventCategories(httpFetcher: fakeFetch);
+      expect(reqCount, 1);
+
+      await repo.clearAllCache();
+      await StreamDecryptor.fetchEventCategories(httpFetcher: fakeFetch);
+      expect(reqCount, 2);
     });
   });
 }

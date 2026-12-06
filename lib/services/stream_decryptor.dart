@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:dio/dio.dart';
 import 'package:encrypt/encrypt.dart' as enc;
 import '../models/channel.dart';
@@ -9,6 +9,51 @@ import '../models/drm_config.dart';
 import '../models/event.dart';
 import 'iptv/playlist_parser.dart';
 import 'iptv/stream_url_parser.dart';
+
+/// Immutable events API + proxy endpoint configuration synced from Supabase.
+class EventsEndpointConfig {
+  final String? baseUrl;
+  final String? apiUrl;
+  final String? proxyUrl;
+
+  const EventsEndpointConfig({
+    this.baseUrl,
+    this.apiUrl,
+    this.proxyUrl,
+  });
+
+  bool get isEmpty =>
+      (baseUrl?.trim().isEmpty ?? true) &&
+      (apiUrl?.trim().isEmpty ?? true) &&
+      (proxyUrl?.trim().isEmpty ?? true);
+
+  List<String> toCandidateBaseUrls() => StreamDecryptor.resolveCandidateBaseUrls(
+        baseUrl: baseUrl,
+        apiUrl: apiUrl,
+        proxyUrl: proxyUrl,
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EventsEndpointConfig &&
+          runtimeType == other.runtimeType &&
+          baseUrl == other.baseUrl &&
+          apiUrl == other.apiUrl &&
+          proxyUrl == other.proxyUrl;
+
+  @override
+  int get hashCode => Object.hash(baseUrl, apiUrl, proxyUrl);
+
+  @override
+  String toString() =>
+      'EventsEndpointConfig(baseUrl: $baseUrl, apiUrl: $apiUrl, proxyUrl: $proxyUrl)';
+}
+
+typedef StreamHttpFetcher = Future<({int statusCode, String body})> Function(
+  String url,
+  Map<String, String> headers,
+);
 
 /// Stream Decryptor & Parser for Live Events
 ///
@@ -35,24 +80,174 @@ class StreamDecryptor {
   static final enc.IV _ivPx =
       enc.IV(Uint8List.fromList(utf8.encode('WTlEvckd2UR41sdk')));
 
-  static const String defaultBaseProUrl = 'https://pabbdyzone.shop/';
+  static const String defaultEventsApiUrl = 'https://tourniquest.site/';
+  static const String defaultEventsProxyUrl =
+      'https://late-star-9f28.test33644.workers.dev/';
+  static const String defaultBaseProUrl =
+      'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/';
+
+  static String _activeEventsApiUrl = defaultEventsApiUrl;
+  static String _activeEventsProxyUrl = defaultEventsProxyUrl;
   static String _activeBaseProUrl = defaultBaseProUrl;
 
   /// Active base URL used for `events.txt`, `event_cats.txt`, and `pro/` streams.
   static String get baseProUrl => _activeBaseProUrl;
 
+  /// Active direct API origin URL without proxy prefix.
+  static String get eventsApiUrl => _activeEventsApiUrl;
+
+  /// Active worker/proxy prefix URL (empty string when direct-only).
+  static String get eventsProxyUrl => _activeEventsProxyUrl;
+
+  /// Ordered active candidate base URLs (`proxy+api` primary, direct `api` fallback).
+  static List<String> get activeCandidateBaseUrls => resolveCandidateBaseUrls(
+        baseUrl: _activeBaseProUrl,
+        apiUrl: _activeEventsApiUrl,
+        proxyUrl: _activeEventsProxyUrl,
+      );
+
   /// Normalizes a domain/base URL to always end with a single `/`.
   static String normalizeBaseUrl(String rawUrl) {
-    final trimmed = rawUrl.trim();
-    if (trimmed.isEmpty) return defaultBaseProUrl;
-    return trimmed.endsWith('/') ? trimmed : '$trimmed/';
+    final norm = normalizeOptionalUrl(rawUrl);
+    return norm.isEmpty ? defaultBaseProUrl : norm;
+  }
+
+  /// Normalizes an optional URL (`''` stays `''`, otherwise guarantees trailing `/`).
+  static String normalizeOptionalUrl(String? rawUrl) {
+    final trimmed = rawUrl?.trim() ?? '';
+    if (trimmed.isEmpty) return '';
+    return '${trimmed.replaceAll(RegExp(r'/+$'), '')}/';
+  }
+
+  static ({String proxyUrl, String apiUrl}) _splitProxiedBaseUrl(String baseUrl) {
+    final normalized = normalizeBaseUrl(baseUrl);
+    final innerIdx = normalized.indexOf(RegExp(r'https?://'), 8);
+    if (innerIdx > 8) {
+      return (
+        proxyUrl: normalizeOptionalUrl(normalized.substring(0, innerIdx)),
+        apiUrl: normalizeBaseUrl(normalized.substring(innerIdx)),
+      );
+    }
+    return (proxyUrl: '', apiUrl: normalized);
+  }
+
+  /// Single shared normalizer for structured (`baseUrl`, `apiUrl`, `proxyUrl`) triples.
+  static ({String baseUrl, String? apiUrl, String? proxyUrl}) normalizeEndpointConfig({
+    String? baseUrl,
+    String? apiUrl,
+    String? proxyUrl,
+  }) {
+    final cleanApi = normalizeOptionalUrl(apiUrl);
+    final cleanBase = normalizeOptionalUrl(baseUrl);
+
+    if (cleanApi.isNotEmpty) {
+      final cleanProxy = normalizeOptionalUrl(proxyUrl);
+      final combined = (cleanProxy.isNotEmpty && !cleanApi.startsWith(cleanProxy))
+          ? '$cleanProxy$cleanApi'
+          : (cleanBase.isNotEmpty && cleanProxy.isNotEmpty
+              ? cleanBase
+              : cleanApi);
+      return (baseUrl: combined, apiUrl: cleanApi, proxyUrl: cleanProxy);
+    }
+
+    if (cleanBase.isNotEmpty) {
+      final split = _splitProxiedBaseUrl(cleanBase);
+      if (split.proxyUrl.isNotEmpty) {
+        return (
+          baseUrl: cleanBase,
+          apiUrl: split.apiUrl,
+          proxyUrl: split.proxyUrl,
+        );
+      }
+      return (baseUrl: cleanBase, apiUrl: null, proxyUrl: null);
+    }
+
+    return (
+      baseUrl: defaultBaseProUrl,
+      apiUrl: defaultEventsApiUrl,
+      proxyUrl: defaultEventsProxyUrl,
+    );
+  }
+
+  /// Resolves ordered, deduplicated base URL candidates (`proxy+api` first,
+  /// direct `api_url` fallback second) without duplicating logic across callers.
+  static List<String> resolveCandidateBaseUrls({
+    String? baseUrl,
+    String? apiUrl,
+    String? proxyUrl,
+  }) {
+    final candidates = <String>[];
+    void addCandidate(String? raw) {
+      final norm = normalizeOptionalUrl(raw);
+      if (norm.isNotEmpty && !candidates.contains(norm)) {
+        candidates.add(norm);
+      }
+    }
+
+    final cleanApi = normalizeOptionalUrl(apiUrl);
+    final cleanProxy = normalizeOptionalUrl(proxyUrl);
+    final cleanBase = normalizeOptionalUrl(baseUrl);
+
+    if (cleanApi.isNotEmpty) {
+      if (cleanProxy.isNotEmpty && !cleanApi.startsWith(cleanProxy)) {
+        addCandidate('$cleanProxy$cleanApi');
+      }
+      if (cleanBase.isNotEmpty) {
+        addCandidate(cleanBase);
+      }
+      addCandidate(cleanApi);
+      return candidates;
+    }
+
+    if (cleanBase.isNotEmpty) {
+      addCandidate(cleanBase);
+      final split = _splitProxiedBaseUrl(cleanBase);
+      if (split.proxyUrl.isNotEmpty) {
+        addCandidate(split.apiUrl);
+      }
+      return candidates;
+    }
+
+    addCandidate(_activeBaseProUrl);
+    if (_activeEventsApiUrl.isNotEmpty) {
+      addCandidate(_activeEventsApiUrl);
+    }
+    return candidates;
   }
 
   /// Updates the active base URL in-memory and drops stale caches when changed.
   static bool setBaseProUrl(String newUrl) {
-    final normalized = normalizeBaseUrl(newUrl);
-    if (normalized == _activeBaseProUrl) return false;
-    _activeBaseProUrl = normalized;
+    final split = _splitProxiedBaseUrl(newUrl);
+    return setEventsEndpoints(
+      baseUrl: newUrl,
+      apiUrl: split.apiUrl,
+      proxyUrl: split.proxyUrl,
+    );
+  }
+
+  /// Updates active `api_url`, `proxy_url`, and effective primary `baseUrl`.
+  static bool setEventsEndpoints({
+    String? baseUrl,
+    String? apiUrl,
+    String? proxyUrl,
+  }) {
+    final resolved = normalizeEndpointConfig(
+      baseUrl: baseUrl,
+      apiUrl: apiUrl,
+      proxyUrl: proxyUrl,
+    );
+    final nextBase = resolved.baseUrl;
+    final nextApi = resolved.apiUrl ?? resolved.baseUrl;
+    final nextProxy = resolved.proxyUrl ?? '';
+
+    final changed = nextBase != _activeBaseProUrl ||
+        nextApi != _activeEventsApiUrl ||
+        nextProxy != _activeEventsProxyUrl;
+    if (!changed) return false;
+
+    _activeBaseProUrl = nextBase;
+    _activeEventsApiUrl = nextApi;
+    _activeEventsProxyUrl = nextProxy;
     clearEventsCaches();
     return true;
   }
@@ -62,6 +257,15 @@ class StreamDecryptor {
     _lastRawEventsData = '';
     _cachedLiveEvents = [];
     _streamCache.clear();
+    _missingEventCatsBaseUrls.clear();
+  }
+
+  @visibleForTesting
+  static void resetEndpointStateForTest() {
+    _activeEventsApiUrl = defaultEventsApiUrl;
+    _activeEventsProxyUrl = defaultEventsProxyUrl;
+    _activeBaseProUrl = defaultBaseProUrl;
+    clearEventsCaches();
   }
 
   static void _init() {
@@ -194,6 +398,7 @@ class StreamDecryptor {
   static final Map<String, ({DateTime cachedAt, String rawPayload, List<Channel> channels})> _streamCache = {};
   static String _lastRawEventsData = '';
   static List<SportEvent> _cachedLiveEvents = [];
+  static final Set<String> _missingEventCatsBaseUrls = <String>{};
 
   /// Returns cached streams for this event if available and fresh (< 3 mins).
   static List<Channel>? getCachedStreams(String linksPath, String eventId) {
@@ -206,7 +411,67 @@ class StreamDecryptor {
   }
 
   /// Fetches the raw encrypted file from `{baseProUrl}/{linksPath}`,
-  /// decrypts it on the fly, and returns parsed [Channel] objects.
+  static StreamHttpFetcher _resolveFetcher(
+    StreamHttpFetcher? httpFetcher, {
+    Duration timeout = const Duration(seconds: 10),
+  }) {
+    return httpFetcher ??
+        (url, headers) => _defaultHttpGet(url, headers, timeout: timeout);
+  }
+
+  static Future<({int statusCode, String body})> _defaultHttpGet(
+    String url,
+    Map<String, String> headers, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: timeout,
+        receiveTimeout: timeout,
+        headers: headers,
+        validateStatus: (status) => status != null && status < 500,
+      ),
+    );
+    final response = await dio.get<String>(url);
+    return (
+      statusCode: response.statusCode ?? 0,
+      body: response.data?.trim() ?? '',
+    );
+  }
+
+  static List<String> _mergeCandidateBaseUrls({
+    String? customBaseUrl,
+    List<String>? fallbackBaseUrls,
+  }) {
+    final merged = <String>[];
+    void addAllUnique(Iterable<String> urls) {
+      for (final raw in urls) {
+        final norm = normalizeOptionalUrl(raw);
+        if (norm.isNotEmpty && !merged.contains(norm)) {
+          merged.add(norm);
+        }
+      }
+    }
+
+    if (customBaseUrl != null && customBaseUrl.trim().isNotEmpty) {
+      addAllUnique(resolveCandidateBaseUrls(baseUrl: customBaseUrl));
+      if (fallbackBaseUrls == null &&
+          normalizeBaseUrl(customBaseUrl) == _activeBaseProUrl &&
+          _activeEventsApiUrl.isNotEmpty) {
+        addAllUnique([_activeEventsApiUrl]);
+      }
+    } else {
+      addAllUnique(activeCandidateBaseUrls);
+    }
+
+    if (fallbackBaseUrls != null) {
+      addAllUnique(fallbackBaseUrls);
+    }
+    return merged;
+  }
+
+  /// Resolves an event's relative `links` path (e.g., `pro/MTc2NjcwNjkyMTM2OA==.txt`),
+  /// trying `proxy + api` first and falling back to direct `api_url` on failure.
   ///
   /// When [forceRefresh] is `true`, performs raw-payload diffing so unchanged
   /// stream files cost 0ms CPU while channel updates propagate immediately.
@@ -216,7 +481,9 @@ class StreamDecryptor {
     String? eventTitle,
     String? logo,
     String? customBaseUrl,
+    List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
+    StreamHttpFetcher? httpFetcher,
   }) async {
     if (linksPath.isEmpty) return const [];
 
@@ -228,92 +495,105 @@ class StreamDecryptor {
       return cached.channels;
     }
 
-    final resolvedBase = normalizeBaseUrl(customBaseUrl ?? _activeBaseProUrl);
     final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final fullUrl = linksPath.startsWith('http')
-        ? linksPath
-        : '${resolvedBase.replaceAll(RegExp(r'/+$'), '')}/${linksPath.replaceAll(RegExp(r'^/+'), '')}?_t=$timestamp';
+    final cleanLinks = linksPath.replaceAll(RegExp(r'^/+'), '');
+    final requestUrls = linksPath.startsWith('http')
+        ? <String>[linksPath]
+        : _mergeCandidateBaseUrls(
+            customBaseUrl: customBaseUrl,
+            fallbackBaseUrls: fallbackBaseUrls,
+          )
+            .map(
+              (base) =>
+                  '${base.replaceAll(RegExp(r'/+$'), '')}/$cleanLinks?_t=$timestamp',
+            )
+            .toList(growable: false);
 
-    try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-        headers: {
-          'User-Agent': 'Dalvik/2.1.0',
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Pragma': 'no-cache',
-        },
-      ));
+    final fetch = _resolveFetcher(httpFetcher);
+    const headers = <String, String>{
+      'User-Agent': 'Dalvik/2.1.0',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'Pragma': 'no-cache',
+    };
 
-      final response = await dio.get<String>(fullUrl);
-      final raw = response.data?.trim() ?? '';
-      if (raw.isEmpty) return cached?.channels ?? const [];
+    for (final fullUrl in requestUrls) {
+      try {
+        final response = await fetch(fullUrl, headers);
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          continue;
+        }
+        final raw = response.body.trim();
+        if (raw.isEmpty) continue;
 
-      // Fast 0ms path if stream payload is identical to cached raw string
-      if (cached != null && raw == cached.rawPayload && cached.channels.isNotEmpty) {
-        _streamCache[cacheKey] = (
-          cachedAt: DateTime.now(),
-          rawPayload: raw,
-          channels: cached.channels,
-        );
-        return cached.channels;
-      }
-
-      final decrypted = decryptAuto(raw);
-      final dynamic decoded = json.decode(decrypted);
-
-      if (decoded is! List) return cached?.channels ?? const [];
-
-      final channels = <Channel>[];
-      for (int i = 0; i < decoded.length; i++) {
-        final item = decoded[i];
-        if (item is! Map) continue;
-
-        final map = Map<String, dynamic>.from(item);
-        final rawLink = map['link'] as String? ?? '';
-        if (rawLink.isEmpty) continue;
-
-        final parsed = parseStreamUrl(rawLink);
-        final streamName = map['name'] as String? ?? 'Stream ${i + 1}';
-        final apiKey = map['api'] as String?;
-
-        Map<String, dynamic>? drmMap;
-        if (apiKey != null && apiKey.contains(':')) {
-          final tokens = apiKey.split(':');
-          if (tokens.length >= 2) {
-            drmMap = {
-              'type': 'clearkey',
-              'kid': tokens[0].trim(),
-              'key': tokens[1].trim(),
-            };
-          }
+        // Fast 0ms path if stream payload is identical to cached raw string
+        if (cached != null &&
+            raw == cached.rawPayload &&
+            cached.channels.isNotEmpty) {
+          _streamCache[cacheKey] = (
+            cachedAt: DateTime.now(),
+            rawPayload: raw,
+            channels: cached.channels,
+          );
+          return cached.channels;
         }
 
-        final safeEventId = eventId.replaceAll('/', '_');
-        channels.add(Channel(
-          id: 'live_${safeEventId}_$i',
-          name: streamName,
-          logo: logo,
-          category: 'events',
-          streamUrl: parsed.url,
-          headers: parsed.headers,
-          drm: DrmConfig.fromJson(drmMap),
-          isLive: true,
-          quality: 'HD',
-        ));
-      }
+        final decrypted = decryptAuto(raw);
+        final dynamic decoded = json.decode(decrypted);
+        if (decoded is! List) continue;
 
-      if (channels.isNotEmpty) {
-        _streamCache[cacheKey] = (
-          cachedAt: DateTime.now(),
-          rawPayload: raw,
-          channels: channels,
-        );
+        final channels = <Channel>[];
+        for (int i = 0; i < decoded.length; i++) {
+          final item = decoded[i];
+          if (item is! Map) continue;
+
+          final map = Map<String, dynamic>.from(item);
+          final rawLink = map['link'] as String? ?? '';
+          if (rawLink.isEmpty) continue;
+
+          final parsed = parseStreamUrl(rawLink);
+          final streamName = map['name'] as String? ?? 'Stream ${i + 1}';
+          final apiKey = map['api'] as String?;
+
+          Map<String, dynamic>? drmMap;
+          if (apiKey != null && apiKey.contains(':')) {
+            final tokens = apiKey.split(':');
+            if (tokens.length >= 2) {
+              drmMap = {
+                'type': 'clearkey',
+                'kid': tokens[0].trim(),
+                'key': tokens[1].trim(),
+              };
+            }
+          }
+
+          final safeEventId = eventId.replaceAll('/', '_');
+          channels.add(Channel(
+            id: 'live_${safeEventId}_$i',
+            name: streamName,
+            logo: logo,
+            category: 'events',
+            streamUrl: parsed.url,
+            headers: parsed.headers,
+            drm: DrmConfig.fromJson(drmMap),
+            isLive: true,
+            quality: 'HD',
+          ));
+        }
+
+        if (channels.isNotEmpty) {
+          _streamCache[cacheKey] = (
+            cachedAt: DateTime.now(),
+            rawPayload: raw,
+            channels: channels,
+          );
+          return channels;
+        }
+      } catch (_) {
+        // Try next candidate URL (direct api_url fallback).
       }
-      return channels;
-    } catch (_) {
-      return cached?.channels ?? const [];
     }
+
+    return cached?.channels ?? const [];
   }
 
   /// Parses and decrypts event payload. Designed to run inside a background isolate.
@@ -358,109 +638,124 @@ class StreamDecryptor {
     }
   }
 
-  /// Fetches raw encrypted `events.txt` from the active [baseProUrl] (or [customBaseUrl]),
-  /// decrypts it in a background isolate, and returns `{events, changed, succeeded}`.
+  /// Fetches raw encrypted `events.txt` from candidate base URLs (`proxy+api`
+  /// first, direct `api_url` fallback), decrypts it in a background isolate,
+  /// and returns `{events, changed, succeeded}`.
   static Future<({List<SportEvent> events, bool changed, bool succeeded})>
       fetchLiveEventsWithResult({
     String? customBaseUrl,
+    List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
+    StreamHttpFetcher? httpFetcher,
   }) async {
-    final baseUrl = normalizeBaseUrl(customBaseUrl ?? _activeBaseProUrl);
+    final candidates = _mergeCandidateBaseUrls(
+      customBaseUrl: customBaseUrl,
+      fallbackBaseUrls: fallbackBaseUrls,
+    );
     final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
+    final fetch = _resolveFetcher(
+      httpFetcher,
+      timeout: const Duration(seconds: 12),
+    );
+    const headers = <String, String>{
+      'User-Agent':
+          'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'Pragma': 'no-cache',
+    };
 
-    try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 12),
-        receiveTimeout: const Duration(seconds: 12),
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Pragma': 'no-cache',
-        },
-      ));
+    for (final baseUrl in candidates) {
+      final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
+      try {
+        final response = await fetch(url, headers);
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          continue;
+        }
+        final raw = response.body.trim();
+        if (raw.isEmpty) continue;
 
-      final response = await dio.get<String>(url);
-      final raw = response.data?.trim() ?? '';
-      if (raw.isEmpty) {
-        return (
-          events: List<SportEvent>.from(_cachedLiveEvents),
-          changed: false,
-          succeeded: false,
-        );
+        // Fast zero-cost return if backend payload hasn't changed
+        if (!forceRefresh &&
+            raw == _lastRawEventsData &&
+            _cachedLiveEvents.isNotEmpty) {
+          return (
+            events: List<SportEvent>.from(_cachedLiveEvents),
+            changed: false,
+            succeeded: true,
+          );
+        }
+
+        // Offload heavy crypto + JSON decodes to background worker isolate
+        final parsedEvents = await compute(StreamDecryptor.parseEventsFromRaw, raw);
+        if (parsedEvents.isNotEmpty) {
+          final payloadChanged = raw != _lastRawEventsData;
+          _lastRawEventsData = raw;
+          _cachedLiveEvents = parsedEvents;
+          return (
+            events: List<SportEvent>.from(parsedEvents),
+            changed: payloadChanged,
+            succeeded: true,
+          );
+        }
+      } catch (_) {
+        // Fall through to next candidate URL (direct api_url fallback).
       }
-
-      // 1. Fast zero-cost return if backend payload hasn't changed (saves CPU on unchanged polls)
-      if (!forceRefresh && raw == _lastRawEventsData && _cachedLiveEvents.isNotEmpty) {
-        return (
-          events: List<SportEvent>.from(_cachedLiveEvents),
-          changed: false,
-          succeeded: true,
-        );
-      }
-
-      // 2. Offload heavy crypto + JSON decodes to background worker isolate
-      final parsedEvents = await compute(StreamDecryptor.parseEventsFromRaw, raw);
-      if (parsedEvents.isNotEmpty) {
-        final payloadChanged = raw != _lastRawEventsData;
-        _lastRawEventsData = raw;
-        _cachedLiveEvents = parsedEvents;
-        return (
-          events: List<SportEvent>.from(parsedEvents),
-          changed: payloadChanged,
-          succeeded: true,
-        );
-      }
-
-      return (
-        events: List<SportEvent>.from(_cachedLiveEvents),
-        changed: false,
-        succeeded: false,
-      );
-    } catch (e) {
-      return (
-        events: List<SportEvent>.from(_cachedLiveEvents),
-        changed: false,
-        succeeded: false,
-      );
     }
+
+    return (
+      events: List<SportEvent>.from(_cachedLiveEvents),
+      changed: false,
+      succeeded: false,
+    );
   }
 
-  /// Fetches raw encrypted `events.txt` directly from active [baseProUrl],
-  /// decrypts it using Tier-1 AES-128-CBC / substitution cipher, and maps to [SportEvent] objects.
+  /// Fetches raw encrypted `events.txt` from active [baseProUrl] / candidates,
+  /// decrypts it, and maps to [SportEvent] objects.
   static Future<List<SportEvent>> fetchLiveEvents({
     String? customBaseUrl,
+    List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
+    StreamHttpFetcher? httpFetcher,
   }) async {
     final res = await fetchLiveEventsWithResult(
       customBaseUrl: customBaseUrl,
+      fallbackBaseUrls: fallbackBaseUrls,
       forceRefresh: forceRefresh,
+      httpFetcher: httpFetcher,
     );
     return res.events;
   }
 
-
-  /// Fetches event category logos from `https://pabbdyzone.shop/event_cats.txt`.
-  /// Returns a map of Category/Sport Name -> Logo URL.
+  /// Fetches optional event category logos from `{baseUrl}/event_cats.txt`.
+  /// Caches HTTP 404/410 per base URL so missing files are skipped on repeated
+  /// refreshes until endpoints change or cache is cleared.
   static Future<Map<String, String>> fetchEventCategories({
     String? customBaseUrl,
+    bool forceRetry = false,
+    StreamHttpFetcher? httpFetcher,
   }) async {
-    final baseUrl = customBaseUrl ?? baseProUrl;
+    final baseUrl = normalizeBaseUrl(customBaseUrl ?? _activeBaseProUrl);
+    if (!forceRetry && _missingEventCatsBaseUrls.contains(baseUrl)) {
+      return const {};
+    }
+
     final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/event_cats.txt';
+    final fetch = _resolveFetcher(httpFetcher);
+    const headers = <String, String>{
+      'User-Agent':
+          'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+    };
 
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-        },
-      ));
-
-      final response = await dio.get<String>(url);
-      final raw = response.data?.trim() ?? '';
+      final response = await fetch(url, headers);
+      if (response.statusCode == 404) {
+        _missingEventCatsBaseUrls.add(baseUrl);
+        return const {};
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return const {};
+      }
+      final raw = response.body.trim();
       if (raw.isEmpty) return const {};
 
       final decrypted = decryptAuto(raw);
@@ -478,7 +773,9 @@ class StreamDecryptor {
             if (catData is String) {
               try {
                 final catMap = json.decode(catData);
-                if (catMap is Map && catMap['name'] != null && catMap['logo'] != null) {
+                if (catMap is Map &&
+                    catMap['name'] != null &&
+                    catMap['logo'] != null) {
                   result[catMap['name'].toString()] = catMap['logo'].toString();
                 }
               } catch (_) {}
@@ -487,6 +784,11 @@ class StreamDecryptor {
         }
       }
       return result;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) {
+        _missingEventCatsBaseUrls.add(baseUrl);
+      }
+      return const {};
     } catch (_) {
       return const {};
     }
