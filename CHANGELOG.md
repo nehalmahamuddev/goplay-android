@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.1] - 2026-12-06
+
+• Fixed Live Sports Events: Updated the live events and sport category feed to the new V2 endpoint with automatic fallback.
+• Direct Event Playback: Tapping any live or upcoming event now launches the player directly with in-player server switching and auto-failover.
+• Sport Category Counters Toggle: Added a setting under Layout → Features to show or hide event counts on sport filter pills.
+
+---
+
 ## [2.6.0] - 2026-11-30
 
 • Added New IPTV Playlist Manager: Easily add, organize, and watch your own M3U & Xtream playlists in one place.
