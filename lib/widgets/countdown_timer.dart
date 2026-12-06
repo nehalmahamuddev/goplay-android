@@ -41,7 +41,7 @@ class _CountdownTimerWidgetState extends State<CountdownTimerWidget> {
   }
 
   void _calculateTimeRemaining() {
-    final diff = widget.startTime.difference(DateTime.now());
+    final diff = widget.startTime.toUtc().difference(DateTime.now().toUtc());
     if (diff.isNegative || diff == Duration.zero) {
       _timeRemaining = Duration.zero;
       if (_timer != null) {

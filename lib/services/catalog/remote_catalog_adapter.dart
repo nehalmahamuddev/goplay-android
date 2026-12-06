@@ -35,8 +35,6 @@ abstract interface class RemoteCatalogAdapter {
     bool forceRefresh = false,
   });
   Future<Map<String, String>> fetchEventCategories({String? baseUrl});
-  Future<String?> getEventsBaseUrl();
-  Future<EventsEndpointConfig?> getEventsEndpointConfig();
   Future<List<Channel>> fetchPlayzCategoryChannels({
     required String endpoint,
     required String categoryId,
@@ -45,14 +43,6 @@ abstract interface class RemoteCatalogAdapter {
   /// Emits whenever remote `app_settings` metadata (such as `channels_version`)
   /// changes in real time. Returns an empty stream when realtime is unavailable.
   Stream<void> watchAppSettingsChanges();
-
-  /// Emits normalized `events_base_url` values pushed by Supabase Realtime
-  /// whenever the admin updates `app_settings.events_base_url`.
-  Stream<String> watchEventsBaseUrlChanges();
-
-  /// Emits structured [EventsEndpointConfig] pushed by Supabase Realtime whenever
-  /// `events_base_url`, `events_api_url`, or `events_proxy_url` changes.
-  Stream<EventsEndpointConfig> watchEventsEndpointChanges();
 }
 
 /// Production [RemoteCatalogAdapter] backed by [SupabaseService], Supabase
@@ -122,13 +112,6 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
       StreamDecryptor.fetchEventCategories(customBaseUrl: baseUrl);
 
   @override
-  Future<String?> getEventsBaseUrl() => _supabase.getEventsBaseUrl();
-
-  @override
-  Future<EventsEndpointConfig?> getEventsEndpointConfig() =>
-      _supabase.getEventsEndpointConfig();
-
-  @override
   Future<List<Channel>> fetchPlayzCategoryChannels({
     required String endpoint,
     required String categoryId,
@@ -169,70 +152,6 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
               .subscribe();
         } catch (e) {
           debugPrint('RemoteCatalogAdapter: realtime subscription error: $e');
-        }
-      },
-      onCancel: () {
-        final active = channel;
-        channel = null;
-        if (active != null) {
-          try {
-            unawaited(client.removeChannel(active));
-          } catch (_) {}
-        }
-      },
-    );
-
-    return controller.stream;
-  }
-
-  @override
-  Stream<String> watchEventsBaseUrlChanges() =>
-      watchEventsEndpointChanges()
-          .map((config) {
-            final candidates = config.toCandidateBaseUrls();
-            return candidates.isNotEmpty ? candidates.first : '';
-          })
-          .where((url) => url.isNotEmpty);
-
-  @override
-  Stream<EventsEndpointConfig> watchEventsEndpointChanges() {
-    final client = _resolveRealtimeClient();
-    if (client == null) return const Stream<EventsEndpointConfig>.empty();
-
-    late final StreamController<EventsEndpointConfig> controller;
-    RealtimeChannel? channel;
-
-    controller = StreamController<EventsEndpointConfig>.broadcast(
-      onListen: () {
-        try {
-          channel = client
-              .channel('public:app_settings:events_base_url')
-              .onPostgresChanges(
-                event: PostgresChangeEvent.update,
-                schema: 'public',
-                table: 'app_settings',
-                filter: PostgresChangeFilter(
-                  type: PostgresChangeFilterType.eq,
-                  column: 'id',
-                  value: 1,
-                ),
-                callback: (payload) {
-                  final record = payload.newRecord;
-                  final config = EventsEndpointConfig(
-                    baseUrl: (record['events_base_url'] as String?)?.trim(),
-                    apiUrl: (record['events_api_url'] as String?)?.trim(),
-                    proxyUrl: (record['events_proxy_url'] as String?)?.trim(),
-                  );
-                  if (!config.isEmpty && !controller.isClosed) {
-                    controller.add(config);
-                  }
-                },
-              )
-              .subscribe();
-        } catch (e) {
-          debugPrint(
-            'RemoteCatalogAdapter: events_base_url realtime error: $e',
-          );
         }
       },
       onCancel: () {

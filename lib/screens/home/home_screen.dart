@@ -30,6 +30,10 @@ class HomeScreen extends ConsumerWidget {
     final channelsAsync = ref.watch(channelsProvider);
     final cs = Theme.of(context).colorScheme;
 
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(catalogRepositoryProvider).refreshEventsIfStale();
+    });
+
     // Handle cold initial launch when local cache is completely empty
     return channelsAsync.when(
       data: (channels) => _buildMainContent(context, ref),
@@ -132,9 +136,11 @@ class HomeScreen extends ConsumerWidget {
             final minDelay = Future.delayed(const Duration(milliseconds: 600));
 
             try {
-              await ref
-                  .read(catalogRepositoryProvider)
-                  .sync(forceM3uRefresh: true);
+              final repo = ref.read(catalogRepositoryProvider);
+              await Future.wait([
+                repo.sync(forceM3uRefresh: true),
+                repo.refreshEventsDirectly(force: true),
+              ]);
             } catch (_) {}
 
             try {

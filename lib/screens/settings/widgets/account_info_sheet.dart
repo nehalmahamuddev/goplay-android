@@ -26,7 +26,6 @@ class AccountInfoSheet extends ConsumerWidget {
     final cs = Theme.of(context).colorScheme;
     final catalog = ref.watch(catalogRepositoryProvider);
     final channelsVer = catalog.getLocalChannelsVersion() ?? 1;
-    final eventsVer = catalog.getLocalEventsVersion() ?? 1;
     final uiVer = catalog.getLocalUiConfigVersion() ?? 1;
 
     return SafeArea(
@@ -110,7 +109,7 @@ class AccountInfoSheet extends ConsumerWidget {
                 children: [
                   _InfoRow(label: 'App Version', value: 'v${AppConstants.appVersion}'),
                   const Divider(color: Color(0x14FFFFFF), height: 16),
-                  _InfoRow(label: 'Sync Status', value: 'Ch v$channelsVer • Ev v$eventsVer • UI v$uiVer'),
+                  _InfoRow(label: 'Sync Status', value: 'Ch v$channelsVer • Ev Direct • UI v$uiVer'),
                   const Divider(color: Color(0x14FFFFFF), height: 16),
                   _InfoRow(label: 'Database', value: 'Connected (Supabase Cloud)'),
                 ],
@@ -132,7 +131,7 @@ class AccountInfoSheet extends ConsumerWidget {
                     icon: const Icon(Icons.copy_rounded, size: 18),
                     label: const Text('Copy Diagnostics'),
                     onPressed: () {
-                      final text = 'GoPlay v${AppConstants.appVersion}\nChannels: v$channelsVer\nEvents: v$eventsVer\nUI: v$uiVer';
+                      final text = 'GoPlay v${AppConstants.appVersion}\nChannels: v$channelsVer\nEvents: Direct\nUI: v$uiVer';
                       Clipboard.setData(ClipboardData(text: text));
                       HapticFeedback.lightImpact();
                       Navigator.of(context).pop();

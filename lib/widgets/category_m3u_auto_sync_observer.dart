@@ -4,7 +4,6 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/app_providers.dart';
-import '../services/stream_decryptor.dart' show EventsEndpointConfig;
 
 /// Listens for live playlist & category updates via [CatalogRepository] without
 /// reaching into Supabase Realtime directly from UI widgets.
@@ -33,7 +32,6 @@ class _CategoryM3uAutoSyncObserverState
   Timer? _timer;
   Timer? _eventsTimer;
   StreamSubscription<void>? _remoteSub;
-  StreamSubscription<EventsEndpointConfig>? _eventsUrlSub;
   bool _inFlight = false;
   bool _eventsInFlight = false;
 
@@ -65,12 +63,6 @@ class _CategoryM3uAutoSyncObserverState
       (_) => _checkCategoryVersions(forceM3uIfUnchanged: true),
       onError: (Object e) {
         debugPrint('CategoryM3uAutoSyncObserver: realtime stream error: $e');
-      },
-    );
-    _eventsUrlSub = repo.watchEventsEndpointChanges().listen(
-      (newConfig) => unawaited(repo.onRemoteEventsEndpointChanged(newConfig)),
-      onError: (Object e) {
-        debugPrint('CategoryM3uAutoSyncObserver: events url realtime error: $e');
       },
     );
   }
@@ -144,7 +136,6 @@ class _CategoryM3uAutoSyncObserverState
     _timer?.cancel();
     _eventsTimer?.cancel();
     unawaited(_remoteSub?.cancel());
-    unawaited(_eventsUrlSub?.cancel());
     super.dispose();
   }
 

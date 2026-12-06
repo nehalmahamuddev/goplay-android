@@ -2,8 +2,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../models/event.dart';
+import '../countdown_timer.dart';
 import '../team_flag.dart';
 import '../tv_focus_wrapper.dart';
 
@@ -191,11 +193,26 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
     );
   }
 
+  static Color? _parseOptionalStrokeColor(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    // Ignore PlayZ's default faint neutral border unless explicitly colored.
+    if (lower == '#33ffffff' || lower == 'transparent') return null;
+    try {
+      return GoPlayTheme.parseHex(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final event = widget.event;
+    final isEnded = event.isEnded;
     final isLive = event.isLive;
     final isFeatured = event.isFeatured;
+    final customStroke = _parseOptionalStrokeColor(event.strokeColor);
     final cardHeight = ModernEventCard.tileHeight(context);
     final theme = Theme.of(context);
     final primaryColor = theme.colorScheme.primary;
@@ -337,7 +354,58 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
                     ),
 
                     // --- CENTER ELEMENTS (Exact Figma vertical placement) ---
-                    if (isLive) ...[
+                    if (isEnded) ...[
+                      Positioned(
+                        top: isFeatured ? 31.0 : 30.0,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8.0,
+                              vertical: 2.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(9.0),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                                width: 0.5,
+                              ),
+                            ),
+                            child: const Text(
+                              'ENDED',
+                              style: TextStyle(
+                                fontFamily: GoPlayType.family,
+                                color: Color(0xFF9BA0A6),
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.5,
+                                height: 1.0,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        top: isFeatured ? 53.0 : 52.0,
+                        left: 0,
+                        right: 0,
+                        child: Text(
+                          '${_formatTimeInfo(event)} · ${_formatTime(event.startTime)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontFamily: GoPlayType.family,
+                            color: Color(0xFF8C8F9B),
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w500,
+                            height: 1.1,
+                          ),
+                        ),
+                      ),
+                    ] else if (isLive) ...[
                       // LIVE Badge (52x18)
                       Positioned(
                         top: isFeatured ? 32.0 : 29.0,
@@ -366,9 +434,9 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
                         ),
                       ),
                     ] else ...[
-                      // Upcoming match time
+                      // Upcoming match time + day badge
                       Positioned(
-                        top: isFeatured ? 32.0 : 34.0,
+                        top: isFeatured ? 28.0 : 30.0,
                         left: 0,
                         right: 0,
                         child: Text(
@@ -378,39 +446,68 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
                           style: const TextStyle(
                             fontFamily: GoPlayType.family,
                             color: Color(0xFFF1F1F1),
-                            fontSize: 11.5,
+                            fontSize: 11.2,
                             fontWeight: FontWeight.w700,
                             letterSpacing: 0.3,
                             height: 1.1,
                           ),
                         ),
                       ),
-                      // Date pill
+                      // Live countdown + date pill matching base APK Led/d auto-flip to LIVE
                       Positioned(
-                        top: isFeatured ? 52.0 : 55.0,
+                        top: isFeatured ? 45.0 : 48.0,
                         left: 0,
                         right: 0,
                         child: Center(
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 7.0,
-                              vertical: 1.5,
+                              vertical: 2.0,
                             ),
                             decoration: BoxDecoration(
                               color: Colors.white.withValues(alpha: 0.08),
                               borderRadius: BorderRadius.circular(4.0),
                             ),
-                            child: Text(
-                              _formatTimeInfo(event),
-                              maxLines: 1,
-                              style: const TextStyle(
-                                fontFamily: GoPlayType.family,
-                                color: Color(0xFFBFC0D0),
-                                fontSize: 9.2,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 0.3,
-                                height: 1.1,
-                              ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _formatTimeInfo(event),
+                                  maxLines: 1,
+                                  style: const TextStyle(
+                                    fontFamily: GoPlayType.family,
+                                    color: Color(0xFFBFC0D0),
+                                    fontSize: 8.8,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: 0.2,
+                                    height: 1.1,
+                                  ),
+                                ),
+                                const Text(
+                                  ' · ',
+                                  style: TextStyle(
+                                    color: Color(0xFF7D8090),
+                                    fontSize: 8.8,
+                                    height: 1.1,
+                                  ),
+                                ),
+                                CountdownTimerWidget(
+                                  startTime: event.startTime,
+                                  style: TextStyle(
+                                    fontFamily: GoPlayType.family,
+                                    color: primaryColor,
+                                    fontSize: 8.8,
+                                    fontWeight: FontWeight.w700,
+                                    height: 1.1,
+                                  ),
+                                  onTimerFinished: () {
+                                    if (mounted) {
+                                      _syncTimer();
+                                      setState(() {});
+                                    }
+                                  },
+                                ),
+                              ],
                             ),
                           ),
                         ),
@@ -450,6 +547,15 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
                               child: DecoratedBox(
                                 decoration: BoxDecoration(
                                   color: surfaceColor,
+                                  borderRadius: customStroke != null
+                                      ? const BorderRadius.all(Radius.circular(12))
+                                      : null,
+                                  border: customStroke != null
+                                      ? Border.all(
+                                          color: customStroke.withValues(alpha: 0.55),
+                                          width: 1.0,
+                                        )
+                                      : null,
                                 ),
                                 child: cardContent,
                               ),

@@ -6,6 +6,7 @@ import 'package:goplay/providers/app_providers.dart';
 SportEvent _makeEvent({
   required String id,
   required DateTime startTime,
+  DateTime? endTime,
   String status = 'upcoming',
   bool isFeatured = false,
   int sortOrder = 0,
@@ -17,6 +18,7 @@ SportEvent _makeEvent({
     homeTeam: const Team(name: 'Home'),
     awayTeam: const Team(name: 'Away'),
     startTime: startTime,
+    endTime: endTime,
     status: status,
     channels: const ['ch1'],
     isFeatured: isFeatured,
@@ -61,5 +63,45 @@ void main() {
         'upcoming-normal',
       ],
     );
+  });
+
+  test('SportEvent lifecycle trusts feed status + UTC startTime/endTime without artificial live cutoffs', () {
+    final nowUtc = DateTime.now().toUtc();
+
+    final longLiveNoEnd = _makeEvent(
+      id: 'live-long',
+      startTime: nowUtc.subtract(const Duration(hours: 20)),
+      status: 'LIVE',
+    );
+    expect(longLiveNoEnd.isLive, isTrue);
+    expect(longLiveNoEnd.isEnded, isFalse);
+    expect(longLiveNoEnd.lifecycleStatus, EventLifecycleStatus.live);
+
+    final pastUpcoming = _makeEvent(
+      id: 'upcoming-started',
+      startTime: nowUtc.subtract(const Duration(minutes: 2)),
+      status: 'UPCOMING',
+    );
+    expect(pastUpcoming.isLive, isTrue);
+    expect(pastUpcoming.lifecycleStatus, EventLifecycleStatus.live);
+
+    final endedByStatus = _makeEvent(
+      id: 'ended-status',
+      startTime: nowUtc.subtract(const Duration(hours: 2)),
+      status: 'ENDED',
+    );
+    expect(endedByStatus.isEnded, isTrue);
+    expect(endedByStatus.isLive, isFalse);
+    expect(endedByStatus.lifecycleStatus, EventLifecycleStatus.ended);
+
+    final endedByEndTime = _makeEvent(
+      id: 'ended-endtime',
+      startTime: nowUtc.subtract(const Duration(hours: 3)),
+      endTime: nowUtc.subtract(const Duration(minutes: 10)),
+      status: 'LIVE',
+    );
+    expect(endedByEndTime.isEnded, isTrue);
+    expect(endedByEndTime.isLive, isFalse);
+    expect(endedByEndTime.lifecycleStatus, EventLifecycleStatus.ended);
   });
 }

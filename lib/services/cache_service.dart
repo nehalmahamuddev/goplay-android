@@ -479,6 +479,18 @@ class CacheService implements CatalogStore, PreferencesStore {
   }
 
   @override
+  Future<void> clearLocalEventsEndpointConfig() async {
+    _eventsBaseUrlMemo = null;
+    _eventsApiUrlMemo = null;
+    _eventsProxyUrlMemo = null;
+    final settingsBox = _boxOrNull(AppConstants.settingsBox);
+    await settingsBox?.delete('events_version');
+    await settingsBox?.delete('events_base_url');
+    await settingsBox?.delete('events_api_url');
+    await settingsBox?.delete('events_proxy_url');
+  }
+
+  @override
   Future<void> clearAllCache() async {
     invalidateMemo();
     _uiConfigMemo = null;
@@ -486,12 +498,9 @@ class CacheService implements CatalogStore, PreferencesStore {
     await _boxOrNull(AppConstants.eventsBox)?.clear();
     await _boxOrNull(AppConstants.categoriesBox)?.clear();
     await _boxOrNull(AppConstants.heroBannersBox)?.clear();
+    await clearLocalEventsEndpointConfig();
     final settingsBox = _boxOrNull(AppConstants.settingsBox);
     await settingsBox?.delete('channels_version');
-    await settingsBox?.delete('events_version');
-    await settingsBox?.delete('events_base_url');
-    await settingsBox?.delete('events_api_url');
-    await settingsBox?.delete('events_proxy_url');
     await settingsBox?.delete('ui_config');
     await settingsBox?.delete('ui_config_json');
     await settingsBox?.delete('ui_config_version');

@@ -215,6 +215,7 @@ GoRouter createAppRouter({AnalyticsService? analyticsService}) => GoRouter(
           dynamicChannels: args.dynamicChannels,
           sportEvent: args.sportEvent,
           forceFullscreen: args.forceFullscreen,
+          initialServerIndex: args.initialServerIndex,
         );
       },
     ),

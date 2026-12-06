@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:goplay/models/drm_config.dart';
 import 'package:goplay/models/event.dart';
@@ -297,6 +299,87 @@ void main() {
       );
       expect(requests, 2);
       expect(third, {'Football': 'https://img.test/fb.png'});
+    });
+
+    test('decryptAuto supports base APK Tier-2 and Tier-3 AES-CBC payloads and api-url.json manifest discovery', () async {
+      final sampleJson = jsonEncode([
+        {
+          'event': jsonEncode({
+            'visible': true,
+            'eventName': 'IPL',
+            'category': 'Cricket',
+            'teamAName': 'India',
+            'teamBName': 'Australia',
+            'date': '06/12/2026',
+            'time': '14:00:00',
+            'links': 'pro/ipl.txt',
+          }),
+        },
+      ]);
+
+      // Tier-3: direct Base64(AES-CBC(key='m5Kl5nk4xK1kN7pN', iv='k5K4nM8mKlNL7l15'))
+      final enc3 = enc.Encrypter(
+        enc.AES(
+          enc.Key(Uint8List.fromList(utf8.encode('m5Kl5nk4xK1kN7pN'))),
+          mode: enc.AESMode.cbc,
+        ),
+      );
+      final iv3 = enc.IV(Uint8List.fromList(utf8.encode('k5K4nM8mKlNL7l15')));
+      final tier3Payload = enc3.encrypt(sampleJson, iv: iv3).base64;
+      expect(StreamDecryptor.decryptAuto(tier3Payload), sampleJson);
+
+      // Tier-2: subEncode(base64(base64(AES-CBC(key='b/1jml5nk4x5k7pN', iv='14nMk8mN5Kl5KL7l'))))
+      final enc2 = enc.Encrypter(
+        enc.AES(
+          enc.Key(Uint8List.fromList(utf8.encode('b/1jml5nk4x5k7pN'))),
+          mode: enc.AESMode.cbc,
+        ),
+      );
+      final iv2 = enc.IV(Uint8List.fromList(utf8.encode('14nMk8mN5Kl5KL7l')));
+      final b64Inner = enc2.encrypt(sampleJson, iv: iv2).base64;
+      final b64Outer = base64.encode(utf8.encode(b64Inner));
+      const plainAlpha = 'aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ';
+      const cipherAlpha = 'fFgGjJkKaApPbBmMoOzZeEnNcCdDrRqQtTvVuUxXhHiIwWyYlLsS';
+      final encMap = <int, int>{
+        for (int i = 0; i < plainAlpha.length; i++)
+          plainAlpha.codeUnitAt(i): cipherAlpha.codeUnitAt(i),
+      };
+      final tier2Payload = String.fromCharCodes([
+        for (final code in b64Outer.codeUnits) encMap[code] ?? code,
+      ]);
+      expect(StreamDecryptor.decryptAuto(tier2Payload), sampleJson);
+
+      // api-url.json manifest discovery resolves proxy_url + api_url -> events.txt
+      final requestedUrls = <String>[];
+      final res = await StreamDecryptor.fetchLiveEventsWithResult(
+        customBaseUrl: 'https://voltsphere.pages.dev/api-url.json',
+        httpFetcher: (url, _) async {
+          requestedUrls.add(url);
+          if (url.contains('api-url.json')) {
+            return (
+              statusCode: 200,
+              body: jsonEncode({
+                'success': true,
+                'api_url': 'https://dynamic-origin.example/',
+                'proxy_url': 'https://worker.example/',
+              }),
+            );
+          }
+          if (url.startsWith('https://worker.example/https://dynamic-origin.example/events.txt')) {
+            return (statusCode: 200, body: tier3Payload);
+          }
+          return (statusCode: 404, body: '');
+        },
+      );
+
+      expect(requestedUrls.first, startsWith('https://voltsphere.pages.dev/api-url.json'));
+      expect(
+        requestedUrls.last,
+        startsWith('https://worker.example/https://dynamic-origin.example/events.txt'),
+      );
+      expect(res.succeeded, isTrue);
+      expect(res.events, hasLength(1));
+      expect(res.events.single.homeTeam.name, 'India');
     });
   });
 }

@@ -80,6 +80,17 @@ class StreamDecryptor {
   static final enc.IV _ivPx =
       enc.IV(Uint8List.fromList(utf8.encode('WTlEvckd2UR41sdk')));
 
+  // Base APK fallback AES-CBC tiers (from Lzc/m;->b)
+  static final enc.Key _keyTier2 =
+      enc.Key(Uint8List.fromList(utf8.encode('b/1jml5nk4x5k7pN')));
+  static final enc.IV _ivTier2 =
+      enc.IV(Uint8List.fromList(utf8.encode('14nMk8mN5Kl5KL7l')));
+
+  static final enc.Key _keyTier3 =
+      enc.Key(Uint8List.fromList(utf8.encode('m5Kl5nk4xK1kN7pN')));
+  static final enc.IV _ivTier3 =
+      enc.IV(Uint8List.fromList(utf8.encode('k5K4nM8mKlNL7l15')));
+
   static const String defaultEventsApiUrl =
       'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
   static const String defaultEventsProxyUrl = '';
@@ -292,6 +303,15 @@ class StreamDecryptor {
     _initialized = true;
   }
 
+  static String _decryptAesCbcBytes(
+    Uint8List cipherBytes,
+    enc.Key key,
+    enc.IV iv,
+  ) {
+    final encrypter = enc.Encrypter(enc.AES(key, mode: enc.AESMode.cbc));
+    return encrypter.decrypt(enc.Encrypted(cipherBytes), iv: iv);
+  }
+
   /// Decrypts Tier-1 AES-128-CBC cipher:
   /// 1. Base64 decode
   /// 2. Swap adjacent bytes [i] <-> [i+1]
@@ -318,15 +338,25 @@ class StreamDecryptor {
     }
     final step4 = base64.decode(base64.normalize(utf8.decode(step1)));
 
-    final encrypter = enc.Encrypter(enc.AES(_keyPx, mode: enc.AESMode.cbc));
-    return encrypter.decrypt(
-      enc.Encrypted(Uint8List.fromList(step4)),
-      iv: _ivPx,
-    );
+    return _decryptAesCbcBytes(Uint8List.fromList(step4), _keyPx, _ivPx);
+  }
+
+  /// Applies custom alphabet substitution + Base64 decode (matching `Lad/a;->b`).
+  static String _decodeSubstitutionStage(String encryptedContent) {
+    _init();
+    final trimmed = encryptedContent.trim();
+    final codeUnits = List<int>.filled(trimmed.length, 0);
+    for (int i = 0; i < trimmed.length; i++) {
+      final code = trimmed.codeUnitAt(i);
+      codeUnits[i] = code < 128 ? _decryptMap[code] : code;
+    }
+    final substituted = String.fromCharCodes(codeUnits);
+    final decodedBytes = base64.decode(base64.normalize(substituted));
+    return utf8.decode(decodedBytes);
   }
 
   /// Decrypts substitution-cipher ciphertext string into plain JSON string.
-  /// Matches PlayZ TV `sc.a.b.java`.
+  /// Matches PlayZ TV `sc.a.b.java` / `Lad/a;->b`.
   static String decryptSubstitution(String encryptedContent) {
     _init();
     final trimmed = encryptedContent.trim();
@@ -334,37 +364,68 @@ class StreamDecryptor {
       return trimmed; // Already plain JSON
     }
 
-    final codeUnits = List<int>.filled(trimmed.length, 0);
-    for (int i = 0; i < trimmed.length; i++) {
-      final code = trimmed.codeUnitAt(i);
-      codeUnits[i] = code < 128 ? _decryptMap[code] : code;
-    }
-
-    final substituted = String.fromCharCodes(codeUnits);
     try {
-      final decodedBytes = base64.decode(base64.normalize(substituted));
-      return utf8.decode(decodedBytes);
+      return _decodeSubstitutionStage(trimmed);
     } catch (_) {
-      return substituted;
+      final codeUnits = List<int>.filled(trimmed.length, 0);
+      for (int i = 0; i < trimmed.length; i++) {
+        final code = trimmed.codeUnitAt(i);
+        codeUnits[i] = code < 128 ? _decryptMap[code] : code;
+      }
+      return String.fromCharCodes(codeUnits);
     }
   }
 
-  /// Automatically attempts Tier-1 AES decryption first, then substitution cipher.
+  static bool _looksLikeJson(String value) {
+    final t = value.trimLeft();
+    return t.startsWith('{') || t.startsWith('[');
+  }
+
+  /// Automatically attempts all PlayZ / base APK decryption tiers cleanly:
+  /// 1. Plain JSON passthrough
+  /// 2. Tier-1 byte-swapped AES-CBC (`decryptPx`)
+  /// 3. Tier-2 substitution + Base64 + AES-CBC (`_keyTier2` / `_ivTier2`)
+  /// 4. Tier-3 direct Base64 + AES-CBC (`_keyTier3` / `_ivTier3`)
+  /// 5. Plain substitution + Base64 fallback (`decryptSubstitution`)
   static String decryptAuto(String rawPayload) {
     final trimmed = rawPayload.trim();
-    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    if (_looksLikeJson(trimmed)) {
       return trimmed;
     }
 
-    try {
-      return decryptPx(trimmed);
-    } catch (_) {
+    final attempts = <String Function()>[
+      () => decryptPx(trimmed),
+      () {
+        final decoded = _decodeSubstitutionStage(trimmed);
+        if (_looksLikeJson(decoded)) return decoded;
+        final cipherBytes = base64.decode(base64.normalize(decoded.trim()));
+        return _decryptAesCbcBytes(
+          Uint8List.fromList(cipherBytes),
+          _keyTier2,
+          _ivTier2,
+        );
+      },
+      () {
+        final cipherBytes = base64.decode(base64.normalize(trimmed));
+        return _decryptAesCbcBytes(
+          Uint8List.fromList(cipherBytes),
+          _keyTier3,
+          _ivTier3,
+        );
+      },
+      () => decryptSubstitution(trimmed),
+    ];
+
+    for (final attempt in attempts) {
       try {
-        return decryptSubstitution(trimmed);
-      } catch (_) {
-        return trimmed;
-      }
+        final result = attempt().trim();
+        if (_looksLikeJson(result)) {
+          return result;
+        }
+      } catch (_) {}
     }
+
+    return trimmed;
   }
 
   /// Parses stream URL and pipe-separated headers.
@@ -641,8 +702,9 @@ class StreamDecryptor {
     return cached?.channels ?? const [];
   }
 
-  static DateTime _parseSportsDataStartTimeUtc(String? rawStartTime) {
-    final trimmed = rawStartTime?.trim() ?? '';
+  static DateTime? _parseSportsDataTimeUtcOrNull(String? rawTime) {
+    final trimmed = rawTime?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
     final match = RegExp(
       r'^(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$',
       caseSensitive: false,
@@ -665,8 +727,11 @@ class StreamDecryptor {
       return DateTime.utc(year, month, day, hour, minute, second)
           .subtract(const Duration(hours: 6));
     }
-    return DateTime.tryParse(trimmed)?.toUtc() ?? DateTime.now().toUtc();
+    return DateTime.tryParse(trimmed)?.toUtc();
   }
+
+  static DateTime _parseSportsDataStartTimeUtc(String? rawStartTime) =>
+      _parseSportsDataTimeUtcOrNull(rawStartTime) ?? DateTime.now().toUtc();
 
   static String _slugPart(String input) {
     final slug = input
@@ -706,6 +771,8 @@ class StreamDecryptor {
             .trim();
     final startRaw = info['startTime'] as String?;
     final startUtc = _parseSportsDataStartTimeUtc(startRaw);
+    final endRaw = (info['endTime'] ?? rawMatch['endTime']) as String?;
+    final endUtc = _parseSportsDataTimeUtcOrNull(endRaw);
 
     final streamsRaw = rawMatch['streams'];
     final inlineStreams = streamsRaw is List
@@ -737,6 +804,7 @@ class StreamDecryptor {
       homeTeam: Team(name: resolvedTeamA, flag: rawFlagA.isEmpty ? null : rawFlagA),
       awayTeam: Team(name: resolvedTeamB, flag: rawFlagB.isEmpty ? null : rawFlagB),
       startTime: startUtc,
+      endTime: endUtc,
       status: rawStatus,
       linkNames: linkNames,
       links: inlineStreams.isNotEmpty ? 'inline://$id' : null,
@@ -802,9 +870,27 @@ class StreamDecryptor {
     }
   }
 
+  /// Extracts dynamic `api_url` / `proxy_url` candidates from an `api-url.json`
+  /// manifest payload (`{"success": true, "api_url": "...", "proxy_url": "..."}`).
+  static List<String> parseEndpointManifest(String rawPayload) {
+    try {
+      final decrypted = decryptAuto(rawPayload);
+      final dynamic decoded = json.decode(decrypted);
+      if (decoded is! Map) return const [];
+      if (decoded['success'] == false) return const [];
+      final apiUrl = (decoded['api_url'] as String?)?.trim() ?? '';
+      if (apiUrl.isEmpty) return const [];
+      final proxyUrl = (decoded['proxy_url'] as String?)?.trim() ?? '';
+      return resolveCandidateBaseUrls(apiUrl: apiUrl, proxyUrl: proxyUrl);
+    } catch (_) {
+      return const [];
+    }
+  }
+
   /// Fetches raw encrypted `events.txt` from candidate base URLs (`proxy+api`
-  /// first, direct `api_url` fallback), decrypts it in a background isolate,
-  /// and returns `{events, changed, succeeded}`.
+  /// first, direct `api_url` fallback), resolving any `api-url.json` manifest
+  /// and decrypting in a background isolate. Falls back to [defaultEventsApiUrl]
+  /// in live runtime when configured endpoints fail or return undecodable data.
   static Future<({List<SportEvent> events, bool changed, bool succeeded})>
       fetchLiveEventsWithResult({
     String? customBaseUrl,
@@ -812,10 +898,15 @@ class StreamDecryptor {
     bool forceRefresh = false,
     StreamHttpFetcher? httpFetcher,
   }) async {
-    final candidates = _mergeCandidateBaseUrls(
+    final queue = _mergeCandidateBaseUrls(
       customBaseUrl: customBaseUrl,
       fallbackBaseUrls: fallbackBaseUrls,
     );
+    if (httpFetcher == null && !queue.contains(defaultEventsApiUrl)) {
+      queue.add(defaultEventsApiUrl);
+    }
+
+    final visited = <String>{};
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final fetch = _resolveFetcher(
       httpFetcher,
@@ -828,7 +919,10 @@ class StreamDecryptor {
       'Pragma': 'no-cache',
     };
 
-    for (final baseUrl in candidates) {
+    for (int i = 0; i < queue.length; i++) {
+      final baseUrl = queue[i];
+      if (!visited.add(baseUrl)) continue;
+
       final url = isDirectFeedFileUrl(baseUrl)
           ? '$baseUrl${baseUrl.contains('?') ? '&' : '?'}_t=$timestamp'
           : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
@@ -839,6 +933,18 @@ class StreamDecryptor {
         }
         final raw = response.body.trim();
         if (raw.isEmpty) continue;
+
+        final manifestCandidates = parseEndpointManifest(raw);
+        if (manifestCandidates.isNotEmpty) {
+          for (int k = manifestCandidates.length - 1; k >= 0; k--) {
+            final nextCandidate = manifestCandidates[k];
+            if (!visited.contains(nextCandidate) &&
+                !queue.contains(nextCandidate)) {
+              queue.insert(i + 1, nextCandidate);
+            }
+          }
+          continue;
+        }
 
         // Fast zero-cost return if backend payload hasn't changed
         if (!forceRefresh &&

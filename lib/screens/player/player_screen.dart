@@ -104,6 +104,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final SportEvent? sportEvent;
 
   final bool forceFullscreen;
+  final int initialServerIndex;
 
   const PlayerScreen({
     super.key,
@@ -112,6 +113,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.dynamicChannels,
     this.sportEvent,
     this.forceFullscreen = false,
+    this.initialServerIndex = 0,
   });
 
   @override
@@ -286,6 +288,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         dynamicChannels: widget.dynamicChannels,
         sportEvent: widget.sportEvent,
         forceFullscreen: widget.forceFullscreen,
+        initialServerIndex: widget.initialServerIndex,
       ),
     );
     if (_session.isResolving && widget.sportEvent != null) {

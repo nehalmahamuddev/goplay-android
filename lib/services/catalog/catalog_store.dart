@@ -86,6 +86,8 @@ abstract interface class CatalogStore {
   String? getLocalEventsProxyUrl();
   Future<void> saveLocalEventsProxyUrl(String? proxyUrl);
 
+  Future<void> clearLocalEventsEndpointConfig();
+
   bool hasLocalUiConfig();
   AppUiConfig getLocalUiConfig();
   Future<void> saveLocalUiConfig(AppUiConfig config);
@@ -266,6 +268,14 @@ class InMemoryCatalogStore implements CatalogStore {
   }
 
   @override
+  Future<void> clearLocalEventsEndpointConfig() async {
+    _eventsVersion = null;
+    _eventsBaseUrl = null;
+    _eventsApiUrl = null;
+    _eventsProxyUrl = null;
+  }
+
+  @override
   Future<void> clearAllCache() async {
     _channels = const [];
     _categories = const [];
@@ -275,10 +285,7 @@ class InMemoryCatalogStore implements CatalogStore {
     _m3uChannels.clear();
     _m3uMeta.clear();
     _channelsVersion = null;
-    _eventsVersion = null;
-    _eventsBaseUrl = null;
-    _eventsApiUrl = null;
-    _eventsProxyUrl = null;
+    await clearLocalEventsEndpointConfig();
     _uiConfig = null;
     _uiConfigVersion = null;
   }

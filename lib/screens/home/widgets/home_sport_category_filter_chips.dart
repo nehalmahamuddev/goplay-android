@@ -7,69 +7,174 @@ import '../../../providers/app_providers.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../skeletons/home_skeletons.dart';
 
-/// Minimal Sport Category Filter Chips for home screen fixture filtering
+/// Shared Sport Category Filter Strip (`All`, `Football`, `Cricket`, etc.)
+/// displaying category logos/icons and live match counts (`base (3).apk` `Ll4/m`).
 class HomeSportCategoryFilterChips extends ConsumerWidget {
-  const HomeSportCategoryFilterChips({super.key});
+  final bool isHome;
+  final double height;
+  final EdgeInsetsGeometry padding;
+  final bool showCounts;
+
+  const HomeSportCategoryFilterChips({
+    super.key,
+    this.isHome = true,
+    this.height = 34.0,
+    this.padding = const EdgeInsets.symmetric(horizontal: 10),
+    this.showCounts = true,
+  });
+
+  Widget _buildLeadingIcon(
+    SportCategoryGroup group,
+    bool isSelected,
+    Color textColor,
+  ) {
+    final logoUrl = group.logoUrl;
+    if (logoUrl != null && logoUrl.isNotEmpty) {
+      return ClipOval(
+        child: Image.network(
+          logoUrl,
+          width: 15,
+          height: 15,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => Icon(
+            getSportCategoryIcon(group.name),
+            size: 13.5,
+            color: textColor,
+          ),
+        ),
+      );
+    }
+    return Icon(
+      getSportCategoryIcon(group.name),
+      size: 13.5,
+      color: textColor,
+    );
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final sportsAsync = ref.watch(sortedSportCategoriesProvider);
+    final groupsAsync = ref.watch(sportCategoryGroupsProvider);
     final selectedSport = ref.watch(selectedSportFilterProvider);
+    final showIcons = ref.watch(showSportCategoryIconsProvider);
     final uiConfig = ref.watch(uiConfigProvider);
 
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final hasOverride = uiConfig.componentStyles.categoryChips.useCustomOverride;
     final activeBg = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipActiveBg(isHome: true))
+        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipActiveBg(isHome: isHome))
         : cs.primary;
     final inactiveBg = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipInactiveBg(isHome: true))
-        : Theme.of(context).cardColor;
+        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipInactiveBg(isHome: isHome))
+        : (isHome
+            ? theme.cardColor
+            : (isDark
+                ? Color.alphaBlend(
+                    cs.primary.withValues(alpha: 0.09),
+                    cs.surfaceContainerHigh,
+                  )
+                : Color.alphaBlend(
+                    cs.primary.withValues(alpha: 0.06),
+                    cs.surfaceContainerHigh,
+                  )));
     final activeTextColor = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipActiveTextColor(isHome: true))
+        ? GoPlayTheme.parseHex(
+            uiConfig.resolveCategoryChipActiveTextColor(isHome: isHome),
+          )
         : cs.onPrimary;
     final inactiveTextColor = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipInactiveTextColor(isHome: true))
-        : cs.onSurface;
-    final chipRadius = uiConfig.resolveCategoryChipRadius(isHome: true);
+        ? GoPlayTheme.parseHex(
+            uiConfig.resolveCategoryChipInactiveTextColor(isHome: isHome),
+          )
+        : (isHome
+            ? cs.onSurface
+            : (isDark
+                ? cs.onSurface.withValues(alpha: 0.88)
+                : cs.onSurface.withValues(alpha: 0.75)));
+    final chipRadius = uiConfig.resolveCategoryChipRadius(isHome: isHome);
 
-    return sportsAsync.when(
-      data: (sportsList) {
+    return groupsAsync.when(
+      data: (groups) {
         return SizedBox(
-          height: 32,
+          height: height,
           child: ListView.separated(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
+            padding: padding,
             scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
             addRepaintBoundaries: false,
             addAutomaticKeepAlives: false,
-            itemCount: sportsList.length,
+            itemCount: groups.length,
             separatorBuilder: (context, index) => const SizedBox(width: 8),
             itemBuilder: (context, index) {
-              final sport = sportsList[index];
-              final isSelected = selectedSport.toLowerCase() == sport.toLowerCase();
+              final group = groups[index];
+              final isSelected =
+                  selectedSport.toLowerCase() == group.name.toLowerCase();
+              final textColor = isSelected ? activeTextColor : inactiveTextColor;
 
               return TvFocusable(
                 borderRadius: BorderRadius.circular(chipRadius),
                 onTap: () {
-                  ref.read(selectedSportFilterProvider.notifier).select(sport);
+                  ref
+                      .read(selectedSportFilterProvider.notifier)
+                      .select(group.name);
                 },
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 150),
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  curve: Curves.easeInOut,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: showIcons ? 10 : 14,
+                    vertical: 6,
+                  ),
                   decoration: BoxDecoration(
                     color: isSelected ? activeBg : inactiveBg,
                     borderRadius: BorderRadius.circular(chipRadius),
                   ),
                   child: Center(
-                    child: Text(
-                      sport,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        fontSize: GoPlayType.sm,
-                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                        color: isSelected ? activeTextColor : inactiveTextColor,
-                        height: GoPlayType.leadingSnug,
-                      ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (showIcons) ...[
+                          _buildLeadingIcon(group, isSelected, textColor),
+                          const SizedBox(width: 5),
+                        ],
+                        Text(
+                          group.name,
+                          style: TextStyle(
+                            fontFamily: GoPlayType.family,
+                            fontSize: GoPlayType.sm,
+                            fontWeight:
+                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                            color: textColor,
+                            height: GoPlayType.leadingSnug,
+                          ),
+                        ),
+                        if (showCounts && group.totalCount > 0) ...[
+                          const SizedBox(width: 5),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: textColor.withValues(
+                                alpha: isSelected ? 0.16 : 0.10,
+                              ),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              '${group.totalCount}',
+                              style: TextStyle(
+                                fontFamily: GoPlayType.family,
+                                fontSize: 10.0,
+                                fontWeight: FontWeight.w700,
+                                color: textColor,
+                                height: 1.1,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
@@ -78,7 +183,7 @@ class HomeSportCategoryFilterChips extends ConsumerWidget {
           ),
         );
       },
-      loading: () => const ChipsSkeleton(),
+      loading: () => isHome ? const ChipsSkeleton() : SizedBox(height: height),
       error: (err, stack) => const SizedBox.shrink(),
     );
   }

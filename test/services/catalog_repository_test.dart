@@ -74,18 +74,9 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   @override
   Future<List<HeroBannerItem>> getHeroBanners() async => banners;
 
-  String? eventsBaseUrl;
-  EventsEndpointConfig? eventsEndpointConfig;
-  int getEventsBaseUrlCalls = 0;
-  int getEventsEndpointConfigCalls = 0;
   int fetchLiveEventsCalls = 0;
   String? lastFetchedEventsBaseUrl;
   List<String>? lastFetchedFallbackBaseUrls;
-  final StreamController<String> eventsBaseUrlChangesController =
-      StreamController<String>.broadcast();
-  final StreamController<EventsEndpointConfig>
-      eventsEndpointChangesController =
-      StreamController<EventsEndpointConfig>.broadcast();
 
   @override
   Future<AppUiConfig?> getUiConfig() async => uiConfig;
@@ -107,18 +98,6 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
       eventCategories;
 
   @override
-  Future<String?> getEventsBaseUrl() async {
-    getEventsBaseUrlCalls++;
-    return eventsBaseUrl;
-  }
-
-  @override
-  Future<EventsEndpointConfig?> getEventsEndpointConfig() async {
-    getEventsEndpointConfigCalls++;
-    return eventsEndpointConfig;
-  }
-
-  @override
   Future<List<Channel>> fetchPlayzCategoryChannels({
     required String endpoint,
     required String categoryId,
@@ -127,14 +106,6 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
 
   @override
   Stream<void> watchAppSettingsChanges() => settingsChangesController.stream;
-
-  @override
-  Stream<String> watchEventsBaseUrlChanges() =>
-      eventsBaseUrlChangesController.stream;
-
-  @override
-  Stream<EventsEndpointConfig> watchEventsEndpointChanges() =>
-      eventsEndpointChangesController.stream;
 }
 
 Channel _channel(
@@ -380,9 +351,13 @@ void main() {
       expect(resolved.map((c) => c.id), ['local_pin']);
     });
 
-    test('refreshEventsDirectly uses local events_base_url without querying DB', () async {
+    test('refreshEventsDirectly ignores cached Supabase URLs, scrubs legacy keys, and resolves direct endpoint', () async {
+      StreamDecryptor.resetEndpointStateForTest();
       final store = InMemoryCatalogStore();
-      await store.saveLocalEventsBaseUrl('https://cached-mirror.example/');
+      await store.saveLocalEventsBaseUrl('https://tourniquest.site/');
+      await store.saveLocalEventsApiUrl('https://tourniquest.site/');
+      await store.saveLocalEventsProxyUrl('https://late-star-9f28.test33644.workers.dev/');
+      await store.saveLocalEventsVersion(8180);
 
       final remote = _FakeRemoteCatalogAdapter()
         ..liveEvents = [
@@ -413,34 +388,25 @@ void main() {
       final updated = await repo.refreshEventsDirectly();
       expect(updated, isTrue);
       expect(remote.fetchLiveEventsCalls, 1);
-      expect(remote.lastFetchedEventsBaseUrl, 'https://cached-mirror.example/');
-      expect(remote.getEventsBaseUrlCalls, 0);
+      expect(remote.lastFetchedEventsBaseUrl, StreamDecryptor.defaultEventsApiUrl);
+      expect(remote.lastFetchedFallbackBaseUrls, isEmpty);
+      expect(store.getLocalEventsBaseUrl(), isNull);
+      expect(store.getLocalEventsApiUrl(), isNull);
+      expect(store.getLocalEventsProxyUrl(), isNull);
+      expect(store.getLocalEventsVersion(), isNull);
       expect(changedSections, [CatalogSection.events]);
 
       // Second poll with identical events skips save & UI notification
       final second = await repo.refreshEventsDirectly();
       expect(second, isFalse);
-      expect(remote.getEventsBaseUrlCalls, 0);
       expect(changedSections.length, 1);
     });
 
-    test('onRemoteEventsBaseUrlChanged persists new URL locally and immediately refreshes', () async {
+    test('refreshEventsDirectly never queries Supabase when initial fetch is empty or throws', () async {
       final store = InMemoryCatalogStore();
-      await store.saveLocalEventsBaseUrl('https://old.example/');
+      await store.saveLocalEventsBaseUrl('https://dead.example/');
 
-      final remote = _FakeRemoteCatalogAdapter()
-        ..liveEvents = [
-          SportEvent(
-            id: 'ev2',
-            sport: 'Cricket',
-            league: 'T20',
-            homeTeam: const Team(name: 'IND'),
-            awayTeam: const Team(name: 'AUS'),
-            startTime: DateTime.utc(2026, 11, 28, 16, 0),
-            status: 'live',
-            links: 'pro/cricket.txt',
-          ),
-        ];
+      final remote = _FakeRemoteCatalogAdapter();
 
       final repo = CatalogRepository(
         store: store,
@@ -452,41 +418,10 @@ void main() {
         ),
       );
 
-      await repo.onRemoteEventsBaseUrlChanged('https://new-admin-domain.shop');
-      expect(store.getLocalEventsBaseUrl(), 'https://new-admin-domain.shop/');
-      expect(remote.lastFetchedEventsBaseUrl, 'https://new-admin-domain.shop/');
-      expect(remote.fetchLiveEventsCalls, 1);
-      expect(remote.getEventsBaseUrlCalls, 0);
-    });
-
-    test('refreshEventsDirectly falls back to throttled DB check only on error/empty', () async {
-      var now = DateTime.utc(2026, 11, 28, 15, 0);
-      final store = InMemoryCatalogStore();
-      await store.saveLocalEventsBaseUrl('https://down.example/');
-
-      final remote = _FakeRemoteCatalogAdapter()
-        ..eventsBaseUrl = 'https://recovered.example/';
-
-      final repo = CatalogRepository(
-        store: store,
-        remote: remote,
-        m3uSync: CategoryM3uSyncService(
-          cache: store,
-          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
-              const CategoryM3uHttpResponse(statusCode: 304),
-        ),
-        now: () => now,
-      );
-
-      await repo.refreshEventsDirectly();
-      expect(remote.getEventsBaseUrlCalls, 1);
-      expect(store.getLocalEventsBaseUrl(), 'https://recovered.example/');
-      expect(remote.lastFetchedEventsBaseUrl, 'https://recovered.example/');
-
-      // Within 2 minute cooldown, subsequent empty fetches do NOT hammer DB
-      now = now.add(const Duration(seconds: 30));
-      await repo.refreshEventsDirectly();
-      expect(remote.getEventsBaseUrlCalls, 1);
+      final updated = await repo.refreshEventsDirectly();
+      expect(updated, isFalse);
+      expect(remote.lastFetchedEventsBaseUrl, StreamDecryptor.defaultEventsApiUrl);
+      expect(store.getLocalEventsBaseUrl(), isNull);
     });
 
     test('loadCategoryChannels strictly prioritizes Direct M3U and never falls back to DB', () async {
@@ -579,9 +514,12 @@ void main() {
       expect(localDbChannels.map((c) => c.id), ['m1']);
     });
 
-    test('sync persists events_api_url and events_proxy_url and passes direct fallback to live event fetch', () async {
+    test('sync ignores Supabase events_version and events endpoint overrides while fetching direct events', () async {
       StreamDecryptor.resetEndpointStateForTest();
       final store = InMemoryCatalogStore();
+      await store.saveLocalEventsApiUrl('https://stale-supabase.example/');
+      await store.saveLocalEventsBaseUrl('https://stale-supabase.example/');
+
       final remote = _FakeRemoteCatalogAdapter()
         ..versions = {
           'channels_version': 1,
@@ -616,43 +554,35 @@ void main() {
 
       await repo.sync();
 
-      expect(store.getLocalEventsApiUrl(), 'https://tourniquest.site/');
-      expect(
-        store.getLocalEventsProxyUrl(),
-        'https://late-star-9f28.test33644.workers.dev/',
-      );
-      expect(
-        store.getLocalEventsBaseUrl(),
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-      );
+      expect(store.getLocalEventsApiUrl(), isNull);
+      expect(store.getLocalEventsProxyUrl(), isNull);
+      expect(store.getLocalEventsBaseUrl(), isNull);
+      expect(store.getLocalEventsVersion(), isNull);
       expect(
         remote.lastFetchedEventsBaseUrl,
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
+        StreamDecryptor.defaultEventsApiUrl,
       );
-      expect(
-        remote.lastFetchedFallbackBaseUrls,
-        ['https://tourniquest.site/'],
-      );
-      expect(StreamDecryptor.eventsApiUrl, 'https://tourniquest.site/');
-      expect(
-        StreamDecryptor.eventsProxyUrl,
-        'https://late-star-9f28.test33644.workers.dev/',
-      );
+      expect(remote.lastFetchedFallbackBaseUrls, isEmpty);
+      expect(StreamDecryptor.eventsApiUrl, StreamDecryptor.defaultEventsApiUrl);
+      expect(StreamDecryptor.eventsProxyUrl, StreamDecryptor.defaultEventsProxyUrl);
+      expect(store.getLocalEvents().single.id, 'ev_tq_1');
     });
 
-    test('onRemoteEventsEndpointChanged updates api/proxy URLs and refreshes immediately', () async {
+    test('sync still loads direct live events when Supabase getSyncVersions returns null', () async {
       StreamDecryptor.resetEndpointStateForTest();
       final store = InMemoryCatalogStore();
-      await store.saveLocalEventsApiUrl('https://old-api.example/');
-      await store.saveLocalEventsProxyUrl('https://old-proxy.example/');
-      await store.saveLocalEventsBaseUrl(
-        'https://old-proxy.example/https://old-api.example/',
-      );
+      await store.saveLocalCategories([
+        const Category(id: 'sports', name: 'Sports', active: true),
+      ]);
+      await store.saveLocalChannels([
+        _channel('c1', 'Live TV', category: 'sports'),
+      ]);
 
       final remote = _FakeRemoteCatalogAdapter()
+        ..versions = null
         ..liveEvents = [
           SportEvent(
-            id: 'ev_rt_1',
+            id: 'ev_offline_supa',
             sport: 'Cricket',
             league: 'BPL',
             homeTeam: const Team(name: 'Dhaka'),
@@ -662,6 +592,7 @@ void main() {
           ),
         ];
 
+      final notifications = <Set<CatalogSection>>[];
       final repo = CatalogRepository(
         store: store,
         remote: remote,
@@ -670,44 +601,33 @@ void main() {
           fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
               const CategoryM3uHttpResponse(statusCode: 304),
         ),
+        onSectionsChanged: notifications.add,
       );
 
-      await repo.onRemoteEventsEndpointChanged(
-        const EventsEndpointConfig(
-          apiUrl: 'https://tourniquest.site',
-          proxyUrl: 'https://late-star-9f28.test33644.workers.dev',
-        ),
-      );
+      await repo.sync();
 
-      expect(store.getLocalEventsApiUrl(), 'https://tourniquest.site/');
-      expect(
-        store.getLocalEventsProxyUrl(),
-        'https://late-star-9f28.test33644.workers.dev/',
-      );
-      expect(
-        store.getLocalEventsBaseUrl(),
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-      );
-      expect(remote.fetchLiveEventsCalls, 1);
-      expect(
-        remote.lastFetchedFallbackBaseUrls,
-        ['https://tourniquest.site/'],
-      );
+      expect(store.getLocalEvents().single.id, 'ev_offline_supa');
+      expect(remote.lastFetchedEventsBaseUrl, StreamDecryptor.defaultEventsApiUrl);
+      expect(notifications.expand((s) => s), contains(CatalogSection.events));
     });
 
-    test('refreshEventsDirectly recovers structured api and proxy config when initial fetch is empty', () async {
+    test('refreshEventsIfStale honors cooldown and clearAllCache resets event_cats 404 memo cleanly', () async {
       StreamDecryptor.resetEndpointStateForTest();
+      var now = DateTime.utc(2026, 12, 6, 15, 0);
       final store = InMemoryCatalogStore();
-      await store.saveLocalEventsBaseUrl('https://dead.example/');
-
+      await store.saveLocalEventsBaseUrl('https://legacy-supabase.example/');
       final remote = _FakeRemoteCatalogAdapter()
-        ..eventsEndpointConfig = const EventsEndpointConfig(
-          apiUrl: 'https://tourniquest.site/',
-          proxyUrl: 'https://late-star-9f28.test33644.workers.dev/',
-          baseUrl:
-              'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-        );
-
+        ..liveEvents = [
+          SportEvent(
+            id: 'ev_stale_1',
+            sport: 'Football',
+            league: 'EPL',
+            homeTeam: const Team(name: 'Home'),
+            awayTeam: const Team(name: 'Away'),
+            startTime: DateTime.utc(2026, 12, 6, 14, 0),
+            status: 'live',
+          ),
+        ];
       final repo = CatalogRepository(
         store: store,
         remote: remote,
@@ -716,61 +636,23 @@ void main() {
           fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
               const CategoryM3uHttpResponse(statusCode: 304),
         ),
-        now: () => DateTime.utc(2026, 12, 6, 15, 0),
+        now: () => now,
       );
 
-      await repo.refreshEventsDirectly();
-
-      expect(remote.getEventsEndpointConfigCalls, 1);
-      expect(store.getLocalEventsApiUrl(), 'https://tourniquest.site/');
       expect(
-        store.getLocalEventsProxyUrl(),
-        'https://late-star-9f28.test33644.workers.dev/',
+        repo.getEffectiveEventsCandidateUrls(),
+        [StreamDecryptor.defaultEventsApiUrl],
       );
-      expect(
-        remote.lastFetchedEventsBaseUrl,
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-      );
-      expect(
-        remote.lastFetchedFallbackBaseUrls,
-        ['https://tourniquest.site/'],
-      );
-    });
+      await pumpEventQueue();
+      expect(store.getLocalEventsBaseUrl(), isNull);
 
-    test('clearAllCache resets event_cats 404 memo and null proxy disables old proxy cleanly', () async {
-      StreamDecryptor.resetEndpointStateForTest();
-      final store = InMemoryCatalogStore();
-      final remote = _FakeRemoteCatalogAdapter();
-      final repo = CatalogRepository(
-        store: store,
-        remote: remote,
-        m3uSync: CategoryM3uSyncService(
-          cache: store,
-          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
-              const CategoryM3uHttpResponse(statusCode: 304),
-        ),
-      );
+      expect(await repo.refreshEventsIfStale(), isTrue);
+      expect(remote.fetchLiveEventsCalls, 1);
 
-      // Simulate proxy disabled while stale events_base_url still holds proxy+api.
-      final changed = await repo.applyRemoteEventsEndpoints(
-        baseUrl: 'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-        apiUrl: 'https://tourniquest.site/',
-        proxyUrl: null,
-      );
-      expect(changed, isTrue);
-      expect(store.getLocalEventsBaseUrl(), 'https://tourniquest.site/');
-      expect(store.getLocalEventsProxyUrl(), '');
-      expect(repo.getEffectiveEventsCandidateUrls(), ['https://tourniquest.site/']);
-
-      // Simulate proxy-only update enabling worker prefix over existing api_url.
-      final proxyEnabled = await repo.applyRemoteEventsEndpoints(
-        proxyUrl: 'https://late-star-9f28.test33644.workers.dev/',
-      );
-      expect(proxyEnabled, isTrue);
-      expect(
-        store.getLocalEventsBaseUrl(),
-        'https://late-star-9f28.test33644.workers.dev/https://tourniquest.site/',
-      );
+      // Within 15s cooldown: skipped without hitting network again
+      now = now.add(const Duration(seconds: 5));
+      expect(await repo.refreshEventsIfStale(), isFalse);
+      expect(remote.fetchLiveEventsCalls, 1);
 
       // Cache a 404 for event_cats.txt, verify skip, then clearAllCache must allow retry.
       var reqCount = 0;
@@ -782,12 +664,21 @@ void main() {
         return (statusCode: 404, body: 'Not Found');
       }
 
-      await StreamDecryptor.fetchEventCategories(httpFetcher: fakeFetch);
-      await StreamDecryptor.fetchEventCategories(httpFetcher: fakeFetch);
+      await StreamDecryptor.fetchEventCategories(
+        customBaseUrl: 'https://tourniquest.site/',
+        httpFetcher: fakeFetch,
+      );
+      await StreamDecryptor.fetchEventCategories(
+        customBaseUrl: 'https://tourniquest.site/',
+        httpFetcher: fakeFetch,
+      );
       expect(reqCount, 1);
 
       await repo.clearAllCache();
-      await StreamDecryptor.fetchEventCategories(httpFetcher: fakeFetch);
+      await StreamDecryptor.fetchEventCategories(
+        customBaseUrl: 'https://tourniquest.site/',
+        httpFetcher: fakeFetch,
+      );
       expect(reqCount, 2);
     });
   });

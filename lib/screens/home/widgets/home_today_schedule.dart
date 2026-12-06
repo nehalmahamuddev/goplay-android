@@ -37,8 +37,14 @@ class _HomeTodayScheduleState extends ConsumerState<HomeTodaySchedule> {
   @override
   Widget build(BuildContext context) {
     final selectedSport = ref.watch(selectedSportFilterProvider);
-    // Binds to filteredTodayEventsProvider so all of today's fixtures (live + upcoming today) are shown!
-    final eventsAsync = ref.watch(filteredTodayEventsProvider(selectedSport));
+    // Show Live + Today's matches first; if none today, show Upcoming matches for the sport.
+    final todayAsync = ref.watch(filteredTodayEventsProvider(selectedSport));
+    final upcomingAsync = ref.watch(filteredUpcomingEventsProvider);
+    final eventsAsync = todayAsync.whenData((todayList) {
+      if (todayList.isNotEmpty) return todayList;
+      final upcomingList = upcomingAsync.value ?? const <SportEvent>[];
+      return upcomingList;
+    });
 
     return eventsAsync.when(
       data: (events) {

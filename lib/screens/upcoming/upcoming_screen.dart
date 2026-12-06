@@ -15,6 +15,7 @@ import '../../widgets/cards/modern_event_card.dart';
 import '../../widgets/tv_focus_wrapper.dart';
 import '../../widgets/tv_modal.dart';
 import '../../widgets/search_pill_card.dart';
+import '../home/widgets/home_sport_category_filter_chips.dart';
 
 enum EventSortOption { defaultTime, teamNameAsc, leagueSport }
 
@@ -45,6 +46,7 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
   Timer? _debounceTimer;
 
   static const _tabs = [
+    'All',
     'Live',
     'Today',
     'Tomorrow',
@@ -58,15 +60,15 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
     WidgetsBinding.instance.addObserver(this);
     _tabController = TabController(length: _tabs.length, vsync: this);
 
-    // Initial background refresh of direct live events
+    // Cache-first render followed by immediate background refresh (`Luc/o;->F` + `a0`).
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _handleRefresh();
+      _handleRefresh(force: false);
     });
 
-    // 30-second polling interval matching backend real-time live events updates
+    // 30-second polling interval matching real-time live events updates
     _realtimeRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted) {
-        _handleRefresh();
+        _handleRefresh(force: false);
       }
     });
   }
@@ -74,7 +76,7 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _handleRefresh();
+      _handleRefresh(force: true);
     }
   }
 
@@ -383,15 +385,17 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
     );
   }
 
-  Future<void> _handleRefresh() async {
+  Future<void> _handleRefresh({bool force = true}) async {
     if (!mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      try {
-        ref.invalidate(eventsProvider);
-        ref.invalidate(eventCategoriesProvider);
-      } catch (_) {}
-    });
+    try {
+      final repo = ref.read(catalogRepositoryProvider);
+      if (force) {
+        await repo.refreshEventsDirectly(force: true);
+        if (mounted) ref.invalidate(eventCategoriesProvider);
+      } else {
+        await repo.refreshEventsIfStale();
+      }
+    } catch (_) {}
   }
 
   Future<void> _handleEventTap(SportEvent event) async {
@@ -406,33 +410,18 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
     final statusBarHeight = MediaQuery.paddingOf(context).top;
     final themeMode = ref.watch(activeThemeModeProvider);
     final headerBg = theme.bottomNavigationBarTheme.backgroundColor ?? themeMode.bottomNavColor;
-    final sportsAsync = ref.watch(sortedSportCategoriesProvider);
+    final groupsAsync = ref.watch(sportCategoryGroupsProvider);
     final selectedSport = ref.watch(selectedSportFilterProvider);
-    final showLiveTabCounter = ref.watch(showLiveTabCounterProvider);
-    final showSportCategoryIcons = ref.watch(showSportCategoryIconsProvider);
-    final liveEventsCount = showLiveTabCounter
-        ? (ref.watch(liveEventsProvider).value?.length ?? 0)
-        : 0;
-    final uiConfig = ref.watch(uiConfigProvider);
-
-    final hasOverride = uiConfig.componentStyles.categoryChips.useCustomOverride;
-    final activeBg = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipActiveBg(isHome: false))
-        : cs.primary;
-    final inactiveBg = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipInactiveBg(isHome: false))
-        : (isDark
-            ? Color.alphaBlend(cs.primary.withValues(alpha: 0.09), cs.surfaceContainerHigh)
-            : Color.alphaBlend(cs.primary.withValues(alpha: 0.06), cs.surfaceContainerHigh));
-    final activeTextColor = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipActiveTextColor(isHome: false))
-        : cs.onPrimary;
-    final inactiveTextColor = hasOverride
-        ? GoPlayTheme.parseHex(uiConfig.resolveCategoryChipInactiveTextColor(isHome: false))
-        : (isDark
-            ? cs.onSurface.withValues(alpha: 0.88)
-            : cs.onSurface.withValues(alpha: 0.75));
-    final chipRadius = uiConfig.resolveCategoryChipRadius(isHome: false);
+    final showCounters = ref.watch(showLiveTabCounterProvider);
+    final groups = groupsAsync.value ?? const <SportCategoryGroup>[];
+    SportCategoryGroup? selectedGroup;
+    for (final g in groups) {
+      if (g.name.toLowerCase() == selectedSport.toLowerCase()) {
+        selectedGroup = g;
+        break;
+      }
+    }
+    selectedGroup ??= groups.isNotEmpty ? groups.first : null;
 
     final overlayStyle = SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
@@ -488,74 +477,10 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
                           );
                         },
                       ),
-                      sportChips: sportsAsync.when(
-                        data: (sports) => SizedBox(
-                          height: 36,
-                          child: ListView.separated(
-                            padding: const EdgeInsets.only(
-                                left: 10, right: 10, bottom: 4),
-                            scrollDirection: Axis.horizontal,
-                            physics: const BouncingScrollPhysics(),
-                            itemCount: sports.length,
-                            separatorBuilder: (context, index) =>
-                                const SizedBox(width: 8),
-                            itemBuilder: (context, index) {
-                              final sport = sports[index];
-                              final isSelected = sport.toLowerCase() ==
-                                  selectedSport.toLowerCase();
-                              final textColor = isSelected ? activeTextColor : inactiveTextColor;
-                              return TvFocusable(
-                                borderRadius: BorderRadius.circular(chipRadius),
-                                onTap: () {
-                                  ref
-                                      .read(selectedSportFilterProvider.notifier)
-                                      .select(sport);
-                                },
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 150),
-                                  curve: Curves.easeInOut,
-                                  padding: EdgeInsets.symmetric(
-                                      horizontal: showSportCategoryIcons ? 11 : 14,
-                                      vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: isSelected ? activeBg : inactiveBg,
-                                    borderRadius:
-                                        BorderRadius.circular(chipRadius),
-                                  ),
-                                  child: Center(
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (showSportCategoryIcons) ...[
-                                          Icon(
-                                            getSportCategoryIcon(sport),
-                                            size: 13.5,
-                                            color: textColor,
-                                          ),
-                                          const SizedBox(width: 4.5),
-                                        ],
-                                        Text(
-                                          sport,
-                                          style: TextStyle(
-                                            fontFamily: GoPlayType.family,
-                                            fontSize: GoPlayType.sm,
-                                            fontWeight: isSelected
-                                                ? FontWeight.w700
-                                                : FontWeight.w500,
-                                            color: textColor,
-                                            height: GoPlayType.leadingSnug,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                        loading: () => const SizedBox(height: 36),
-                        error: (err, stack) => const SizedBox.shrink(),
+                      sportChips: const HomeSportCategoryFilterChips(
+                        isHome: false,
+                        height: 36,
+                        padding: EdgeInsets.only(left: 10, right: 10, bottom: 4),
                       ),
                       tabBar: TabBar(
                         controller: _tabController,
@@ -585,14 +510,35 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
                         ),
                         tabs: [
                           Tab(
-                            text: (showLiveTabCounter && liveEventsCount > 0)
-                                ? 'Live ($liveEventsCount)'
+                            text: (showCounters && (selectedGroup?.totalCount ?? 0) > 0)
+                                ? 'All (${selectedGroup!.totalCount})'
+                                : 'All',
+                          ),
+                          Tab(
+                            text: (showCounters && (selectedGroup?.liveCount ?? 0) > 0)
+                                ? 'Live (${selectedGroup!.liveCount})'
                                 : 'Live',
                           ),
-                          const Tab(text: 'Today'),
-                          const Tab(text: 'Tomorrow'),
-                          const Tab(text: 'Upcoming'),
-                          const Tab(text: 'Ended'),
+                          Tab(
+                            text: (showCounters && (selectedGroup?.todayCount ?? 0) > 0)
+                                ? 'Today (${selectedGroup!.todayCount})'
+                                : 'Today',
+                          ),
+                          Tab(
+                            text: (showCounters && (selectedGroup?.tomorrowCount ?? 0) > 0)
+                                ? 'Tomorrow (${selectedGroup!.tomorrowCount})'
+                                : 'Tomorrow',
+                          ),
+                          Tab(
+                            text: (showCounters && (selectedGroup?.upcomingCount ?? 0) > 0)
+                                ? 'Upcoming (${selectedGroup!.upcomingCount})'
+                                : 'Upcoming',
+                          ),
+                          Tab(
+                            text: (showCounters && (selectedGroup?.endedCount ?? 0) > 0)
+                                ? 'Ended (${selectedGroup!.endedCount})'
+                                : 'Ended',
+                          ),
                         ],
                       ),
                       backgroundColor: headerBg,
@@ -603,7 +549,18 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
         body: TabBarView(
           controller: _tabController,
           children: [
-            // Tab 0: Live Events
+            // Tab 0: All Events (`All` bucket in base APK)
+            _EventsListView(
+              eventsAsync: ref.watch(filteredAllEventsProvider(selectedSport)),
+              searchQueryNotifier: _searchQueryNotifier,
+              sortNotifier: _eventSortNotifier,
+              onClearSearch: _onSearchClearPressed,
+              onRefresh: _handleRefresh,
+              onEventTap: _handleEventTap,
+              emptyMessage: 'No events available right now.',
+            ),
+
+            // Tab 1: Live Events
             _EventsListView(
               eventsAsync: ref.watch(filteredLiveEventsProvider(selectedSport)),
               searchQueryNotifier: _searchQueryNotifier,
@@ -614,7 +571,7 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
               emptyMessage: 'No live matches right now.',
             ),
 
-            // Tab 1: Today Events
+            // Tab 2: Today Events
             _EventsListView(
               eventsAsync: ref.watch(filteredTodayEventsProvider(selectedSport)),
               searchQueryNotifier: _searchQueryNotifier,
@@ -625,7 +582,7 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
               emptyMessage: 'No matches scheduled for today.',
             ),
 
-            // Tab 2: Tomorrow Events
+            // Tab 3: Tomorrow Events
             _EventsListView(
               eventsAsync: ref.watch(filteredTomorrowEventsProvider),
               searchQueryNotifier: _searchQueryNotifier,
@@ -636,7 +593,7 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
               emptyMessage: 'No matches scheduled for tomorrow.',
             ),
 
-            // Tab 3: Upcoming Events (Grouped by date)
+            // Tab 4: Upcoming Events (Grouped by date)
             _GroupedUpcomingListView(
               eventsAsync: ref.watch(filteredUpcomingEventsProvider),
               searchQueryNotifier: _searchQueryNotifier,
@@ -646,7 +603,7 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
               onEventTap: _handleEventTap,
             ),
 
-            // Tab 4: Ended Events
+            // Tab 5: Ended Events
             _EventsListView(
               eventsAsync: ref.watch(filteredEndedEventsProvider),
               searchQueryNotifier: _searchQueryNotifier,

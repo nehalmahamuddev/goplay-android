@@ -12,6 +12,7 @@ class PlaybackLaunchArgs {
   final List<Channel>? dynamicChannels;
   final SportEvent? sportEvent;
   final bool forceFullscreen;
+  final int initialServerIndex;
 
   const PlaybackLaunchArgs({
     required this.channelId,
@@ -19,6 +20,7 @@ class PlaybackLaunchArgs {
     this.dynamicChannels,
     this.sportEvent,
     this.forceFullscreen = false,
+    this.initialServerIndex = 0,
   });
 
   String get routeLocation => '/player/${Uri.encodeComponent(channelId)}';
@@ -28,6 +30,7 @@ class PlaybackLaunchArgs {
         if (dynamicChannels != null) 'dynamicChannels': dynamicChannels,
         if (sportEvent != null) 'sportEvent': sportEvent,
         'forceFullscreen': forceFullscreen,
+        if (initialServerIndex > 0) 'initialServerIndex': initialServerIndex,
       };
 
   factory PlaybackLaunchArgs.fromExtra(Object? extra, String channelId) {
@@ -39,6 +42,7 @@ class PlaybackLaunchArgs {
         dynamicChannels: (extra['dynamicChannels'] as List?)?.cast<Channel>(),
         sportEvent: extra['sportEvent'] as SportEvent?,
         forceFullscreen: extra['forceFullscreen'] as bool? ?? false,
+        initialServerIndex: extra['initialServerIndex'] as int? ?? 0,
       );
     }
     return PlaybackLaunchArgs(channelId: channelId);
@@ -240,13 +244,18 @@ class PlaybackSessionCoordinator {
 
   /// Builds typed launch arguments for a live sports event, or `null` when
   /// neither event channels nor encrypted manifest links exist yet.
-  PlaybackLaunchArgs? buildEventLaunch(SportEvent event) {
+  PlaybackLaunchArgs? buildEventLaunch(
+    SportEvent event, {
+    int initialServerIndex = 0,
+  }) {
     if (event.channels.isNotEmpty) {
+      final safeIdx = initialServerIndex.clamp(0, event.channels.length - 1);
       return PlaybackLaunchArgs(
-        channelId: event.channels.first,
+        channelId: event.channels[safeIdx],
         eventChannels: event.channels,
         sportEvent: event,
         forceFullscreen: true,
+        initialServerIndex: safeIdx,
       );
     }
 
@@ -254,12 +263,14 @@ class PlaybackSessionCoordinator {
     if (linksPath != null && linksPath.isNotEmpty) {
       final cached = resolver.getCachedEventStreams(event);
       if (cached != null && cached.isNotEmpty) {
+        final safeIdx = initialServerIndex.clamp(0, cached.length - 1);
         return PlaybackLaunchArgs(
-          channelId: cached.first.id,
+          channelId: cached[safeIdx].id,
           eventChannels: cached.map((c) => c.id).toList(growable: false),
           dynamicChannels: cached,
           sportEvent: event,
           forceFullscreen: true,
+          initialServerIndex: safeIdx,
         );
       }
 
@@ -267,6 +278,7 @@ class PlaybackSessionCoordinator {
         channelId: 'live_${event.id.replaceAll('/', '_')}_0',
         sportEvent: event,
         forceFullscreen: true,
+        initialServerIndex: initialServerIndex,
       );
     }
 
@@ -307,16 +319,18 @@ class PlaybackSessionCoordinator {
         dynamicList.any((c) => c.id == args.channelId && !c.id.contains('_server_'));
 
     if (dynamicList != null && dynamicList.isNotEmpty && !hasDistinctPlaylistChannels) {
+      final safeIdx = args.initialServerIndex.clamp(0, dynamicList.length - 1);
       return PlaybackSessionState(
-        currentChannelId: args.channelId,
+        currentChannelId: dynamicList[safeIdx].id,
         servers: List<Channel>.from(dynamicList),
-        activeServerIndex: 0,
+        activeServerIndex: safeIdx,
       );
     }
 
     if (args.sportEvent != null) {
       return PlaybackSessionState(
         currentChannelId: args.channelId,
+        activeServerIndex: args.initialServerIndex,
         isResolving: true,
       );
     }
@@ -403,15 +417,16 @@ class PlaybackSessionCoordinator {
     try {
       final streams = await resolver.resolveSportEvent(event);
       if (streams.isNotEmpty) {
+        final safeIdx = current.activeServerIndex.clamp(0, streams.length - 1);
         final prefix = 'live_${event.id.replaceAll('/', '_')}';
         final mergedDynamic = [
           ...current.resolvedDynamicChannels.where((c) => !c.id.startsWith(prefix)),
           ...streams,
         ];
         return PlaybackSessionState(
-          currentChannelId: streams.first.id,
+          currentChannelId: streams[safeIdx].id,
           servers: streams,
-          activeServerIndex: 0,
+          activeServerIndex: safeIdx,
           resolvedDynamicChannels: mergedDynamic,
           isResolving: false,
           resolutionFailed: false,

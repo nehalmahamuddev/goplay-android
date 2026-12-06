@@ -231,19 +231,24 @@ final eventClockTickerProvider = StreamProvider<DateTime>((ref) {
   return Stream.periodic(const Duration(seconds: 5), (_) => DateTime.now().toUtc());
 });
 
+bool _hasPlayableSource(SportEvent e) =>
+    e.channels.isNotEmpty || (e.links != null && e.links!.isNotEmpty);
+
 final liveEventsProvider = FutureProvider<List<SportEvent>>((ref) async {
   ref.watch(eventClockTickerProvider);
   final events = await ref.watch(eventsProvider.future);
-  final list = events.where((e) {
-    if (!e.isLive || e.isEnded) return false;
-    return e.channels.isNotEmpty || (e.links != null && e.links!.isNotEmpty);
-  }).toList();
+  final list = events.where((e) => e.isLive && !e.isEnded).toList();
 
   // PlayZ TV live sorting architecture:
-  // 1. Priority descending (higher priority first)
-  // 2. HOT/Featured matches next
-  // 3. Earliest start time
+  // 1. Playable links first when available
+  // 2. Priority descending (higher priority first)
+  // 3. HOT/Featured matches next
+  // 4. Earliest start time
   list.sort((a, b) {
+    final playA = _hasPlayableSource(a);
+    final playB = _hasPlayableSource(b);
+    if (playA != playB) return playB ? 1 : -1;
+
     final priorityCmp = b.sortOrder.compareTo(a.sortOrder);
     if (priorityCmp != 0) return priorityCmp;
 
@@ -260,7 +265,11 @@ final upcomingEventsProvider = FutureProvider<List<SportEvent>>((ref) async {
   ref.watch(eventClockTickerProvider);
   final events = await ref.watch(eventsProvider.future);
   final list = events.where((e) => e.isUpcoming && !e.isEnded).toList();
-  list.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+  list.sort((a, b) {
+    final timeCmp = a.startTime.compareTo(b.startTime);
+    if (timeCmp != 0) return timeCmp;
+    return a.sortOrder.compareTo(b.sortOrder);
+  });
   return list;
 });
 
@@ -278,9 +287,6 @@ final todayEventsProvider = Provider<AsyncValue<List<SportEvent>>>((ref) {
   return eventsState.whenData((events) {
     final list = events.where((e) {
       if (e.isEnded) return false;
-      if (e.isLive && e.channels.isEmpty && (e.links == null || e.links!.isEmpty)) {
-        return false;
-      }
       return e.isLive || e.lifecycleStatus == EventLifecycleStatus.todays;
     }).toList();
 
@@ -307,7 +313,11 @@ final tomorrowEventsProvider = Provider<AsyncValue<List<SportEvent>>>((ref) {
     final list = events
         .where((e) => e.lifecycleStatus == EventLifecycleStatus.tomorrow && !e.isEnded)
         .toList();
-    list.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    list.sort((a, b) {
+      final timeCmp = a.startTime.compareTo(b.startTime);
+      if (timeCmp != 0) return timeCmp;
+      return a.sortOrder.compareTo(b.sortOrder);
+    });
     return list;
   });
 });
@@ -322,6 +332,48 @@ final endedEventsProvider = Provider<AsyncValue<List<SportEvent>>>((ref) {
   });
 });
 
+final allEventsSortedProvider = Provider<AsyncValue<List<SportEvent>>>((ref) {
+  ref.watch(eventClockTickerProvider);
+  final eventsState = ref.watch(eventsProvider);
+  return eventsState.whenData((events) {
+    final list = List<SportEvent>.from(events);
+    // Match base APK Lq2/q0: Active (Live -> Today/Tomorrow/Upcoming) before Ended.
+    list.sort((a, b) {
+      if (a.isEnded != b.isEnded) return a.isEnded ? 1 : -1;
+      if (a.isLive != b.isLive) return a.isLive ? -1 : 1;
+      if (a.isFeatured != b.isFeatured) return b.isFeatured ? 1 : -1;
+      final priorityCmp = b.sortOrder.compareTo(a.sortOrder);
+      if (priorityCmp != 0) return priorityCmp;
+      return a.isEnded
+          ? b.startTime.compareTo(a.startTime)
+          : a.startTime.compareTo(b.startTime);
+    });
+    return list;
+  });
+});
+
+/// Sport category bucket with logo and per-status event counts (`Yyc/d` in base APK).
+class SportCategoryGroup {
+  final String name;
+  final String? logoUrl;
+  final int totalCount;
+  final int liveCount;
+  final int todayCount;
+  final int tomorrowCount;
+  final int upcomingCount;
+  final int endedCount;
+
+  const SportCategoryGroup({
+    required this.name,
+    this.logoUrl,
+    required this.totalCount,
+    required this.liveCount,
+    required this.todayCount,
+    required this.tomorrowCount,
+    required this.upcomingCount,
+    required this.endedCount,
+  });
+}
 
 // ─── Sorted Sport Categories (cached, not recomputed on chip tap) ─────
 const List<String> _popularSportsPriority = [
@@ -330,96 +382,153 @@ const List<String> _popularSportsPriority = [
   'Baseball', 'Rugby', 'American Football', 'Cycling',
 ];
 
-final sortedSportCategoriesProvider = Provider<AsyncValue<List<String>>>((ref) {
-  final eventsState = ref.watch(eventsProvider);
-  return eventsState.whenData((events) {
-    final rawSports = events
-        .map((e) => e.sport.trim())
-        .where((s) => s.isNotEmpty)
-        .toSet();
+int _sportPriorityIndex(String sport) {
+  final lower = sport.trim().toLowerCase();
+  for (int i = 0; i < _popularSportsPriority.length; i++) {
+    if (_popularSportsPriority[i].toLowerCase() == lower) return i;
+  }
+  return 999;
+}
 
-    int getPriority(String sport) {
-      final lower = sport.toLowerCase();
-      for (int i = 0; i < _popularSportsPriority.length; i++) {
-        if (_popularSportsPriority[i].toLowerCase() == lower) return i;
+final sportCategoryGroupsProvider =
+    Provider<AsyncValue<List<SportCategoryGroup>>>((ref) {
+  ref.watch(eventClockTickerProvider);
+  final eventsState = ref.watch(eventsProvider);
+  final catLogos = ref.watch(eventCategoriesProvider).value ?? const <String, String>{};
+
+  return eventsState.whenData((events) {
+    final buckets = <String, List<SportEvent>>{};
+    final resolvedLogos = <String, String>{};
+
+    // Build case-insensitive lookup over event_cats.txt entries
+    final catLogoLower = <String, String>{
+      for (final entry in catLogos.entries)
+        entry.key.trim().toLowerCase(): entry.value,
+    };
+
+    for (final e in events) {
+      final sport = e.sport.trim();
+      if (sport.isEmpty) continue;
+      buckets.putIfAbsent(sport, () => []).add(e);
+
+      if (!resolvedLogos.containsKey(sport)) {
+        final bySport = catLogoLower[sport.toLowerCase()];
+        final byLeague = e.league.isNotEmpty
+            ? catLogoLower[e.league.trim().toLowerCase()]
+            : null;
+        final logo = bySport ??
+            byLeague ??
+            (e.categoryLogo?.trim().isNotEmpty == true ? e.categoryLogo!.trim() : null);
+        if (logo != null && logo.isNotEmpty) {
+          resolvedLogos[sport] = logo;
+        }
       }
-      return 999;
     }
 
-    final sortedSports = rawSports.toList()
+    SportCategoryGroup summarize(String name, List<SportEvent> items, {String? logoUrl}) {
+      int live = 0, today = 0, tomorrow = 0, upcoming = 0, ended = 0;
+      for (final e in items) {
+        if (e.isEnded) {
+          ended++;
+        } else if (e.isLive) {
+          live++;
+          today++;
+        } else {
+          upcoming++;
+          final ls = e.lifecycleStatus;
+          if (ls == EventLifecycleStatus.todays) {
+            today++;
+          } else if (ls == EventLifecycleStatus.tomorrow) {
+            tomorrow++;
+          }
+        }
+      }
+      return SportCategoryGroup(
+        name: name,
+        logoUrl: logoUrl,
+        totalCount: items.length,
+        liveCount: live,
+        todayCount: today,
+        tomorrowCount: tomorrow,
+        upcomingCount: upcoming,
+        endedCount: ended,
+      );
+    }
+
+    final sortedNames = buckets.keys.toList()
       ..sort((a, b) {
-        final pA = getPriority(a);
-        final pB = getPriority(b);
+        final pA = _sportPriorityIndex(a);
+        final pB = _sportPriorityIndex(b);
         if (pA != pB) return pA.compareTo(pB);
         return a.compareTo(b);
       });
 
-    return ['All', ...sortedSports];
+    return [
+      summarize('All', events),
+      for (final name in sortedNames)
+        summarize(name, buckets[name]!, logoUrl: resolvedLogos[name]),
+    ];
   });
 });
 
+final sortedSportCategoriesProvider = Provider<AsyncValue<List<String>>>((ref) {
+  return ref.watch(sportCategoryGroupsProvider).whenData(
+        (groups) => groups.map((g) => g.name).toList(growable: false),
+      );
+});
+
+List<SportEvent> _filterEventsBySport(List<SportEvent> allEvents, String sport) {
+  final target = sport.trim().toLowerCase();
+  if (target == 'all' || target.isEmpty) return allEvents;
+  return allEvents
+      .where((e) => e.sport.trim().toLowerCase() == target)
+      .toList();
+}
+
 // ─── Filtered Events by Sport across all tabs ────────────────────────
+final filteredAllEventsProvider = Provider.autoDispose
+    .family<AsyncValue<List<SportEvent>>, String>((ref, sport) {
+  return ref
+      .watch(allEventsSortedProvider)
+      .whenData((allEvents) => _filterEventsBySport(allEvents, sport));
+});
+
 final filteredLiveEventsProvider = Provider.autoDispose
     .family<AsyncValue<List<SportEvent>>, String>((ref, sport) {
-  final liveAsync = ref.watch(liveEventsProvider);
-  return liveAsync.whenData((allEvents) {
-    final target = sport.trim().toLowerCase();
-    if (target == 'all') return allEvents;
-    return allEvents
-        .where((e) => e.sport.trim().toLowerCase() == target)
-        .toList();
-  });
+  return ref
+      .watch(liveEventsProvider)
+      .whenData((allEvents) => _filterEventsBySport(allEvents, sport));
 });
 
 final filteredTodayEventsProvider = Provider.autoDispose
     .family<AsyncValue<List<SportEvent>>, String>((ref, sport) {
-  final todayState = ref.watch(todayEventsProvider);
-  return todayState.whenData((allEvents) {
-    final target = sport.trim().toLowerCase();
-    if (target == 'all') return allEvents;
-    return allEvents
-        .where((e) => e.sport.trim().toLowerCase() == target)
-        .toList();
-  });
+  return ref
+      .watch(todayEventsProvider)
+      .whenData((allEvents) => _filterEventsBySport(allEvents, sport));
 });
 
 final filteredTomorrowEventsProvider =
     Provider<AsyncValue<List<SportEvent>>>((ref) {
   final sport = ref.watch(selectedSportFilterProvider);
-  final tomorrowState = ref.watch(tomorrowEventsProvider);
-  return tomorrowState.whenData((allEvents) {
-    final target = sport.trim().toLowerCase();
-    if (target == 'all') return allEvents;
-    return allEvents
-        .where((e) => e.sport.trim().toLowerCase() == target)
-        .toList();
-  });
+  return ref
+      .watch(tomorrowEventsProvider)
+      .whenData((allEvents) => _filterEventsBySport(allEvents, sport));
 });
 
 final filteredUpcomingEventsProvider =
     Provider<AsyncValue<List<SportEvent>>>((ref) {
   final sport = ref.watch(selectedSportFilterProvider);
-  final upcomingAsync = ref.watch(upcomingEventsProvider);
-  return upcomingAsync.whenData((allEvents) {
-    final target = sport.trim().toLowerCase();
-    if (target == 'all') return allEvents;
-    return allEvents
-        .where((e) => e.sport.trim().toLowerCase() == target)
-        .toList();
-  });
+  return ref
+      .watch(upcomingEventsProvider)
+      .whenData((allEvents) => _filterEventsBySport(allEvents, sport));
 });
 
 final filteredEndedEventsProvider =
     Provider<AsyncValue<List<SportEvent>>>((ref) {
   final sport = ref.watch(selectedSportFilterProvider);
-  final endedState = ref.watch(endedEventsProvider);
-  return endedState.whenData((allEvents) {
-    final target = sport.trim().toLowerCase();
-    if (target == 'all') return allEvents;
-    return allEvents
-        .where((e) => e.sport.trim().toLowerCase() == target)
-        .toList();
-  });
+  return ref
+      .watch(endedEventsProvider)
+      .whenData((allEvents) => _filterEventsBySport(allEvents, sport));
 });
 
 // ─── Categories ───────────────────────────────────────────────

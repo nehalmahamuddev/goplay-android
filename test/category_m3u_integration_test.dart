@@ -35,7 +35,6 @@ class _StubSupabaseService extends SupabaseService {
     getSyncVersionsCalls++;
     return {
       'channels_version': channelsVersion,
-      'events_version': 1,
       'ui_config_version': 1,
     };
   }

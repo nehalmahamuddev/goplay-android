@@ -80,5 +80,21 @@ void main() {
       expect(cache.getLocalChannels(), isEmpty);
       expect(cache.getLocalCategories(), isEmpty);
     });
+
+    test('clearLocalEventsEndpointConfig clears memoized Supabase event URLs without touching channels', () async {
+      final cache = CacheService();
+      await cache.saveLocalChannels([channelOf('a')]);
+      await cache.saveLocalEventsBaseUrl('https://tourniquest.site/');
+      await cache.saveLocalEventsApiUrl('https://tourniquest.site/');
+      await cache.saveLocalEventsProxyUrl('https://proxy.example/');
+      await cache.saveLocalEventsVersion(8180);
+
+      await cache.clearLocalEventsEndpointConfig();
+
+      expect(cache.getLocalEventsBaseUrl(), isNull);
+      expect(cache.getLocalEventsApiUrl(), isNull);
+      expect(cache.getLocalEventsProxyUrl(), isNull);
+      expect(cache.getLocalChannels(), hasLength(1));
+    });
   });
 }
