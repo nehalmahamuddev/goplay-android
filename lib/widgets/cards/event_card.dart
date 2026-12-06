@@ -3,10 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../models/event.dart';
-import '../../providers/app_providers.dart';
 import '../live_badge.dart';
 import '../team_flag.dart';
-import '../countdown_timer.dart';
 import '../tv_focus_wrapper.dart';
 
 enum EventCardVariant {
@@ -77,19 +75,6 @@ const _kBadgeStyle = TextStyle(
 const _kTeamNameStyle = TextStyle(
   fontFamily: GoPlayType.family,
   color: GoPlayTheme.onSurface,
-  fontSize: GoPlayType.xs,
-  fontWeight: FontWeight.w600,
-  height: GoPlayType.leadingFlat,
-);
-
-// The countdown is supporting information, not the headline. At w800 in full
-// Volt it read as loud as the kickoff time directly above it, so the
-// pair had no hierarchy — two strong lines competing in a 3-line column. Medium
-// weight in a dimmed volt keeps the "this is a clock, it is volt, it is
-// counting" signal while stepping clearly behind the time.
-const _kCountdownStyle = TextStyle(
-  fontFamily: GoPlayType.family,
-  color: Color(0xB3C8FF00), // Volt @ 70%
   fontSize: GoPlayType.xs,
   fontWeight: FontWeight.w600,
   height: GoPlayType.leadingFlat,
@@ -194,7 +179,6 @@ class EventCard extends ConsumerWidget {
   /// Builds the vertical list tile card (1:1 matching screenshot)
   Widget _buildTileCard(BuildContext context, WidgetRef ref) {
     final isLive = event.isLive;
-    final isToday = _checkIsToday(event.startTime);
     final timeLabel = _formatTime(event.startTime);
 
     return Padding(
@@ -309,16 +293,7 @@ class EventCard extends ConsumerWidget {
                               style: isLive ? _kLiveTimeStyle : _kUpcomingTimeStyle,
                             ),
                             const SizedBox(height: 2),
-                            if (event.isUpcoming && isToday)
-                              CountdownTimerWidget(
-                                startTime: event.startTime,
-                                onTimerFinished: () {
-                                  ref.read(syncServiceProvider).sync();
-                                  ref.invalidate(eventsProvider);
-                                },
-                                style: _kCountdownStyle,
-                              )
-                            else if (!isLive)
+                            if (!isLive)
                               Text(
                                 _formatTimeInfo(event),
                                 style: _kTimeInfoStyle,
@@ -488,14 +463,6 @@ class EventCard extends ConsumerWidget {
         ),
       ),
     );
-  }
-
-  static bool _checkIsToday(DateTime startTime) {
-    final now = DateTime.now();
-    final localStart = startTime.toLocal();
-    return localStart.year == now.year &&
-        localStart.month == now.month &&
-        localStart.day == now.day;
   }
 
   static String _formatTime(DateTime time) {

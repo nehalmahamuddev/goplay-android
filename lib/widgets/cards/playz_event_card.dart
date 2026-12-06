@@ -5,7 +5,6 @@ import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../models/event.dart';
 import '../../providers/app_providers.dart';
-import '../countdown_timer.dart';
 import '../team_flag.dart';
 import '../tv_focus_wrapper.dart';
 import 'event_card.dart';
@@ -94,16 +93,6 @@ class _PlayZEventCardState extends ConsumerState<PlayZEventCard>
     super.dispose();
   }
 
-  static bool _checkIsToday(DateTime startTime) {
-    final now = DateTime.now();
-    final localStart = startTime.toLocal();
-    final isSameCalendarDay = localStart.year == now.year &&
-        localStart.month == now.month &&
-        localStart.day == now.day;
-    final diff = startTime.difference(now);
-    return isSameCalendarDay || (!diff.isNegative && diff.inHours < 24);
-  }
-
   static String _formatTime(DateTime time) {
     final t = time.toLocal();
     final h = t.hour;
@@ -144,7 +133,6 @@ class _PlayZEventCardState extends ConsumerState<PlayZEventCard>
     final eventCardStyle = uiConfig.componentStyles.eventCard;
     final event = widget.event;
     final isLive = event.isLive;
-    final isToday = _checkIsToday(event.startTime);
     final elapsedText = _formatElapsed(event.startTime);
 
     // Resolves card background: uses custom override if active; otherwise global theme.cardColor
@@ -393,32 +381,15 @@ class _PlayZEventCardState extends ConsumerState<PlayZEventCard>
                                                 ),
                                               ),
                                               const SizedBox(height: 2.5),
-                                              if (event.isUpcoming && isToday && sportsCardsConfig.showCountdownTimer)
-                                                CountdownTimerWidget(
-                                                  startTime: event.startTime,
-                                                  style: const TextStyle(
-                                                    fontFamily: GoPlayType.family,
-                                                    fontSize: 10.0,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: GoPlayTheme.primary,
-                                                  ),
-                                                  onTimerFinished: () {
-                                                    if (mounted) {
-                                                      _startLiveEffects();
-                                                      setState(() {});
-                                                    }
-                                                  },
-                                                )
-                                              else
-                                                Text(
-                                                  _formatTimeInfo(event),
-                                                  style: TextStyle(
-                                                    fontFamily: GoPlayType.family,
-                                                    fontSize: 10.0,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: onSurfaceMuted,
-                                                  ),
+                                              Text(
+                                                _formatTimeInfo(event),
+                                                style: TextStyle(
+                                                  fontFamily: GoPlayType.family,
+                                                  fontSize: 10.0,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: onSurfaceMuted,
                                                 ),
+                                              ),
                                             ],
                                           ],
                                         ),

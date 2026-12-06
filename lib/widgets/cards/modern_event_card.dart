@@ -5,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../models/event.dart';
-import '../countdown_timer.dart';
 import '../team_flag.dart';
 import '../tv_focus_wrapper.dart';
 
@@ -453,7 +452,7 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
                           ),
                         ),
                       ),
-                      // Live countdown + date pill matching base APK Led/d auto-flip to LIVE
+                      // Date pill (TODAY / TOMORROW / date)
                       Positioned(
                         top: isFeatured ? 45.0 : 48.0,
                         left: 0,
@@ -468,46 +467,17 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
                               color: Colors.white.withValues(alpha: 0.08),
                               borderRadius: BorderRadius.circular(4.0),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  _formatTimeInfo(event),
-                                  maxLines: 1,
-                                  style: const TextStyle(
-                                    fontFamily: GoPlayType.family,
-                                    color: Color(0xFFBFC0D0),
-                                    fontSize: 8.8,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 0.2,
-                                    height: 1.1,
-                                  ),
-                                ),
-                                const Text(
-                                  ' · ',
-                                  style: TextStyle(
-                                    color: Color(0xFF7D8090),
-                                    fontSize: 8.8,
-                                    height: 1.1,
-                                  ),
-                                ),
-                                CountdownTimerWidget(
-                                  startTime: event.startTime,
-                                  style: TextStyle(
-                                    fontFamily: GoPlayType.family,
-                                    color: primaryColor,
-                                    fontSize: 8.8,
-                                    fontWeight: FontWeight.w700,
-                                    height: 1.1,
-                                  ),
-                                  onTimerFinished: () {
-                                    if (mounted) {
-                                      _syncTimer();
-                                      setState(() {});
-                                    }
-                                  },
-                                ),
-                              ],
+                            child: Text(
+                              _formatTimeInfo(event),
+                              maxLines: 1,
+                              style: const TextStyle(
+                                fontFamily: GoPlayType.family,
+                                color: Color(0xFFBFC0D0),
+                                fontSize: 8.8,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.2,
+                                height: 1.1,
+                              ),
                             ),
                           ),
                         ),
