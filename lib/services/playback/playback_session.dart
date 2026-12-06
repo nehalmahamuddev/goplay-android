@@ -171,6 +171,56 @@ class PlaybackSessionCoordinator {
     return merged;
   }
 
+  /// True when every channel referenced by [args] is supplied locally (e.g.
+  /// an inline/encrypted Live Event or an IPTV Playlist launch) so the player
+  /// does not need to subscribe to the global Catalog providers.
+  static bool isSelfContained(PlaybackLaunchArgs args) {
+    if (args.sportEvent != null) {
+      return args.sportEvent!.channels.isEmpty;
+    }
+    final dynamicList = args.dynamicChannels;
+    if (dynamicList == null || dynamicList.isEmpty) {
+      return false;
+    }
+    final dynamicIds = <String>{
+      for (final ch in dynamicList) ch.id,
+    };
+    if (!dynamicIds.contains(args.channelId)) {
+      return false;
+    }
+    final scope = args.eventChannels;
+    if (scope != null && scope.isNotEmpty) {
+      for (final id in scope) {
+        if (!dynamicIds.contains(id)) return false;
+      }
+      return true;
+    }
+    return args.forceFullscreen;
+  }
+
+  /// Resolves adjacent channels from an already-merged channel list to avoid
+  /// re-running [mergeCatalog] on every lookup.
+  static List<Channel> resolveRelatedFromMerged({
+    required List<Channel> mergedChannels,
+    List<String>? eventChannels,
+    String? category,
+  }) {
+    if (eventChannels != null) {
+      final byId = <String, Channel>{};
+      for (final ch in mergedChannels) {
+        byId.putIfAbsent(ch.id, () => ch);
+      }
+      return [
+        for (final id in eventChannels)
+          if (byId.containsKey(id)) byId[id]!,
+      ];
+    }
+
+    return mergedChannels
+        .where((c) => c.category == category && !c.id.contains('_server_'))
+        .toList(growable: false);
+  }
+
   /// Single source of truth for resolving adjacent channels in the player's
   /// prev/next buttons, side channel panel, and fullscreen top chip strip.
   static List<Channel> resolveRelatedChannels({
@@ -185,21 +235,11 @@ class PlaybackSessionCoordinator {
       dynamicChannels: dynamicChannels,
       resolvedDynamicChannels: resolvedDynamicChannels,
     );
-
-    if (eventChannels != null) {
-      final byId = <String, Channel>{};
-      for (final ch in all) {
-        byId.putIfAbsent(ch.id, () => ch);
-      }
-      return [
-        for (final id in eventChannels)
-          if (byId.containsKey(id)) byId[id]!,
-      ];
-    }
-
-    return all
-        .where((c) => c.category == category && !c.id.contains('_server_'))
-        .toList(growable: false);
+    return resolveRelatedFromMerged(
+      mergedChannels: all,
+      eventChannels: eventChannels,
+      category: category,
+    );
   }
 
   /// Builds typed launch arguments for a TV or M3U channel across every screen.

@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive/hive.dart';
@@ -11,12 +14,12 @@ import '../../providers/app_providers.dart';
 import '../../services/analytics_service.dart';
 import '../../services/playback/playback_engine.dart';
 import '../../services/playback/playback_state.dart';
-import '../../services/playback/playback_state_machine.dart';
-import '../../services/playback/playback_telemetry.dart';
 import '../tv_focus_wrapper.dart';
 import 'channel_video_player.dart';
+import 'player_surface_controller.dart';
 
 Widget getChannelVideoPlayer({
+  Key? key,
   required Channel channel,
   VoidCallback? onFullscreenToggle,
   bool isFullscreen = false,
@@ -31,11 +34,13 @@ Widget getChannelVideoPlayer({
   List<Channel>? servers,
   int activeServerIndex = 0,
   ValueChanged<int>? onServerSelected,
+  ValueChanged<int>? onServerFailover,
   bool isLocked = false,
   ValueChanged<bool>? onLockChanged,
   Future<Channel?> Function(Channel failedChannel)? onRefreshChannel,
 }) {
   return ChannelVideoPlayerNative(
+    key: key,
     channel: channel,
     onFullscreenToggle: onFullscreenToggle,
     isFullscreen: isFullscreen,
@@ -50,6 +55,7 @@ Widget getChannelVideoPlayer({
     servers: servers,
     activeServerIndex: activeServerIndex,
     onServerSelected: onServerSelected,
+    onServerFailover: onServerFailover,
     isLocked: isLocked,
     onLockChanged: onLockChanged,
     onRefreshChannel: onRefreshChannel,
@@ -86,6 +92,8 @@ class ChannelVideoPlayerNative extends StatefulWidget implements ChannelVideoPla
   @override
   final ValueChanged<int>? onServerSelected;
   @override
+  final ValueChanged<int>? onServerFailover;
+  @override
   final bool isLocked;
   @override
   final ValueChanged<bool>? onLockChanged;
@@ -108,6 +116,7 @@ class ChannelVideoPlayerNative extends StatefulWidget implements ChannelVideoPla
     this.servers,
     this.activeServerIndex = 0,
     this.onServerSelected,
+    this.onServerFailover,
     this.isLocked = false,
     this.onLockChanged,
     this.onRefreshChannel,
@@ -145,10 +154,10 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   String? _lastRefreshedFromChannelId;
   String? _lastRefreshedToChannelId;
 
-  // Player state variables for controls
-  Duration _position = Duration.zero;
-  Duration _duration = Duration.zero;
-  Duration _bufferedPosition = Duration.zero;
+  // Reactive playback timeline (drives seekbar/time leaves with zero root setState)
+  final ValueNotifier<PlayerProgress> _progressNotifier =
+      ValueNotifier<PlayerProgress>(PlayerProgress.zero);
+  PlayerProgress get _progress => _progressNotifier.value;
   Timer? _progressTimer;
 
   double _volume = 1.0;
@@ -157,6 +166,10 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   double _brightness = 0.5;
   Timer? _osdHideTimer;
+
+  // Frame-paced gesture IPC throttlers (instant OSD, ~30Hz native commands)
+  final GestureIpcThrottler _brightnessIpc = GestureIpcThrottler();
+  final GestureIpcThrottler _volumeIpc = GestureIpcThrottler();
 
   final ValueNotifier<double?> _brightnessOsdNotifier = ValueNotifier<double?>(null);
   final ValueNotifier<double?> _volumeOsdNotifier = ValueNotifier<double?>(null);
@@ -167,6 +180,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   bool _swipeGesturesEnabled = true;
   bool _extraBrightnessEnabled = false;
   bool _doubleTapSeekEnabled = false;
+  bool _useSurfaceView = true;
   bool _isVolumeLocked = false;
   bool _isBrightnessLocked = false;
   bool _hasShownThresholdToast = false;
@@ -187,10 +201,8 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   bool _showDoubleTapRight = false;
   Timer? _doubleTapResetTimer;
 
-  bool _isLive = false;
-
   void _onDoubleTapSeek(int seconds) {
-    if (_duration <= Duration.zero) return;
+    if (_progress.duration <= Duration.zero) return;
     _doubleTapResetTimer?.cancel();
     final isLeft = seconds < 0;
     final currentAccum = (isLeft ? _showDoubleTapLeft : _showDoubleTapRight) ? _doubleTapSeekSeconds : 0;
@@ -216,9 +228,8 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   }
 
   void _handleDoubleTapDown(TapDownDetails details) {
-    if (_isLocked) return;
-    _loadGestureSettings();
-    final width = MediaQuery.of(context).size.width;
+    if (widget.isLocked) return;
+    final width = MediaQuery.sizeOf(context).width;
     final x = details.localPosition.dx;
     if (x < width * 0.35) {
       if (_doubleTapSeekEnabled) {
@@ -240,6 +251,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         _swipeGesturesEnabled = box.get(AppConstants.volumeBrightnessGesturesKey) as bool? ?? true;
         _extraBrightnessEnabled = box.get(AppConstants.extraBrightnessKey) as bool? ?? false;
         _doubleTapSeekEnabled = box.get(AppConstants.doubleTapSeekKey) as bool? ?? false;
+        _useSurfaceView = box.get(AppConstants.useSurfaceViewKey) as bool? ?? true;
       }
     } catch (_) {}
   }
@@ -256,7 +268,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   Future<void> _fetchInitialPlayerState() async {
     try {
-      final state = await _methodChannel?.invokeMapMethod<String, dynamic>('getInitialState');
+      final state = await _engine.nativePort.getInitialState();
       if (state != null && mounted) {
         final vol = (state['volume'] as num?)?.toDouble();
         final bri = (state['brightness'] as num?)?.toDouble();
@@ -294,40 +306,42 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     }
     _volume = next;
     _isMuted = _volume == 0;
-    _methodChannel?.invokeMethod('setVolume', _volume);
+    _engine.nativePort.setVolume(_volume);
     _volumeOsdNotifier.value = _volume;
     _startOsdHideTimer();
   }
 
   void _handlePanStart(DragStartDetails details) {
-    if (_isLocked) return;
-    _loadGestureSettings();
+    if (widget.isLocked) return;
     _dragStartPosition = details.localPosition;
-    _dragStartSeekPosition = _position;
+    _dragStartSeekPosition = _progress.position;
     _dragType = _DragType.none;
     _osdHideTimer?.cancel();
+    _brightnessIpc.reset();
+    _volumeIpc.reset();
     _isVolumeLocked = _volume < 1.0;
     _isBrightnessLocked = _brightness < 1.0;
     _hasShownThresholdToast = false;
   }
 
   void _handlePanUpdate(DragUpdateDetails details) {
-    if (_isLocked) return;
-    final screen = MediaQuery.of(context).size;
+    if (widget.isLocked) return;
+    final screen = MediaQuery.sizeOf(context);
     if (screen.width <= 0 || screen.height <= 0) return;
 
     final dx = details.localPosition.dx - _dragStartPosition.dx;
     final dy = details.localPosition.dy - _dragStartPosition.dy;
+    final duration = _progress.duration;
 
     // Disambiguate drag type if not decided yet
     if (_dragType == _DragType.none) {
       if (dx.abs() < 10 && dy.abs() < 10) return;
 
-      if (dx.abs() > dy.abs() * 1.2 && _duration > Duration.zero) {
+      if (dx.abs() > dy.abs() * 1.2 && duration > Duration.zero) {
         // Horizontal swipe -> Seek scrub!
         _dragType = _DragType.seek;
         _isScrubbing = true;
-        _scrubPositionNotifier.value = _position;
+        _scrubPositionNotifier.value = _progress.position;
         _seekDeltaNotifier.value = Duration.zero;
       } else if (dy.abs() > dx.abs()) {
         // Vertical swipe -> Brightness (left half) or Volume (right half)
@@ -345,13 +359,13 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     }
 
     // Process active drag
-    if (_dragType == _DragType.seek && _duration > Duration.zero) {
-      final scrubRangeMs = (_duration.inMilliseconds > 600000)
-          ? (_duration.inMilliseconds * 0.25).clamp(90000.0, 600000.0)
-          : (_duration.inMilliseconds > 0 ? _duration.inMilliseconds.toDouble() : 90000.0);
+    if (_dragType == _DragType.seek && duration > Duration.zero) {
+      final scrubRangeMs = (duration.inMilliseconds > 600000)
+          ? (duration.inMilliseconds * 0.25).clamp(90000.0, 600000.0)
+          : (duration.inMilliseconds > 0 ? duration.inMilliseconds.toDouble() : 90000.0);
       final seekDeltaMs = ((dx / screen.width) * scrubRangeMs).round();
       final targetMs = (_dragStartSeekPosition.inMilliseconds + seekDeltaMs)
-          .clamp(0, _duration.inMilliseconds);
+          .clamp(0, duration.inMilliseconds);
       final targetPos = Duration(milliseconds: targetMs);
       _scrubPositionNotifier.value = targetPos;
       _seekDeltaNotifier.value = Duration(milliseconds: targetMs - _dragStartSeekPosition.inMilliseconds);
@@ -370,8 +384,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         next = raw.clamp(0.004, maxAllowed);
       }
       _brightness = next;
-      _methodChannel?.invokeMethod('setBrightness', _brightness.clamp(0.004, 1.0));
+      // Update OSD immediately at display refresh rate; throttle WindowManager IPC
       _brightnessOsdNotifier.value = _brightness;
+      final toSend = _brightnessIpc.accept(_brightness.clamp(0.004, 1.0));
+      if (toSend != null) {
+        _engine.nativePort.setBrightness(toSend);
+      }
     } else if (_dragType == _DragType.volume) {
       final delta = -details.delta.dy / (screen.height * 0.7);
       final raw = _volume + delta;
@@ -387,8 +405,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
       }
       _volume = next;
       _isMuted = _volume == 0;
-      _methodChannel?.invokeMethod('setVolume', _volume);
+      // Update OSD immediately at display refresh rate; throttle AudioManager IPC
       _volumeOsdNotifier.value = _volume;
+      final toSend = _volumeIpc.accept(_volume);
+      if (toSend != null) {
+        _engine.nativePort.setVolume(toSend);
+      }
     }
   }
 
@@ -401,7 +423,17 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
       _scrubPositionNotifier.value = null;
       _seekDeltaNotifier.value = null;
       _isScrubbing = false;
-    } else if (_dragType == _DragType.brightness || _dragType == _DragType.volume) {
+    } else if (_dragType == _DragType.brightness) {
+      final flush = _brightnessIpc.takePendingFlush();
+      if (flush != null) {
+        _engine.nativePort.setBrightness(flush);
+      }
+      _startOsdHideTimer();
+    } else if (_dragType == _DragType.volume) {
+      final flush = _volumeIpc.takePendingFlush();
+      if (flush != null) {
+        _engine.nativePort.setVolume(flush);
+      }
       _startOsdHideTimer();
     }
     _dragType = _DragType.none;
@@ -431,9 +463,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   StateSetter? _settingsModalSetState;
 
   int _aspectRatioIndex = 0;
-  bool _isLocked = false;
-  // ignore: unused_field
-  bool _subtitlesEnabled = true;
 
   final List<int> _resizeModes = [0, 3, 4]; // RESIZE_MODE_FIT, RESIZE_MODE_FILL, RESIZE_MODE_ZOOM
   final List<String> _aspectLabels = ['FIT', 'STRETCH', 'ZOOM'];
@@ -445,6 +474,20 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   late final PlaybackEngine _engine;
 
   // ─── Pre-cached gradient decorations — allocated once, not per build() ──
+
+  static final _kBottomBarGradient = BoxDecoration(
+    gradient: LinearGradient(
+      begin: Alignment.bottomCenter,
+      end: Alignment.topCenter,
+      colors: [
+        Colors.black.withValues(alpha: 0.95),
+        Colors.black.withValues(alpha: 0.72),
+        Colors.black.withValues(alpha: 0.32),
+        Colors.transparent,
+      ],
+      stops: const [0.0, 0.45, 0.80, 1.0],
+    ),
+  );
 
   static final _kGradientOverlayFS = BoxDecoration(
     gradient: LinearGradient(
@@ -526,7 +569,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
     String bufferMode = 'Balanced';
     bool hwAcceleration = true;
-    bool useSurfaceView = false;
+    bool useSurfaceView = _useSurfaceView;
     bool backgroundAudio = false;
     bool autoPlay = true;
     try {
@@ -534,7 +577,8 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         final box = Hive.box(AppConstants.settingsBox);
         bufferMode = box.get(AppConstants.defaultBufferModeKey) as String? ?? 'Balanced';
         hwAcceleration = box.get(AppConstants.hwAccelerationKey) as bool? ?? true;
-        useSurfaceView = box.get(AppConstants.useSurfaceViewKey) as bool? ?? false;
+        useSurfaceView = box.get(AppConstants.useSurfaceViewKey) as bool? ?? true;
+        _useSurfaceView = useSurfaceView;
         backgroundAudio = box.get(AppConstants.backgroundAudioKey) as bool? ?? false;
         autoPlay = box.get(AppConstants.autoPlayOnOpenKey) as bool? ?? true;
       }
@@ -581,6 +625,44 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   // ─── Platform view lifecycle ─────────────────────────────────────
 
+  Widget _buildNativeVideoView() {
+    const viewType = 'com.goplay/native_player';
+    final creationParams = _getCreationParams();
+
+    if (_useSurfaceView) {
+      return PlatformViewLink(
+        viewType: viewType,
+        surfaceFactory: (context, controller) {
+          return AndroidViewSurface(
+            controller: controller as AndroidViewController,
+            gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+            hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+          );
+        },
+        onCreatePlatformView: (params) {
+          return PlatformViewsService.initExpensiveAndroidView(
+            id: params.id,
+            viewType: viewType,
+            layoutDirection: TextDirection.ltr,
+            creationParams: creationParams,
+            creationParamsCodec: const StandardMessageCodec(),
+            onFocus: () => params.onFocusChanged(true),
+          )
+            ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+            ..addOnPlatformViewCreatedListener(_onPlatformViewCreated)
+            ..create();
+        },
+      );
+    }
+
+    return AndroidView(
+      viewType: viewType,
+      creationParams: creationParams,
+      creationParamsCodec: const StandardMessageCodec(),
+      onPlatformViewCreated: _onPlatformViewCreated,
+    );
+  }
+
   void _onPlatformViewCreated(int id) {
     _methodChannel = MethodChannel('com.goplay/native_player_$id');
     _methodChannel!.setMethodCallHandler(_handleMethodCall);
@@ -605,6 +687,17 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         // Delegate recovery, buffering monitor, and stall-to-Auto downgrade to engine
         _engine.handleNativeStateEvent(args);
 
+        // Apply timeline fields pushed directly by Kotlin — zero getState() echo!
+        if (!_isScrubbing) {
+          final nextProgress = PlayerProgress.fromNativeMap(
+            args,
+            fallback: _progress,
+          );
+          if (nextProgress != _progress) {
+            _progressNotifier.value = nextProgress;
+          }
+        }
+
         if (mounted &&
             (_isPlaying != isPlaying ||
                 _isBuffering != nowBuffering ||
@@ -622,12 +715,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
           _hasAttemptedSourceRefresh = false;
         }
 
-        if (isPlaying) {
-          _startProgressTimer();
-        } else {
-          _stopProgressTimer();
-        }
-        _updateProgress();
+        _syncProgressPolling();
         break;
 
       case 'onTracksChanged':
@@ -635,23 +723,22 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         final rawQualities = (args['qualities'] as List?)?.cast<int>() ?? [];
         final activeHeight = (args['activeQuality'] as int?) ?? -1;
         if (mounted) {
-          setState(() {
-            _availableQualities = rawQualities;
-            _isDetectingQualities = false;
-            if (activeHeight > 0) {
-              _activeQualityHeight = activeHeight;
-            } else if (_availableQualities.isNotEmpty && _activeQualityHeight <= 0) {
-              _activeQualityHeight = _availableQualities.first;
-            }
-
-            // If user has a non-Auto preferred quality, apply best-effort matching via native player
-            if (_currentQuality != 'Auto') {
-              final targetHeight = int.tryParse(_currentQuality.replaceAll('p', '')) ?? -1;
-              if (targetHeight > 0) {
-                _methodChannel?.invokeMethod('setQuality', targetHeight);
-              }
-            }
-          });
+          final nextActiveHeight = activeHeight > 0
+              ? activeHeight
+              : (rawQualities.isNotEmpty && _activeQualityHeight <= 0
+                  ? rawQualities.first
+                  : _activeQualityHeight);
+          // Kotlin's onTracksChanged already applies preferredQualityHeight with
+          // flushBuffer = false; do not echo setQuality(flushBuffer = true) back.
+          if (_isDetectingQualities ||
+              _activeQualityHeight != nextActiveHeight ||
+              !listEquals(_availableQualities, rawQualities)) {
+            setState(() {
+              _availableQualities = rawQualities;
+              _isDetectingQualities = false;
+              _activeQualityHeight = nextActiveHeight;
+            });
+          }
           try {
             _settingsModalSetState?.call(() {});
           } catch (_) {}
@@ -688,117 +775,111 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     if (!mounted) return;
     final smState = _engine.state;
 
-    // Sync error state from engine into widget state
+    bool nextHasError = _hasError;
+    String? nextErrorMessage = _errorMessage;
+    bool nextIsBuffering = _isBuffering;
+
+    // Only PlaybackPhase.failed raises the full error overlay; waitingForInternet
+    // keeps AndroidView & _StateMachineOverlay's status pill visible so auto-resume works.
     switch (smState.phase) {
       case PlaybackPhase.failed:
-        setState(() {
-          _hasError = true;
-          _errorMessage = smState.error?.userMessage ?? 'Unable to play this stream';
-          _isBuffering = false;
-        });
+        nextHasError = true;
+        nextErrorMessage = smState.error?.userMessage ?? 'Unable to play this stream';
+        nextIsBuffering = false;
         break;
 
       case PlaybackPhase.waitingForInternet:
-        setState(() {
-          _hasError = true;
-          _errorMessage = smState.error?.userMessage ?? 'No internet connection';
-          _isBuffering = false;
-        });
+        nextHasError = false;
+        nextErrorMessage = null;
+        nextIsBuffering = false;
         break;
 
       case PlaybackPhase.retrying:
-        // Show retrying state — not a hard error
-        setState(() {
-          _hasError = false;
-          _isBuffering = true;
-        });
-        break;
-
-      case PlaybackPhase.skipping:
-        // Show skipping countdown — not a hard error
-        setState(() {
-          _hasError = false;
-          _isBuffering = false;
-        });
+        nextHasError = false;
+        nextIsBuffering = true;
         break;
 
       case PlaybackPhase.preparing:
-        setState(() {
-          _hasError = false;
-          _errorMessage = null;
-          _isBuffering = true;
-        });
+        nextHasError = false;
+        nextErrorMessage = null;
+        nextIsBuffering = true;
         break;
 
       case PlaybackPhase.playing:
-        setState(() {
-          _hasError = false;
-          _errorMessage = null;
-        });
+        nextHasError = false;
+        nextErrorMessage = null;
         break;
 
       default:
-        break;
+        return;
+    }
+
+    if (nextHasError != _hasError ||
+        nextErrorMessage != _errorMessage ||
+        nextIsBuffering != _isBuffering) {
+      setState(() {
+        _hasError = nextHasError;
+        _errorMessage = nextErrorMessage;
+        _isBuffering = nextIsBuffering;
+      });
+      _syncProgressPolling();
     }
   }
 
-  // ─── Progress timer ──────────────────────────────────────────────
+  // ─── Progress polling (zero polling when controls are hidden) ────
 
-  void _startProgressTimer() {
-    _progressTimer?.cancel();
-    _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
-      if (mounted && _isPlaying) {
-        _updateProgress();
+  bool get _shouldPollProgress =>
+      mounted &&
+      _isPlaying &&
+      widget.showControls &&
+      !widget.isLocked &&
+      !_hasError &&
+      !_progress.isLiveNoDvr;
+
+  void _syncProgressPolling() {
+    if (_shouldPollProgress) {
+      if (_progressTimer == null || !_progressTimer!.isActive) {
+        _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+          if (_shouldPollProgress) {
+            _updateProgress();
+          } else {
+            _stopProgressTimer();
+          }
+        });
       }
-    });
+    } else {
+      _stopProgressTimer();
+    }
   }
 
   void _stopProgressTimer() {
     _progressTimer?.cancel();
+    _progressTimer = null;
   }
 
   Future<void> _updateProgress() async {
-    if (_methodChannel == null || _isScrubbing) return;
+    if (!_engine.nativePort.isAttached || _isScrubbing) return;
     try {
-      final state = await _methodChannel!.invokeMethod<Map>('getState');
+      final state = await _engine.nativePort.getState();
       if (state != null && mounted) {
         if (_isScrubbing) return;
         final newPlaying = state['isPlaying'] as bool? ?? _isPlaying;
-        final newPos = Duration(milliseconds: (state['position'] as int? ?? 0));
-        final newDur = Duration(milliseconds: (state['duration'] as int? ?? 0));
-        final newBuf = Duration(milliseconds: (state['bufferedPosition'] as int? ?? 0));
-        final isLive = state['isLive'] as bool? ?? false;
+        final nextProgress = PlayerProgress.fromNativeMap(
+          state,
+          fallback: _progress,
+        );
 
-        // Skip rebuild when controls are hidden AND position delta is <2s
-        if (!widget.showControls &&
-            newPlaying == _isPlaying &&
-            (newPos - _position).abs() < const Duration(seconds: 2) &&
-            newDur == _duration &&
-            isLive == _isLive) {
-          _isPlaying = newPlaying;
-          _position = newPos;
-          _duration = newDur;
-          _bufferedPosition = newBuf;
-          _isLive = isLive;
-          return;
+        // Update leaf seekbar/time via ValueNotifier — ZERO root setState()!
+        if (nextProgress != _progress) {
+          _progressNotifier.value = nextProgress;
         }
 
-        // Skip rebuild if nothing actually changed
-        if (newPlaying == _isPlaying &&
-            newPos == _position &&
-            newDur == _duration &&
-            newBuf == _bufferedPosition &&
-            isLive == _isLive) {
-          return;
+        if (newPlaying != _isPlaying) {
+          setState(() {
+            _isPlaying = newPlaying;
+          });
         }
-
-        setState(() {
-          _isPlaying = newPlaying;
-          _position = newPos;
-          _duration = newDur;
-          _bufferedPosition = newBuf;
-          _isLive = isLive;
-        });
+        _syncProgressPolling();
       }
     } catch (e) {
       debugPrint('Error getting player state: $e');
@@ -810,14 +891,14 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   void _retryPlaybackInternal() {
     _cachedParams = null;
     if (!mounted) return;
-    setState(() {
-      _hasError = false;
-      _errorMessage = null;
-      _isBuffering = true;
-      _position = Duration.zero;
-      _duration = Duration.zero;
-      _bufferedPosition = Duration.zero;
-    });
+    _progressNotifier.value = PlayerProgress.zero;
+    if (_hasError || _errorMessage != null || !_isBuffering) {
+      setState(() {
+        _hasError = false;
+        _errorMessage = null;
+        _isBuffering = true;
+      });
+    }
     _engine.nativePort.play(_getCreationParams());
   }
 
@@ -897,9 +978,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   void _seekTo(Duration position) {
     _engine.nativePort.seekTo(position.inMilliseconds);
-    setState(() {
-      _position = position;
-    });
+    _progressNotifier.value = _progress.copyWith(position: position);
   }
 
   void _setVolume(double value) {
@@ -941,7 +1020,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     _engine.nativePort.setResizeMode(mode);
   }
 
-  // ignore: unused_element
   void _enterPiP() async {
     try {
       await _pipChannel.invokeMethod('enterPiP');
@@ -950,53 +1028,10 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     }
   }
 
-  // ignore: unused_element
-  void _toggleSubtitles() async {
-    if (_methodChannel == null) return;
-    try {
-      final enabled = await _methodChannel!.invokeMethod<bool>('toggleSubtitles');
-      if (enabled != null && mounted) {
-        setState(() {
-          _subtitlesEnabled = enabled;
-        });
-      }
-    } catch (e) {
-      debugPrint('Error toggling subtitles: $e');
-    }
-  }
-
-  // ignore: unused_element
-  void _cycleAudioTrack() async {
-    if (_methodChannel == null) return;
-    try {
-      await _methodChannel!.invokeMethod<String>('cycleAudioTrack');
-    } catch (e) {
-      debugPrint('Error cycling audio track: $e');
-    }
-  }
-
-  // ignore: unused_element
-  void _cyclePlaybackSpeed() async {
-    if (_methodChannel == null) return;
-    final speeds = [1.0, 1.25, 1.5, 2.0, 0.5];
-    final currentIdx = speeds.indexOf(_playbackSpeed);
-    final nextSpeed = speeds[(currentIdx + 1) % speeds.length];
-    try {
-      final success = await _methodChannel!.invokeMethod<bool>('setPlaybackSpeed', nextSpeed);
-      if (success == true && mounted) {
-        setState(() {
-          _playbackSpeed = nextSpeed;
-        });
-      }
-    } catch (e) {
-      debugPrint('Error setting playback speed: $e');
-    }
-  }
-
   Future<void> _setSpeed(double speed) async {
     widget.onInteract?.call();
     try {
-      final success = await _methodChannel?.invokeMethod<bool>('setPlaybackSpeed', speed);
+      final success = await _engine.nativePort.setPlaybackSpeed(speed);
       if (success == true && mounted) {
         setState(() {
           _playbackSpeed = speed;
@@ -1011,8 +1046,8 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     widget.onInteract?.call();
 
     // Query active qualities directly in case not yet pushed
-    if (_methodChannel != null && _availableQualities.isEmpty) {
-      _methodChannel!.invokeListMethod<int>('getVideoQualities').then((result) {
+    if (_engine.nativePort.isAttached && _availableQualities.isEmpty) {
+      _engine.nativePort.getVideoQualities().then((result) {
         if (result != null && mounted) {
           setState(() {
             _availableQualities = result;
@@ -1031,10 +1066,10 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
       transitionDuration: const Duration(milliseconds: 240),
       pageBuilder: (dialogContext, animation, secondaryAnimation) {
         final cs = Theme.of(dialogContext).colorScheme;
-        final mq = MediaQuery.of(dialogContext);
-        final bool isWide = mq.size.width >= 600;
-        final double sheetWidth = isWide ? math.min(mq.size.width * 0.85, 420.0) : double.infinity;
-        final double maxHeight = mq.size.height * 0.85;
+        final dialogSize = MediaQuery.sizeOf(dialogContext);
+        final bool isWide = dialogSize.width >= 600;
+        final double sheetWidth = isWide ? math.min(dialogSize.width * 0.85, 420.0) : double.infinity;
+        final double maxHeight = dialogSize.height * 0.85;
 
         bool isDismissing = false;
         void dismiss() {
@@ -1050,7 +1085,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         return StatefulBuilder(
           builder: (context, setModalState) {
             _settingsModalSetState = setModalState;
-            final isLiveNoDvr = _isLive && _duration == Duration.zero;
+            final isLiveNoDvr = _progress.isLiveNoDvr;
 
             // Compute current quality display label for the root menu tile
             final String qualityMenuLabel;
@@ -1120,9 +1155,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                       onTap: () {
                         dismiss();
                         HapticFeedback.mediumImpact();
-                        setState(() {
-                          _isLocked = true;
-                        });
                         widget.onLockChanged?.call(true);
                       },
                     ),
@@ -1359,7 +1391,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                             _aspectRatioIndex = idx;
                           });
                           final mode = _resizeModes[idx];
-                          _methodChannel?.invokeMethod('setResizeMode', mode);
+                          _engine.nativePort.setResizeMode(mode);
                           setModalState(() {});
                           Future.delayed(const Duration(milliseconds: 160), dismiss);
                         },
@@ -1637,7 +1669,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   @override
   void initState() {
     super.initState();
-    _isLocked = widget.isLocked;
     _loadGestureSettings();
     _keysChannel.setMethodCallHandler(_handleKeyMethodCall);
     _keysChannel.invokeMethod('setPlayerFullscreen', widget.isFullscreen);
@@ -1672,17 +1703,30 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
           .read(analyticsServiceProvider);
     } catch (_) {}
 
-    // Initialize the deep playback engine (connectivity, persistent circuit breaker, keep-alive)
-    _engine = PlaybackEngine(
-      telemetry: PlaybackTelemetry(analytics: analytics),
-    );
+    // Initialize the deep playback engine (on-demand connectivity, persistent circuit breaker, keep-alive)
+    _engine = PlaybackEngine(analytics: analytics);
     _engine.setQualityLabel(_currentQuality);
-    _engine.initializeConnectivity();
 
     _engine.onRetryRequested = _retryPlaybackInternal;
-    _engine.onServerFailover = (nextIdx) => widget.onServerSelected?.call(nextIdx);
-    _engine.onNextChannelRequested = () => widget.onNextChannel?.call();
-    _engine.onPreviousChannelRequested = () => widget.onPreviousChannel?.call();
+    _engine.onServerFailover = (nextIdx) {
+      if (widget.onServerFailover != null) {
+        widget.onServerFailover!(nextIdx);
+      } else {
+        widget.onServerSelected?.call(nextIdx);
+      }
+    };
+    _engine.onNextChannelRequested = () {
+      final next = widget.onNextChannel;
+      if (next == null) return false;
+      next();
+      return true;
+    };
+    _engine.onPreviousChannelRequested = () {
+      final prev = widget.onPreviousChannel;
+      if (prev == null) return false;
+      prev();
+      return true;
+    };
     _engine.onDowngradedToAuto = () {
       if (mounted) {
         setState(() => _currentQuality = 'Auto');
@@ -1705,8 +1749,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     if (oldWidget.isFullscreen != widget.isFullscreen) {
       _keysChannel.invokeMethod('setPlayerFullscreen', widget.isFullscreen);
     }
-    if (oldWidget.isLocked != widget.isLocked) {
-      _isLocked = widget.isLocked;
+    if (oldWidget.showControls != widget.showControls ||
+        oldWidget.isLocked != widget.isLocked) {
+      if (widget.showControls && !widget.isLocked && !_hasError) {
+        _updateProgress();
+      }
+      _syncProgressPolling();
     }
     if (oldWidget.servers != widget.servers ||
         oldWidget.activeServerIndex != widget.activeServerIndex) {
@@ -1730,13 +1778,11 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
       _cachedParams = null;
 
+      _progressNotifier.value = PlayerProgress.zero;
       setState(() {
         _hasError = false;
         _errorMessage = null;
         _isBuffering = true;
-        _position = Duration.zero;
-        _duration = Duration.zero;
-        _bufferedPosition = Duration.zero;
         _isDetectingQualities = true;
         _availableQualities = [];
       });
@@ -1782,11 +1828,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   }
 
   void _seekRelative(int seconds, {bool wakeControls = true}) {
-    if (_duration <= Duration.zero) return;
-    final newPos = _position + Duration(seconds: seconds);
+    final duration = _progress.duration;
+    if (duration <= Duration.zero) return;
+    final newPos = _progress.position + Duration(seconds: seconds);
     final target = newPos < Duration.zero
         ? Duration.zero
-        : (newPos > _duration ? _duration : newPos);
+        : (newPos > duration ? duration : newPos);
     _seekTo(target);
     if (wakeControls) {
       if (!widget.showControls) {
@@ -1798,9 +1845,9 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   void _togglePlayPause() {
     if (_isPlaying) {
-      _methodChannel?.invokeMethod('pause');
+      _engine.nativePort.pause();
     } else {
-      _methodChannel?.invokeMethod('resume');
+      _engine.nativePort.resume();
     }
     if (!widget.showControls) {
       widget.onTap?.call();
@@ -1874,7 +1921,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
       }
 
       // D-Pad Left / Right when controls hidden → seek VOD ±10s directly
-      final isSeekableVod = !_isLive && _duration > Duration.zero;
+      final isSeekableVod = !_progress.isLive && _progress.duration > Duration.zero;
       if (isSeekableVod && key == LogicalKeyboardKey.arrowLeft) {
         _seekRelative(-10, wakeControls: false);
         _showOsd('-10s', Icons.replay_10_rounded);
@@ -1928,6 +1975,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     _osdTimer?.cancel();
     _osdHideTimer?.cancel();
     _doubleTapResetTimer?.cancel();
+    _progressNotifier.dispose();
     _brightnessOsdNotifier.dispose();
     _volumeOsdNotifier.dispose();
     _scrubPositionNotifier.dispose();
@@ -1951,7 +1999,8 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   @override
   Widget build(BuildContext context) {
-    if (_hasError) return _buildErrorWidget();
+    final bool showControlsTree =
+        widget.showControls && !widget.isLocked && !_hasError;
 
     return Focus(
       focusNode: _focusNode,
@@ -1965,15 +2014,15 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         child: SizedBox.expand(
           child: Stack(
             children: [
-              // Native ExoPlayer view — disabled from taking D-Pad focus
+              // Native ExoPlayer view — stays permanently mounted even under
+              // transient errors so retries and offline->online recovery reuse
+              // the existing ExoPlayer without PlatformView recreation.
+              // Uses SurfaceView + Hybrid Composition by default for zero-copy
+              // hardware compositing in Full View; falls back to TextureView
+              // AndroidView when disabled in Player Settings.
               Focus(
                 canRequestFocus: false,
-                child: AndroidView(
-                  viewType: 'com.goplay/native_player',
-                  creationParams: _getCreationParams(),
-                  creationParamsCodec: const StandardMessageCodec(),
-                  onPlatformViewCreated: _onPlatformViewCreated,
-                ),
+                child: _buildNativeVideoView(),
               ),
 
               // ── Extra Brightness Filter Overlay (Fullscreen) ──
@@ -1996,7 +2045,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                 ),
 
               // Buffering indicator (isolated — when controls are hidden)
-              if (_isBuffering && !widget.showControls)
+              if (_isBuffering && !showControlsTree && !_hasError)
                 const Center(
                   child: RepaintBoundary(
                     child: SizedBox(
@@ -2010,39 +2059,33 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                   ),
                 ),
 
-              // Tap & gesture overlay to show/hide controls or double-tap / pan scrub when controls are hidden
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: widget.onTap,
-                  onDoubleTapDown: _handleDoubleTapDown,
-                  onDoubleTap: () {},
-                  onPanStart: _handlePanStart,
-                  onPanUpdate: _handlePanUpdate,
-                  onPanEnd: _handlePanEnd,
-                  onPanCancel: _handlePanCancel,
-                  child: const SizedBox.shrink(),
+              // Tap & gesture overlay to show/hide controls or double-tap / pan scrub
+              if (!_hasError)
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: widget.onTap,
+                    onDoubleTapDown: _handleDoubleTapDown,
+                    onDoubleTap: () {},
+                    onPanStart: _handlePanStart,
+                    onPanUpdate: _handlePanUpdate,
+                    onPanEnd: _handlePanEnd,
+                    onPanCancel: _handlePanCancel,
+                    child: const SizedBox.shrink(),
+                  ),
                 ),
-              ),
 
-              // Controls UI layer
-              Positioned.fill(
-                child: IgnorePointer(
-                  ignoring: !widget.showControls,
+              // Controls UI layer — lazily mounted ONLY while visible so idle
+              // Full View playback holds zero TvFocusable / seekbar widgets.
+              if (showControlsTree)
+                Positioned.fill(
                   child: Listener(
                     onPointerDown: (_) {
                       widget.onInteract?.call();
                     },
-                    child: AnimatedOpacity(
-                      opacity: widget.showControls ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 200),
-                      child: _isLocked
-                          ? _buildLockedControls()
-                          : _buildUnlockedControls(),
-                    ),
+                    child: _buildUnlockedControls(),
                   ),
                 ),
-              ),
 
               // ── 3-Zone Double Tap Seek Ripple Overlay (Left & Right) ──
               Positioned.fill(
@@ -2061,7 +2104,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                   child: _SwipeScrubOsd(
                     scrubPositionNotifier: _scrubPositionNotifier,
                     seekDeltaNotifier: _seekDeltaNotifier,
-                    duration: _duration,
+                    progressListenable: _progressNotifier,
                   ),
                 ),
               ),
@@ -2075,7 +2118,9 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                   child: Center(
                     child: RepaintBoundary(
                       child: IgnorePointer(
-                        child: _BrightnessOsd(notifier: _brightnessOsdNotifier),
+                        child: _VerticalLevelOsd.brightness(
+                          notifier: _brightnessOsdNotifier,
+                        ),
                       ),
                     ),
                   ),
@@ -2087,12 +2132,20 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                   child: Center(
                     child: RepaintBoundary(
                       child: IgnorePointer(
-                        child: _VolumeOsd(notifier: _volumeOsdNotifier),
+                        child: _VerticalLevelOsd.volume(
+                          notifier: _volumeOsdNotifier,
+                        ),
                       ),
                     ),
                   ),
                 ),
               ],
+
+              // Error overlay — sits above the live AndroidView without unmounting it
+              if (_hasError)
+                Positioned.fill(
+                  child: _buildErrorWidget(),
+                ),
 
               // ── Gesture Hint Toast Pill ──
               ValueListenableBuilder<String?>(
@@ -2131,13 +2184,13 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                 },
               ),
 
-              // ── State machine status overlay ──
+              // ── Playback Engine status overlay ──
               Positioned(
                 left: 0,
                 right: 0,
                 bottom: widget.isFullscreen ? 80 : 56,
                 child: Center(
-                  child: _StateMachineOverlay(stateMachine: _engine.stateMachine),
+                  child: _StateMachineOverlay(engine: _engine),
                 ),
               ),
 
@@ -2151,56 +2204,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                 ),
               ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  // ─── Locked controls ─────────────────────────────────────────────
-
-  Widget _buildLockedControls() {
-    final cs = Theme.of(context).colorScheme;
-    return Center(
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(30),
-          onTap: () {
-            HapticFeedback.mediumImpact();
-            setState(() {
-              _isLocked = false;
-            });
-            widget.onLockChanged?.call(false);
-            widget.onInteract?.call();
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-            decoration: BoxDecoration(
-              color: const Color(0xEE141418),
-              borderRadius: BorderRadius.circular(30),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.lock_open_rounded,
-                  color: cs.primary,
-                  size: 20,
-                ),
-                const SizedBox(width: 8),
-                const Text(
-                  'Tap to unlock',
-                  style: TextStyle(
-                    fontFamily: GoPlayType.family,
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.2,
-                  ),
-                ),
-              ],
-            ),
           ),
         ),
       ),
@@ -2241,20 +2244,21 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
               playPauseFocusNode: widget.playPauseFocusNode,
               onPlayPause: () {
                 if (_isPlaying) {
-                  _methodChannel?.invokeMethod('pause');
+                  _engine.nativePort.pause();
                 } else {
-                  _methodChannel?.invokeMethod('resume');
+                  _engine.nativePort.resume();
                 }
               },
               onPrev: widget.onPreviousChannel,
               onNext: widget.onNextChannel,
               onRewind: () {
-                final newPos = _position - const Duration(seconds: 10);
+                final newPos = _progress.position - const Duration(seconds: 10);
                 _seekTo(newPos < Duration.zero ? Duration.zero : newPos);
               },
               onForward: () {
-                final newPos = _position + const Duration(seconds: 10);
-                _seekTo(newPos > _duration ? _duration : newPos);
+                final duration = _progress.duration;
+                final newPos = _progress.position + const Duration(seconds: 10);
+                _seekTo(newPos > duration ? duration : newPos);
               },
               isFullscreen: widget.isFullscreen,
               autoFocus: widget.isFullscreen,
@@ -2271,63 +2275,54 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
           bottom: 0,
           child: RepaintBoundary(
             child: Container(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.bottomCenter,
-                  end: Alignment.topCenter,
-                  colors: [
-                    Colors.black.withValues(alpha: 0.95),
-                    Colors.black.withValues(alpha: 0.72),
-                    Colors.black.withValues(alpha: 0.32),
-                    Colors.transparent,
-                  ],
-                  stops: const [0.0, 0.45, 0.80, 1.0],
-                ),
-              ),
+              decoration: _kBottomBarGradient,
               padding: EdgeInsets.only(
                 top: widget.isFullscreen ? 22.0 : 8.0,
                 bottom: widget.isFullscreen ? 10.0 : 8.0,
               ),
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final mq = MediaQuery.of(context);
+                  final padding = MediaQuery.paddingOf(context);
                   final availableWidth = constraints.maxWidth;
                   final isCompact = availableWidth < 580;
                   final hPadding = isCompact ? 14.0 : 24.0;
-                  final leftPadding = widget.isFullscreen ? math.max(hPadding, mq.padding.left) : hPadding;
-                  final rightPadding = widget.isFullscreen ? math.max(hPadding, mq.padding.right) : hPadding;
+                  final leftPadding = widget.isFullscreen ? math.max(hPadding, padding.left) : hPadding;
+                  final rightPadding = widget.isFullscreen ? math.max(hPadding, padding.right) : hPadding;
                   final cs = Theme.of(context).colorScheme;
 
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Seek Bar / Timeline — inset horizontally to align with bottom buttons & time row
+                      // Seek Bar / Timeline — leaf ValueListenableBuilder (zero root setState)
                       Padding(
                         padding: EdgeInsets.only(left: leftPadding, right: rightPadding),
                         child: RepaintBoundary(
-                          child: _FocusableSeekBar(
-                            position: _position,
-                            duration: _duration,
-                            bufferedPosition: _bufferedPosition,
-                            onSeek: _seekTo,
-                            onScrubbingChanged: (scrubbing) {
-                              setState(() {
-                                _isScrubbing = scrubbing;
-                              });
-                            },
-                            isFullscreen: widget.isFullscreen,
-                            onSeekRelative: _seekRelative,
-                            onInteract: widget.onInteract,
-                            focusNode: _seekBarFocusNode,
-                            onFocusDown: () => _bottomControlsFocusNode.requestFocus(),
-                            onFocusUp: () {
-                              if (widget.playPauseFocusNode != null) {
-                                widget.playPauseFocusNode!.requestFocus();
-                              } else {
-                                final ctx = _playPauseKey.currentContext;
-                                if (ctx != null) Focus.of(ctx).requestFocus();
-                              }
+                          child: ValueListenableBuilder<PlayerProgress>(
+                            valueListenable: _progressNotifier,
+                            builder: (context, progress, _) {
+                              return _FocusableSeekBar(
+                                position: progress.position,
+                                duration: progress.duration,
+                                bufferedPosition: progress.bufferedPosition,
+                                onSeek: _seekTo,
+                                onScrubbingChanged: (scrubbing) {
+                                  _isScrubbing = scrubbing;
+                                },
+                                isFullscreen: widget.isFullscreen,
+                                onSeekRelative: _seekRelative,
+                                onInteract: widget.onInteract,
+                                focusNode: _seekBarFocusNode,
+                                onFocusDown: () => _bottomControlsFocusNode.requestFocus(),
+                                onFocusUp: () {
+                                  if (widget.playPauseFocusNode != null) {
+                                    widget.playPauseFocusNode!.requestFocus();
+                                  } else {
+                                    final ctx = _playPauseKey.currentContext;
+                                    if (ctx != null) Focus.of(ctx).requestFocus();
+                                  }
+                                },
+                              );
                             },
                           ),
                         ),
@@ -2345,85 +2340,90 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            // Time text / Adaptive Live badge with Tabular Figures
-                            if (_isLive && _duration == Duration.zero)
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.center,
-                                children: [
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: BoxDecoration(
-                                      color: cs.primary,
-                                      shape: BoxShape.circle,
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: cs.primary.withValues(alpha: 0.8),
-                                          blurRadius: 8,
-                                          spreadRadius: 1.5,
+                            // Time text / Adaptive Live badge — leaf ValueListenableBuilder
+                            Flexible(
+                              fit: FlexFit.loose,
+                              child: ValueListenableBuilder<PlayerProgress>(
+                                valueListenable: _progressNotifier,
+                                builder: (context, progress, _) {
+                                  if (progress.isLiveNoDvr) {
+                                    return Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.center,
+                                      children: [
+                                        Container(
+                                          width: 8,
+                                          height: 8,
+                                          decoration: BoxDecoration(
+                                            color: cs.primary,
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: cs.primary.withValues(alpha: 0.8),
+                                                blurRadius: 8,
+                                                spreadRadius: 1.5,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        const Text(
+                                          'LIVE',
+                                          style: TextStyle(
+                                            fontFamily: GoPlayType.family,
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w800,
+                                            letterSpacing: 1.4,
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  }
+                                  return FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerLeft,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.center,
+                                      children: [
+                                        Text(
+                                          _formatDuration(progress.position),
+                                          style: TextStyle(
+                                            fontFamily: GoPlayType.family,
+                                            color: Colors.white,
+                                            fontSize: isCompact ? 12.5 : 14,
+                                            fontWeight: FontWeight.w600,
+                                            fontFeatures: const [FontFeature.tabularFigures()],
+                                            letterSpacing: 0.3,
+                                          ),
+                                        ),
+                                        Text(
+                                          ' / ',
+                                          style: TextStyle(
+                                            fontFamily: GoPlayType.family,
+                                            color: Colors.white.withValues(alpha: 0.45),
+                                            fontSize: isCompact ? 11.5 : 13,
+                                            fontWeight: FontWeight.w400,
+                                          ),
+                                        ),
+                                        Text(
+                                          _formatDuration(progress.duration),
+                                          style: TextStyle(
+                                            fontFamily: GoPlayType.family,
+                                            color: Colors.white.withValues(alpha: 0.70),
+                                            fontSize: isCompact ? 12.5 : 14,
+                                            fontWeight: FontWeight.w500,
+                                            fontFeatures: const [FontFeature.tabularFigures()],
+                                            letterSpacing: 0.3,
+                                          ),
                                         ),
                                       ],
                                     ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  const Text(
-                                    'LIVE',
-                                    style: TextStyle(
-                                      fontFamily: GoPlayType.family,
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 1.4,
-                                    ),
-                                  ),
-                                ],
-                              )
-                            else
-                              Flexible(
-                                fit: FlexFit.loose,
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerLeft,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    crossAxisAlignment: CrossAxisAlignment.center,
-                                    children: [
-                                      Text(
-                                        _formatDuration(_position),
-                                        style: TextStyle(
-                                          fontFamily: GoPlayType.family,
-                                          color: Colors.white,
-                                          fontSize: isCompact ? 12.5 : 14,
-                                          fontWeight: FontWeight.w600,
-                                          fontFeatures: const [FontFeature.tabularFigures()],
-                                          letterSpacing: 0.3,
-                                        ),
-                                      ),
-                                      Text(
-                                        ' / ',
-                                        style: TextStyle(
-                                          fontFamily: GoPlayType.family,
-                                          color: Colors.white.withValues(alpha: 0.45),
-                                          fontSize: isCompact ? 11.5 : 13,
-                                          fontWeight: FontWeight.w400,
-                                        ),
-                                      ),
-                                      Text(
-                                        _formatDuration(_duration),
-                                        style: TextStyle(
-                                          fontFamily: GoPlayType.family,
-                                          color: Colors.white.withValues(alpha: 0.70),
-                                          fontSize: isCompact ? 12.5 : 14,
-                                          fontWeight: FontWeight.w500,
-                                          fontFeatures: const [FontFeature.tabularFigures()],
-                                          letterSpacing: 0.3,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
+                                  );
+                                },
                               ),
+                            ),
 
                             if (widget.isFullscreen)
                               _buildFullscreenRightControls(availableWidth: availableWidth)
@@ -2538,9 +2538,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
             focusColor: cs.primary,
             onTap: () {
               HapticFeedback.mediumImpact();
-              setState(() {
-                _isLocked = true;
-              });
               widget.onLockChanged?.call(true);
             },
             child: Padding(
@@ -2668,10 +2665,10 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
       transitionDuration: const Duration(milliseconds: 280),
       pageBuilder: (dialogContext, animation, secondaryAnimation) {
         final cs = Theme.of(dialogContext).colorScheme;
-        final mq = MediaQuery.of(dialogContext);
-        final bool isWide = mq.size.width >= 600;
-        final double sheetWidth = isWide ? math.min(mq.size.width * 0.85, 480.0) : double.infinity;
-        final double maxHeight = mq.size.height * 0.75;
+        final dialogSize = MediaQuery.sizeOf(dialogContext);
+        final bool isWide = dialogSize.width >= 600;
+        final double sheetWidth = isWide ? math.min(dialogSize.width * 0.85, 480.0) : double.infinity;
+        final double maxHeight = dialogSize.height * 0.75;
 
         bool isDismissing = false;
         void dismiss() {
@@ -3030,23 +3027,22 @@ class _ErrorActionButton extends StatelessWidget {
   }
 }
 
-// ─── State Machine Status Overlay ─────────────────────────────────
+// ─── Playback Engine Status Overlay ───────────────────────────────
 
-/// Shows contextual overlays based on the [PlaybackStateMachine] state:
-/// - Retrying: "Retrying (2/3)..."
-/// - Skipping: "Skipping in 5s... [Cancel] [Skip Now]"
-/// - Waiting for Internet: "Waiting for internet..."
+/// Shows contextual overlays driven directly by [PlaybackEngine]:
+/// - Retrying: "Retrying (1/2)…"
+/// - Waiting for Internet: "Waiting for internet…"
 class _StateMachineOverlay extends StatelessWidget {
-  final PlaybackStateMachine stateMachine;
+  final PlaybackEngine engine;
 
-  const _StateMachineOverlay({required this.stateMachine});
+  const _StateMachineOverlay({required this.engine});
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: stateMachine,
+      listenable: engine,
       builder: (context, _) {
-        final state = stateMachine.state;
+        final state = engine.state;
 
         switch (state.phase) {
           case PlaybackPhase.retrying:
@@ -3055,13 +3051,6 @@ class _StateMachineOverlay extends StatelessWidget {
               iconColor: Colors.orangeAccent,
               message: 'Retrying (${state.retryAttempt}/${state.maxRetries})…',
               showSpinner: true,
-            );
-
-          case PlaybackPhase.skipping:
-            return _SkipCountdownPill(
-              secondsRemaining: state.skipCountdown ?? 0,
-              onCancel: () => stateMachine.cancelSkip(),
-              onSkipNow: () => stateMachine.skipNow(),
             );
 
           case PlaybackPhase.waitingForInternet:
@@ -3131,92 +3120,6 @@ class _StatusPill extends StatelessWidget {
     );
   }
 }
-
-/// Skip countdown pill with [Cancel] and [Skip Now] buttons.
-class _SkipCountdownPill extends StatelessWidget {
-  final int secondsRemaining;
-  final VoidCallback onCancel;
-  final VoidCallback onSkipNow;
-
-  const _SkipCountdownPill({
-    required this.secondsRemaining,
-    required this.onCancel,
-    required this.onSkipNow,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.black.withAlpha(210),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: Colors.orange.withAlpha(100), width: 0.8),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(
-            width: 12,
-            height: 12,
-            child: CircularProgressIndicator(
-              color: Colors.orangeAccent,
-              strokeWidth: 1.5,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            'Skipping in ${secondsRemaining}s',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: GoPlayType.sm,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const SizedBox(width: 12),
-          GestureDetector(
-            onTap: onCancel,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.white38, width: 0.8),
-              ),
-              child: const Text(
-                'Cancel',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: GoPlayType.xs,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          GestureDetector(
-            onTap: onSkipNow,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: Colors.orange.shade800,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Text(
-                'Skip Now',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: GoPlayType.xs,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 
 // ─── Central Playback Controls ────────────────────────────────────
 
@@ -3829,7 +3732,7 @@ class _DoubleTapSeekOverlay extends StatelessWidget {
     if (!showLeft && !showRight) return const SizedBox.shrink();
 
     final isLeft = showLeft;
-    final width = MediaQuery.of(context).size.width;
+    final width = MediaQuery.sizeOf(context).width;
     final cs = Theme.of(context).colorScheme;
 
     return Align(
@@ -3886,12 +3789,12 @@ class _DoubleTapSeekOverlay extends StatelessWidget {
 class _SwipeScrubOsd extends StatelessWidget {
   final ValueNotifier<Duration?> scrubPositionNotifier;
   final ValueNotifier<Duration?> seekDeltaNotifier;
-  final Duration duration;
+  final ValueListenable<PlayerProgress> progressListenable;
 
   const _SwipeScrubOsd({
     required this.scrubPositionNotifier,
     required this.seekDeltaNotifier,
-    required this.duration,
+    required this.progressListenable,
   });
 
   @override
@@ -3905,6 +3808,7 @@ class _SwipeScrubOsd extends StatelessWidget {
         return ValueListenableBuilder<Duration?>(
           valueListenable: seekDeltaNotifier,
           builder: (context, delta, _) {
+            final duration = progressListenable.value.duration;
             final deltaDuration = delta ?? Duration.zero;
             final isNeg = deltaDuration.isNegative;
             final progress = duration.inMilliseconds > 0
@@ -3990,100 +3894,37 @@ class _SwipeScrubOsd extends StatelessWidget {
   }
 }
 
-class _BrightnessOsd extends StatelessWidget {
-  final ValueNotifier<double?> notifier;
+/// Unified vertical level bar OSD for Full View brightness and volume gestures.
+class _VerticalLevelOsd extends StatelessWidget {
+  final ValueListenable<double?> notifier;
+  final IconData Function(double value) iconForValue;
 
-  const _BrightnessOsd({required this.notifier});
+  const _VerticalLevelOsd({
+    required this.notifier,
+    required this.iconForValue,
+  });
 
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<double?>(
-      valueListenable: notifier,
-      builder: (context, value, _) {
-        if (value == null) return const SizedBox.shrink();
-        final isBoosted = value > 1.0;
-        const boostColor = Color(0xFFFFA726);
-
-        IconData sunIcon;
-        if (value < 0.3) {
-          sunIcon = Icons.brightness_3_rounded;
-        } else if (value < 0.6) {
-          sunIcon = Icons.wb_sunny_outlined;
-        } else {
-          sunIcon = Icons.wb_sunny_rounded;
-        }
-
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              sunIcon,
-              color: isBoosted ? boostColor : Colors.white,
-              size: 26,
-              shadows: [
-                Shadow(
-                  color: isBoosted ? const Color(0xAAFFA726) : Colors.black87,
-                  blurRadius: isBoosted ? 10 : 6,
-                ),
-                const Shadow(color: Colors.black54, blurRadius: 4),
-              ],
-            ),
-            const SizedBox(height: 14),
-            SizedBox(
-              width: 5,
-              height: 120,
-              child: Stack(
-                alignment: Alignment.bottomCenter,
-                children: [
-                  Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(3),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black45, blurRadius: 3),
-                      ],
-                    ),
-                  ),
-                  FractionallySizedBox(
-                    heightFactor: value.clamp(0.0, 1.0),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(3),
-                        boxShadow: const [
-                          BoxShadow(color: Colors.black54, blurRadius: 3),
-                        ],
-                      ),
-                    ),
-                  ),
-                  if (isBoosted)
-                    FractionallySizedBox(
-                      heightFactor: (value - 1.0).clamp(0.0, 1.0),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: boostColor,
-                          borderRadius: BorderRadius.circular(3),
-                          boxShadow: const [
-                            BoxShadow(color: Color(0xAAFFA726), blurRadius: 8, spreadRadius: 1),
-                            BoxShadow(color: Colors.black54, blurRadius: 2),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        );
+  factory _VerticalLevelOsd.brightness({required ValueListenable<double?> notifier}) {
+    return _VerticalLevelOsd(
+      notifier: notifier,
+      iconForValue: (value) {
+        if (value < 0.3) return Icons.brightness_3_rounded;
+        if (value < 0.6) return Icons.wb_sunny_outlined;
+        return Icons.wb_sunny_rounded;
       },
     );
   }
-}
 
-class _VolumeOsd extends StatelessWidget {
-  final ValueNotifier<double?> notifier;
-
-  const _VolumeOsd({required this.notifier});
+  factory _VerticalLevelOsd.volume({required ValueListenable<double?> notifier}) {
+    return _VerticalLevelOsd(
+      notifier: notifier,
+      iconForValue: (value) {
+        if (value <= 0.001) return Icons.volume_off_rounded;
+        if (value < 0.5) return Icons.volume_down_rounded;
+        return Icons.volume_up_rounded;
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -4094,20 +3935,11 @@ class _VolumeOsd extends StatelessWidget {
         final isBoosted = value > 1.0;
         const boostColor = Color(0xFFFFA726);
 
-        IconData volIcon;
-        if (value <= 0.001) {
-          volIcon = Icons.volume_off_rounded;
-        } else if (value < 0.5) {
-          volIcon = Icons.volume_down_rounded;
-        } else {
-          volIcon = Icons.volume_up_rounded;
-        }
-
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
-              volIcon,
+              iconForValue(value),
               color: isBoosted ? boostColor : Colors.white,
               size: 26,
               shadows: [

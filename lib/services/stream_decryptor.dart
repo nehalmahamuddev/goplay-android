@@ -586,24 +586,93 @@ class StreamDecryptor {
         (url, headers) => _defaultHttpGet(url, headers, timeout: timeout);
   }
 
+  // Pooled Dio client reused across all StreamDecryptor HTTP calls (zero per-call socket leaks)
+  static final Dio _sharedDio = Dio(
+    BaseOptions(
+      validateStatus: (status) => status != null && status < 500,
+    ),
+  );
+
   static Future<({int statusCode, String body})> _defaultHttpGet(
     String url,
     Map<String, String> headers, {
     Duration timeout = const Duration(seconds: 10),
   }) async {
-    final dio = Dio(
-      BaseOptions(
-        connectTimeout: timeout,
-        receiveTimeout: timeout,
+    final response = await _sharedDio.get<String>(
+      url,
+      options: Options(
         headers: headers,
-        validateStatus: (status) => status != null && status < 500,
+        sendTimeout: timeout,
+        receiveTimeout: timeout,
       ),
     );
-    final response = await dio.get<String>(url);
     return (
       statusCode: response.statusCode ?? 0,
       body: response.data?.trim() ?? '',
     );
+  }
+
+  /// Isolate-safe entrypoint for decrypting and parsing Live Event streams.
+  static List<Channel> parseEventStreamsFromRaw(
+    ({String raw, String eventId, String? logo}) args,
+  ) {
+    final decrypted = decryptAuto(args.raw);
+    final dynamic decoded = json.decode(decrypted);
+    if (decoded is! List) return const <Channel>[];
+    return channelsFromRawStreams(
+      decoded,
+      eventId: args.eventId,
+      logo: args.logo,
+    );
+  }
+
+  /// Isolate-safe entrypoint for decrypting and parsing encrypted Channel server lists.
+  static List<Channel> parseChannelStreamsFromRaw(
+    ({String raw, String channelId, String? category, String? logo}) args,
+  ) {
+    final decrypted = decryptAuto(args.raw);
+    final dynamic decoded = json.decode(decrypted);
+    if (decoded is! List) return const <Channel>[];
+
+    final streams = <Channel>[];
+    final safeChannelId = args.channelId.replaceAll('/', '_');
+    for (int i = 0; i < decoded.length; i++) {
+      final item = decoded[i];
+      if (item is! Map) continue;
+
+      final map = Map<String, dynamic>.from(item);
+      final rawLink = map['link'] as String? ?? '';
+      if (rawLink.isEmpty) continue;
+
+      final parsed = parseStreamUrl(rawLink);
+      final streamServerName = map['name'] as String? ?? 'Server ${i + 1}';
+      final apiKey = map['api'] as String?;
+
+      Map<String, dynamic>? drmMap;
+      if (apiKey != null && apiKey.contains(':')) {
+        final tokens = apiKey.split(':');
+        if (tokens.length >= 2) {
+          drmMap = {
+            'type': 'clearkey',
+            'kid': tokens[0].trim(),
+            'key': tokens[1].trim(),
+          };
+        }
+      }
+
+      streams.add(Channel(
+        id: '${safeChannelId}_server_$i',
+        name: streamServerName,
+        logo: args.logo,
+        category: args.category ?? 'direct',
+        streamUrl: parsed.url,
+        headers: parsed.headers,
+        drm: DrmConfig.fromJson(drmMap),
+        isLive: true,
+        quality: 'HD',
+      ));
+    }
+    return streams;
   }
 
   static List<String> _mergeCandidateBaseUrls({
@@ -772,14 +841,9 @@ class StreamDecryptor {
           return cached.channels;
         }
 
-        final decrypted = decryptAuto(raw);
-        final dynamic decoded = json.decode(decrypted);
-        if (decoded is! List) continue;
-
-        final channels = channelsFromRawStreams(
-          decoded,
-          eventId: eventId,
-          logo: logo,
+        final channels = await compute(
+          StreamDecryptor.parseEventStreamsFromRaw,
+          (raw: raw, eventId: eventId, logo: logo),
         );
 
         if (channels.isNotEmpty) {
@@ -1285,16 +1349,20 @@ class StreamDecryptor {
         : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/${endpoint.replaceAll(RegExp(r'^/+'), '')}';
 
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 12),
-        receiveTimeout: const Duration(seconds: 12),
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-        },
-      ));
-
-      final response = await dio.get<String>(url);
+      final response = await _sharedDio.get<String>(
+        url,
+        options: Options(
+          sendTimeout: const Duration(seconds: 12),
+          receiveTimeout: const Duration(seconds: 12),
+          headers: const {
+            'User-Agent':
+                'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+          },
+        ),
+      );
+      if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {
+        return const [];
+      }
       final raw = response.data?.trim() ?? '';
       if (raw.isEmpty) return const [];
 
@@ -1354,7 +1422,8 @@ class StreamDecryptor {
   }
 
   /// Fetches and decrypts dynamic stream servers from a channel's manifest (`pro/*.txt`).
-  /// Each server is mapped to an playable [Channel] object with parsed headers and DRM.
+  /// Each server is mapped to a playable [Channel] object with parsed headers and DRM.
+  /// Results are cached in [_streamCache] so repeated opens resolve in 0ms.
   static Future<List<Channel>> fetchChannelStreams({
     required String linksPath,
     required String channelId,
@@ -1362,75 +1431,63 @@ class StreamDecryptor {
     String? category,
     String? logo,
     String? customBaseUrl,
+    bool forceRefresh = false,
+    StreamHttpFetcher? httpFetcher,
   }) async {
-    if (linksPath.isEmpty) return const [];
+    final trimmedLinks = linksPath.trim();
+    if (trimmedLinks.isEmpty) return const [];
+
+    final cacheKey = '$trimmedLinks::$channelId';
+    final cached = _streamCache[cacheKey];
+    if (!forceRefresh &&
+        cached != null &&
+        DateTime.now().difference(cached.cachedAt).inSeconds < 180) {
+      return cached.channels;
+    }
 
     final baseUrl = customBaseUrl ?? baseProUrl;
-    final fullUrl = linksPath.startsWith('http')
-        ? linksPath
-        : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/${linksPath.replaceAll(RegExp(r'^/+'), '')}';
+    final fullUrl = trimmedLinks.startsWith('http')
+        ? trimmedLinks
+        : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/${trimmedLinks.replaceAll(RegExp(r'^/+'), '')}';
+
+    final fetch = _resolveFetcher(httpFetcher);
+    const headers = <String, String>{
+      'User-Agent':
+          'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+    };
 
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-        },
-      ));
+      final response = await fetch(fullUrl, headers);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return cached?.channels ?? const [];
+      }
+      final raw = response.body.trim();
+      if (raw.isEmpty) return cached?.channels ?? const [];
 
-      final response = await dio.get<String>(fullUrl);
-      final raw = response.data?.trim() ?? '';
-      if (raw.isEmpty) return const [];
-
-      final decrypted = decryptAuto(raw);
-      final dynamic decoded = json.decode(decrypted);
-
-      if (decoded is! List) return const [];
-
-      final streams = <Channel>[];
-      for (int i = 0; i < decoded.length; i++) {
-        final item = decoded[i];
-        if (item is! Map) continue;
-
-        final map = Map<String, dynamic>.from(item);
-        final rawLink = map['link'] as String? ?? '';
-        if (rawLink.isEmpty) continue;
-
-        final parsed = parseStreamUrl(rawLink);
-        final streamServerName = map['name'] as String? ?? 'Server ${i + 1}';
-        final apiKey = map['api'] as String?;
-
-        Map<String, dynamic>? drmMap;
-        if (apiKey != null && apiKey.contains(':')) {
-          final tokens = apiKey.split(':');
-          if (tokens.length >= 2) {
-            drmMap = {
-              'type': 'clearkey',
-              'kid': tokens[0].trim(),
-              'key': tokens[1].trim(),
-            };
-          }
-        }
-
-        final safeChannelId = channelId.replaceAll('/', '_');
-        streams.add(Channel(
-          id: '${safeChannelId}_server_$i',
-          name: streamServerName,
-          logo: logo,
-          category: category ?? 'direct',
-          streamUrl: parsed.url,
-          headers: parsed.headers,
-          drm: DrmConfig.fromJson(drmMap),
-          isLive: true,
-          quality: 'HD',
-        ));
+      if (cached != null && raw == cached.rawPayload && cached.channels.isNotEmpty) {
+        _streamCache[cacheKey] = (
+          cachedAt: DateTime.now(),
+          rawPayload: raw,
+          channels: cached.channels,
+        );
+        return cached.channels;
       }
 
+      final streams = await compute(
+        StreamDecryptor.parseChannelStreamsFromRaw,
+        (raw: raw, channelId: channelId, category: category, logo: logo),
+      );
+
+      if (streams.isNotEmpty) {
+        _streamCache[cacheKey] = (
+          cachedAt: DateTime.now(),
+          rawPayload: raw,
+          channels: streams,
+        );
+      }
       return streams;
     } catch (_) {
-      return const [];
+      return cached?.channels ?? const [];
     }
   }
 
@@ -1440,16 +1497,20 @@ class StreamDecryptor {
     final fullUrl = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/categories.txt';
 
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-        },
-      ));
-
-      final response = await dio.get<String>(fullUrl);
+      final response = await _sharedDio.get<String>(
+        fullUrl,
+        options: Options(
+          sendTimeout: const Duration(seconds: 10),
+          receiveTimeout: const Duration(seconds: 10),
+          headers: const {
+            'User-Agent':
+                'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+          },
+        ),
+      );
+      if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {
+        return const [];
+      }
       final raw = response.data?.trim() ?? '';
       if (raw.isEmpty) return const [];
 
@@ -1522,12 +1583,16 @@ class StreamDecryptor {
     required String categoryId,
   }) async {
     try {
-      final dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 12),
-        receiveTimeout: const Duration(seconds: 12),
-      ));
-
-      final response = await dio.get<String>(m3uUrl);
+      final response = await _sharedDio.get<String>(
+        m3uUrl,
+        options: Options(
+          sendTimeout: const Duration(seconds: 12),
+          receiveTimeout: const Duration(seconds: 12),
+        ),
+      );
+      if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {
+        return const [];
+      }
       final raw = response.data ?? '';
       if (raw.isEmpty) return const [];
 

@@ -1,8 +1,6 @@
-// Immutable state definitions for the playback state machine.
+// Immutable state definitions for [PlaybackEngine].
 //
-// This file defines all possible playback phases and the immutable state
-// object that flows through the system. No boolean flag spaghetti — every
-// possible player condition is expressed as a single [PlaybackPhase].
+// Every player lifecycle condition is expressed as a single [PlaybackPhase].
 
 /// All possible phases the player can be in.
 enum PlaybackPhase {
@@ -11,9 +9,6 @@ enum PlaybackPhase {
 
   /// Resolving URL, building media source.
   preparing,
-
-  /// Waiting for first server response.
-  connecting,
 
   /// Receiving data, building buffer.
   buffering,
@@ -26,9 +21,6 @@ enum PlaybackPhase {
 
   /// Device offline, paused, waiting for connectivity.
   waitingForInternet,
-
-  /// Auto-advancing to next channel (countdown active).
-  skipping,
 
   /// Unrecoverable error, user action required.
   failed,
@@ -64,7 +56,7 @@ enum RecoveryStrategy {
   /// Refresh DRM license, then retry once.
   refreshDrm,
 
-  /// Skip to the next channel (after countdown).
+  /// Fail over to next Stream Server or adjacent Channel.
   skip,
 
   /// Show error to user, require manual action.
@@ -121,19 +113,13 @@ class ClassifiedError {
       'exo: $exoErrorCode/$exoErrorCodeName, msg: $rawMessage)';
 }
 
-/// Immutable snapshot of the full playback state.
-///
-/// The [PlaybackStateMachine] produces new instances of this class on every
-/// state transition. Widgets observe changes via [ChangeNotifier] and rebuild
-/// only the parts of the UI affected by the transition.
+/// Immutable snapshot of the full playback state produced by [PlaybackEngine].
 class PlaybackState {
   final PlaybackPhase phase;
   final String? channelId;
   final ClassifiedError? error;
   final int retryAttempt;
   final int maxRetries;
-  final int? skipCountdown;
-  final double bufferProgress;
   final bool isBufferGrowing;
 
   const PlaybackState({
@@ -142,8 +128,6 @@ class PlaybackState {
     this.error,
     this.retryAttempt = 0,
     this.maxRetries = 3,
-    this.skipCountdown,
-    this.bufferProgress = 0.0,
     this.isBufferGrowing = false,
   });
 
@@ -154,9 +138,6 @@ class PlaybackState {
     bool clearError = false,
     int? retryAttempt,
     int? maxRetries,
-    int? skipCountdown,
-    bool clearSkipCountdown = false,
-    double? bufferProgress,
     bool? isBufferGrowing,
   }) {
     return PlaybackState(
@@ -165,8 +146,6 @@ class PlaybackState {
       error: clearError ? null : (error ?? this.error),
       retryAttempt: retryAttempt ?? this.retryAttempt,
       maxRetries: maxRetries ?? this.maxRetries,
-      skipCountdown: clearSkipCountdown ? null : (skipCountdown ?? this.skipCountdown),
-      bufferProgress: bufferProgress ?? this.bufferProgress,
       isBufferGrowing: isBufferGrowing ?? this.isBufferGrowing,
     );
   }
@@ -176,23 +155,12 @@ class PlaybackState {
   bool get isActive =>
       phase != PlaybackPhase.idle && phase != PlaybackPhase.failed;
 
-  /// Whether the UI should show a loading/connecting indicator.
-  bool get isLoading =>
-      phase == PlaybackPhase.preparing ||
-      phase == PlaybackPhase.connecting;
-
-  /// Whether the UI should show a retry status overlay.
+  bool get isLoading => phase == PlaybackPhase.preparing;
   bool get isRetrying => phase == PlaybackPhase.retrying;
-
-  /// Whether the UI should show a skip countdown.
-  bool get isSkipping => phase == PlaybackPhase.skipping;
-
-  /// Whether the UI should show the "waiting for internet" state.
   bool get isWaitingForInternet => phase == PlaybackPhase.waitingForInternet;
 
   @override
   String toString() =>
       'PlaybackState(phase: $phase, ch: $channelId, retry: $retryAttempt/$maxRetries, '
-      'skip: $skipCountdown, buffer: ${bufferProgress.toStringAsFixed(1)}%, '
       'growing: $isBufferGrowing, error: ${error?.type})';
 }

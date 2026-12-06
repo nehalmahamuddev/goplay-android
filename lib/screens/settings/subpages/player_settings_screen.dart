@@ -245,7 +245,7 @@ class _PlayerSettingsScreenState extends ConsumerState<PlayerSettingsScreen> {
               SettingSwitchTile(
                 icon: Icons.layers_outlined,
                 title: 'SurfaceView Rendering (DRM / 4K TV)',
-                subtitle: 'Recommended if Widevine DRM shows black video on Android TV',
+                subtitle: 'Hardware overlay rendering for smoother Full View & Widevine DRM; turn off if video flickers on older TV boxes',
                 value: useSurfaceView,
                 onChanged: (val) => ref.read(useSurfaceViewProvider.notifier).setEnabled(val),
               ),

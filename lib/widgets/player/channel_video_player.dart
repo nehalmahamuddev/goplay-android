@@ -22,6 +22,7 @@ abstract class ChannelVideoPlayer extends StatefulWidget {
   final List<Channel>? servers;
   final int activeServerIndex;
   final ValueChanged<int>? onServerSelected;
+  final ValueChanged<int>? onServerFailover;
 
   final bool isLocked;
   final ValueChanged<bool>? onLockChanged;
@@ -43,12 +44,14 @@ abstract class ChannelVideoPlayer extends StatefulWidget {
     this.servers,
     this.activeServerIndex = 0,
     this.onServerSelected,
+    this.onServerFailover,
     this.isLocked = false,
     this.onLockChanged,
     this.onRefreshChannel,
   });
 
   static Widget create({
+    Key? key,
     required Channel channel,
     VoidCallback? onFullscreenToggle,
     bool isFullscreen = false,
@@ -63,11 +66,13 @@ abstract class ChannelVideoPlayer extends StatefulWidget {
     List<Channel>? servers,
     int activeServerIndex = 0,
     ValueChanged<int>? onServerSelected,
+    ValueChanged<int>? onServerFailover,
     bool isLocked = false,
     ValueChanged<bool>? onLockChanged,
     Future<Channel?> Function(Channel failedChannel)? onRefreshChannel,
   }) {
     return getChannelVideoPlayer(
+      key: key,
       channel: channel,
       onFullscreenToggle: onFullscreenToggle,
       isFullscreen: isFullscreen,
@@ -82,6 +87,7 @@ abstract class ChannelVideoPlayer extends StatefulWidget {
       servers: servers,
       activeServerIndex: activeServerIndex,
       onServerSelected: onServerSelected,
+      onServerFailover: onServerFailover,
       isLocked: isLocked,
       onLockChanged: onLockChanged,
       onRefreshChannel: onRefreshChannel,

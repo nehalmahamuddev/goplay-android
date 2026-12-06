@@ -63,7 +63,7 @@ final hwAccelerationProvider =
 
 class UseSurfaceViewNotifier extends Notifier<bool> {
   @override
-  bool build() => _readSetting<bool>(AppConstants.useSurfaceViewKey, false);
+  bool build() => _readSetting<bool>(AppConstants.useSurfaceViewKey, true);
 
   Future<void> setEnabled(bool value) async {
     state = value;

@@ -1,8 +1,10 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:goplay/models/channel.dart';
 import 'package:goplay/services/analytics_service.dart';
-import 'package:goplay/services/playback/playback_state.dart';
-import 'package:goplay/services/playback/playback_telemetry.dart';
+import 'package:goplay/services/playback/circuit_breaker.dart';
+import 'package:goplay/services/playback/connectivity_service.dart';
+import 'package:goplay/services/playback/playback_engine.dart';
 import 'package:goplay/services/telemetry_transport.dart';
 
 class _FakeDeviceIdentityAdapter implements DeviceIdentityAdapter {
@@ -164,31 +166,28 @@ void main() {
       expect(transport.userProperties['current_activity'], 'watching_event');
     });
 
-    test('PlaybackTelemetry forwards startup, error, and auto-failover to injected AnalyticsService', () {
+    test('PlaybackEngine forwards startup, error, and auto-failover to injected AnalyticsService', () {
       final transport = _FakeTelemetryTransport();
       final service = AnalyticsService(
         transport: transport,
         deviceIdentity: _FakeDeviceIdentityAdapter(),
       );
-      final telemetry = PlaybackTelemetry(analytics: service);
+      final s1 = Channel(id: 'ch-1', name: 'Somoy TV', streamUrl: 'https://cdn.test/1.m3u8');
+      final s2 = Channel(id: 'ch-1_s2', name: 'Server 2', streamUrl: 'https://cdn.test/2.m3u8');
+      final engine = PlaybackEngine(
+        connectivityService: ConnectivityService(),
+        circuitBreaker: CircuitBreaker(),
+        analytics: service,
+      );
+      addTearDown(engine.dispose);
 
-      telemetry.recordStartup(
-        channelId: 'ch-1',
-        channelName: 'Somoy TV',
-        startupTimeMs: 420,
-      );
-      telemetry.recordError(
-        channelId: 'ch-1',
-        channelName: 'Somoy TV',
-        errorType: ErrorType.serverError,
-        rawMessage: 'HTTP 502',
-      );
-      telemetry.recordAutoFailover(
-        channelId: 'ch-1',
-        channelName: 'Somoy TV',
-        serverIndex: 1,
-        serverName: 'Server 2',
-      );
+      engine.loadChannel(s1, servers: [s1, s2], activeServerIndex: 0);
+      engine.handleNativeStateEvent({'state': 'ready', 'isPlaying': true});
+      engine.handleNativeError({
+        'code': 2004,
+        'httpStatus': 404,
+        'message': 'HTTP 404 Not Found',
+      });
 
       expect(
         transport.events.map((e) => e.$1),

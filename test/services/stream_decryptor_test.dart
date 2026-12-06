@@ -639,5 +639,83 @@ void main() {
         'Football': 'https://img.test/football.png',
       });
     });
+
+    test('fetchChannelStreams decrypts off-isolate, populates cache, and serves cached lookups with zero fetches', () async {
+      final channelStreamsJson = jsonEncode([
+        {
+          'name': 'Server Alpha',
+          'link': 'https://cdn.example/alpha.mpd|User-Agent=ExoCustom&Referer=https://ref.alpha',
+          'api': '11111111111111111111111111111111:22222222222222222222222222222222',
+        },
+        {
+          'name': 'Server Beta',
+          'link': 'https://cdn.example/beta.m3u8',
+        },
+      ]);
+      final encryptedBody = encodeV2Payload(channelStreamsJson);
+
+      var fetchCount = 0;
+      Future<({int statusCode, String body})> fakeFetch(
+        String url,
+        Map<String, String> headers,
+      ) async {
+        fetchCount++;
+        return (statusCode: 200, body: encryptedBody);
+      }
+
+      const linksPath = 'https://cdn.example/pro/ch_42.txt';
+      const channelId = 'ch_42';
+
+      // Cold lookup has nothing cached yet.
+      expect(StreamDecryptor.getCachedStreams(linksPath, channelId), isNull);
+
+      final first = await StreamDecryptor.fetchChannelStreams(
+        linksPath: linksPath,
+        channelId: channelId,
+        channelName: 'Sports HD',
+        category: 'sports',
+        httpFetcher: fakeFetch,
+      );
+
+      expect(fetchCount, 1);
+      expect(first, hasLength(2));
+      expect(first[0].name, 'Server Alpha');
+      expect(first[0].streamUrl, 'https://cdn.example/alpha.mpd');
+      expect(first[0].headers['User-Agent'], 'ExoCustom');
+      expect(first[0].headers['Referer'], 'https://ref.alpha');
+      expect(first[0].drm?.type, DrmType.clearkey);
+      expect(first[0].drm?.kid, '11111111111111111111111111111111');
+      expect(first[0].drm?.key, '22222222222222222222222222222222');
+      expect(first[1].name, 'Server Beta');
+      expect(first[1].streamUrl, 'https://cdn.example/beta.m3u8');
+
+      // Synchronous cache getter (used by DefaultStreamResolver) now hits immediately.
+      final cached = StreamDecryptor.getCachedStreams(linksPath, channelId);
+      expect(cached, isNotNull);
+      expect(cached!, hasLength(2));
+
+      // Repeat call within TTL skips the network completely.
+      final second = await StreamDecryptor.fetchChannelStreams(
+        linksPath: linksPath,
+        channelId: channelId,
+        channelName: 'Sports HD',
+        category: 'sports',
+        httpFetcher: fakeFetch,
+      );
+      expect(fetchCount, 1);
+      expect(second, hasLength(2));
+
+      // forceRefresh: true re-fetches from the network.
+      final refreshed = await StreamDecryptor.fetchChannelStreams(
+        linksPath: linksPath,
+        channelId: channelId,
+        channelName: 'Sports HD',
+        category: 'sports',
+        forceRefresh: true,
+        httpFetcher: fakeFetch,
+      );
+      expect(fetchCount, 2);
+      expect(refreshed, hasLength(2));
+    });
   });
 }

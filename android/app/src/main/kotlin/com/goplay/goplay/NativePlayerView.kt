@@ -77,7 +77,7 @@ class NativePlayerView(
     }
 
     private val container: FrameLayout = FrameLayout(context)
-    private val useSurfaceView: Boolean = (creationParams?.get("use_surface_view") as? Boolean) == true
+    private val useSurfaceView: Boolean = (creationParams?.get("use_surface_view") as? Boolean) ?: true
     private val playerView: PlayerView = LayoutInflater.from(context).inflate(
         if (useSurfaceView) R.layout.player_view_surface_layout else R.layout.player_view_layout,
         container,
@@ -91,6 +91,8 @@ class NativePlayerView(
     private var hwAccelerationEnabled: Boolean = true
     private var backgroundAudioEnabled: Boolean = false
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var lastSentStateName: String? = null
+    private var lastSentPlayWhenReady: Boolean? = null
     private val audioManager: AudioManager? by lazy {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
@@ -432,7 +434,9 @@ class NativePlayerView(
      */
     private fun initializePlayer(config: Map<String, Any?>) {
         val url = config["url"] as? String ?: return
-        Log.d(TAG, "Initializing player with config: $config")
+        val scheme = Uri.parse(url).scheme ?: "unknown"
+        val drmTypeForLog = config["drm_type"] as? String ?: "none"
+        Log.d(TAG, "Initializing player (scheme=$scheme, drm=$drmTypeForLog, surfaceView=$useSurfaceView)")
 
         // Apply initial quality, decoder, audio & aspect ratio preferences from settings
         val initialQuality = (config["initial_quality"] as? Number)?.toInt() ?: -1
@@ -721,6 +725,8 @@ class NativePlayerView(
         }
 
         // --- Start playback ---
+        lastSentStateName = null
+        lastSentPlayWhenReady = null
         val autoPlay = (config["auto_play"] as? Boolean) ?: true
         try {
             exoPlayer.setMediaSource(mediaSource)
@@ -831,12 +837,22 @@ class NativePlayerView(
             else -> "unknown"
         }
 
+        // Coalesce duplicate events fired back-to-back by onPlaybackStateChanged,
+        // onPlayWhenReadyChanged, and onIsPlayingChanged for the same transition.
+        if (stateName == lastSentStateName && playWhenReady == lastSentPlayWhenReady) {
+            return
+        }
+        lastSentStateName = stateName
+        lastSentPlayWhenReady = playWhenReady
+
+        val duration = exoPlayer.duration
         methodChannel.invokeMethod("onStateChanged", mapOf(
             "state" to stateName,
             "isPlaying" to playWhenReady,
-            "bufferedPosition" to (exoPlayer.bufferedPosition),
-            "position" to (exoPlayer.currentPosition),
-            "duration" to (if (exoPlayer.duration == C.TIME_UNSET) 0L else exoPlayer.duration)
+            "bufferedPosition" to exoPlayer.bufferedPosition,
+            "position" to exoPlayer.currentPosition,
+            "duration" to (if (duration == C.TIME_UNSET) 0L else duration),
+            "isLive" to exoPlayer.isCurrentMediaItemLive
         ))
     }
 
@@ -940,7 +956,8 @@ class NativePlayerView(
                 .setUuidAndExoMediaDrmProvider(C.WIDEVINE_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
                 .build(callback)
                 .also {
-                    Log.d(TAG, "Widevine DRM configured: licenseUrl=$licenseUrl")
+                    val host = Uri.parse(licenseUrl).host ?: "unknown"
+                    Log.d(TAG, "Widevine DRM configured (host=$host)")
                 }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to build Widevine DRM", e)

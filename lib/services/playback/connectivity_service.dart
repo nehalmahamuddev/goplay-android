@@ -3,11 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-/// Internet reachability states.
-///
-/// [ConnectivityService] reports these after verifying actual internet access
-/// via lightweight HTTP HEAD requests — never trusting the OS connectivity
-/// signal alone.
+/// Internet reachability states verified via lightweight HTTP HEAD probes.
 enum InternetState {
   /// Device has verified internet access.
   available,
@@ -30,37 +26,35 @@ abstract class ConnectivityProbe {
   Future<InternetState> checkReachability();
 }
 
-/// Production probe adapter executing lightweight HTTP HEAD requests.
+/// Production probe adapter executing lightweight HTTP HEAD requests with
+/// guaranteed socket cleanup on errors and timeouts.
 class HttpConnectivityProbe implements ConnectivityProbe {
   const HttpConnectivityProbe();
 
   static const _probeUrls = [
-    'https://connectivitycheck.gstatic.com/generate_204', // Google
-    'https://clients3.google.com/generate_204', // Google fallback
-    'https://cp.cloudflare.com/', // Cloudflare
+    'https://connectivitycheck.gstatic.com/generate_204',
+    'https://clients3.google.com/generate_204',
+    'https://cp.cloudflare.com/',
   ];
 
   @override
   Future<InternetState> checkReachability() async {
     for (final url in _probeUrls) {
+      HttpClient? client;
       try {
-        final client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 5);
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
         final request = await client.headUrl(Uri.parse(url));
         final response = await request.close().timeout(
               const Duration(seconds: 5),
             );
         await response.drain<void>();
-        client.close(force: true);
 
         final code = response.statusCode;
 
-        // 204 or 200 = real internet
         if (code == 204 || code == 200) {
           return InternetState.available;
         }
 
-        // Redirect (302/301/307) = likely captive portal intercepting traffic
         if (code >= 300 && code < 400) {
           return InternetState.captivePortal;
         }
@@ -75,6 +69,8 @@ class HttpConnectivityProbe implements ConnectivityProbe {
         continue;
       } catch (_) {
         continue;
+      } finally {
+        client?.close(force: true);
       }
     }
 
@@ -82,11 +78,16 @@ class HttpConnectivityProbe implements ConnectivityProbe {
   }
 }
 
-/// Detects real internet availability using an injected [ConnectivityProbe].
+/// On-demand internet reachability module using an injected [ConnectivityProbe].
+///
+/// Performs **zero** background HTTP polling during healthy playback. Call
+/// [checkNow] on playback error/stall, and [startRecoveryPolling] only while
+/// waiting for offline->online recovery (polling stops automatically once
+/// [InternetState.available] is verified).
 class ConnectivityService {
   ConnectivityService({
     ConnectivityProbe? probe,
-    Duration pollInterval = const Duration(seconds: 10),
+    Duration pollInterval = const Duration(seconds: 6),
   })  : _probe = probe ?? const HttpConnectivityProbe(),
         _pollInterval = pollInterval;
 
@@ -96,7 +97,7 @@ class ConnectivityService {
   /// Current verified internet state.
   InternetState get state => _stateNotifier.value;
 
-  /// Listenable notifier for UI / state-machine binding.
+  /// Listenable notifier for UI / engine binding.
   ValueNotifier<InternetState> get stateNotifier => _stateNotifier;
 
   final ValueNotifier<InternetState> _stateNotifier =
@@ -108,22 +109,29 @@ class ConnectivityService {
       StreamController<InternetState>.broadcast();
 
   Timer? _pollingTimer;
+  Future<InternetState>? _inFlightCheck;
   bool _disposed = false;
 
-  /// Start monitoring. Call once at app startup or when entering the player.
-  Future<void> initialize() async {
-    if (_disposed) return;
-    await checkNow();
-    _pollingTimer?.cancel();
-    _pollingTimer = Timer.periodic(_pollInterval, (_) {
-      if (!_disposed) checkNow();
+  /// Whether periodic offline-recovery polling is currently active.
+  bool get isRecoveryPolling => _pollingTimer?.isActive == true;
+
+  /// Perform an on-demand reachability check (coalesces concurrent calls).
+  Future<InternetState> checkNow() {
+    if (_disposed) return Future.value(InternetState.unknown);
+    final existing = _inFlightCheck;
+    if (existing != null) return existing;
+
+    final future = _runProbe();
+    _inFlightCheck = future;
+    future.whenComplete(() {
+      if (identical(_inFlightCheck, future)) {
+        _inFlightCheck = null;
+      }
     });
+    return future;
   }
 
-  /// Perform an on-demand reachability check. Returns the verified state.
-  Future<InternetState> checkNow() async {
-    if (_disposed) return InternetState.unknown;
-
+  Future<InternetState> _runProbe() async {
     try {
       final result = await _probe.checkReachability();
       _updateState(result);
@@ -134,8 +142,28 @@ class ConnectivityService {
     }
   }
 
+  /// Begins periodic polling strictly while offline/waiting for internet so
+  /// playback auto-resumes once reachability returns.
+  void startRecoveryPolling() {
+    if (_disposed || isRecoveryPolling) return;
+    _pollingTimer = Timer.periodic(_pollInterval, (_) {
+      if (!_disposed) {
+        unawaited(checkNow());
+      }
+    });
+  }
+
+  /// Stops periodic recovery polling immediately (e.g. once online or idle).
+  void stopRecoveryPolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = null;
+  }
+
   void _updateState(InternetState newState) {
     if (_disposed) return;
+    if (newState == InternetState.available) {
+      stopRecoveryPolling();
+    }
     if (_stateNotifier.value != newState) {
       _stateNotifier.value = newState;
       _controller.add(newState);
@@ -152,8 +180,7 @@ class ConnectivityService {
   /// Clean up resources.
   void dispose() {
     _disposed = true;
-    _pollingTimer?.cancel();
-    _pollingTimer = null;
+    stopRecoveryPolling();
     _stateNotifier.dispose();
     _controller.close();
   }

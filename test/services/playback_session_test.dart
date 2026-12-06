@@ -235,5 +235,93 @@ void main() {
       expect(refreshed.servers[refreshed.activeServerIndex].streamUrl,
           'https://cdn.test/s2.m3u8');
     });
+
+    test('isSelfContained distinguishes IPTV and inline Live Events from Catalog channels', () {
+      final iptv1 = Channel(
+        id: 'iptv_1',
+        name: 'IPTV One',
+        streamUrl: 'https://iptv.test/1.m3u8',
+      );
+      final iptv2 = Channel(
+        id: 'iptv_2',
+        name: 'IPTV Two',
+        streamUrl: 'https://iptv.test/2.m3u8',
+      );
+
+      // IPTV Playlist launch: all scope IDs exist in dynamicChannels
+      expect(
+        PlaybackSessionCoordinator.isSelfContained(
+          PlaybackLaunchArgs(
+            channelId: 'iptv_1',
+            eventChannels: const ['iptv_1', 'iptv_2'],
+            dynamicChannels: [iptv1, iptv2],
+            forceFullscreen: true,
+          ),
+        ),
+        isTrue,
+      );
+
+      // Inline/encrypted Live Event (no curated Catalog channel IDs)
+      final inlineEvent = SportEvent(
+        id: 'ev_inline',
+        sport: 'Cricket',
+        league: 'T20',
+        homeTeam: const Team(name: 'A'),
+        awayTeam: const Team(name: 'B'),
+        startTime: DateTime.utc(2026, 12, 6, 14, 0),
+        status: 'live',
+        links: 'inline://ev_inline',
+      );
+      expect(
+        PlaybackSessionCoordinator.isSelfContained(
+          PlaybackLaunchArgs(
+            channelId: 'live_ev_inline_0',
+            sportEvent: inlineEvent,
+            forceFullscreen: true,
+          ),
+        ),
+        isTrue,
+      );
+
+      // Channel-mapped Live Event (references curated Catalog channel IDs)
+      final catalogEvent = SportEvent(
+        id: 'ev_cat',
+        sport: 'Football',
+        league: 'UCL',
+        homeTeam: const Team(name: 'C'),
+        awayTeam: const Team(name: 'D'),
+        startTime: DateTime.utc(2026, 12, 6, 19, 0),
+        status: 'live',
+        channels: const ['cat_ch_1'],
+      );
+      expect(
+        PlaybackSessionCoordinator.isSelfContained(
+          PlaybackLaunchArgs(
+            channelId: 'cat_ch_1',
+            eventChannels: const ['cat_ch_1'],
+            sportEvent: catalogEvent,
+            forceFullscreen: true,
+          ),
+        ),
+        isFalse,
+      );
+
+      // Curated Catalog channel with expanded multi-server dynamicChannels
+      final server0 = Channel(
+        id: 'ch_1_server_0',
+        name: 'Server 1',
+        streamUrl: 'https://cdn.test/s0.m3u8',
+      );
+      expect(
+        PlaybackSessionCoordinator.isSelfContained(
+          PlaybackLaunchArgs(
+            channelId: 'ch_1',
+            eventChannels: const ['ch_1', 'ch_2'],
+            dynamicChannels: [server0],
+          ),
+        ),
+        isFalse,
+      );
+    });
   });
 }

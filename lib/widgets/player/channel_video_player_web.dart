@@ -6,6 +6,7 @@ import '../../models/channel.dart';
 import 'channel_video_player.dart';
 
 Widget getChannelVideoPlayer({
+  Key? key,
   required Channel channel,
   VoidCallback? onFullscreenToggle,
   bool isFullscreen = false,
@@ -20,11 +21,13 @@ Widget getChannelVideoPlayer({
   List<Channel>? servers,
   int activeServerIndex = 0,
   ValueChanged<int>? onServerSelected,
+  ValueChanged<int>? onServerFailover,
   bool isLocked = false,
   ValueChanged<bool>? onLockChanged,
   Future<Channel?> Function(Channel failedChannel)? onRefreshChannel,
 }) {
   return ChannelVideoPlayerWeb(
+    key: key,
     channel: channel,
     onFullscreenToggle: onFullscreenToggle,
     isFullscreen: isFullscreen,
@@ -36,6 +39,7 @@ Widget getChannelVideoPlayer({
     servers: servers,
     activeServerIndex: activeServerIndex,
     onServerSelected: onServerSelected,
+    onServerFailover: onServerFailover,
     isLocked: isLocked,
     onLockChanged: onLockChanged,
     onRefreshChannel: onRefreshChannel,
@@ -78,6 +82,8 @@ class ChannelVideoPlayerWeb extends StatefulWidget implements ChannelVideoPlayer
   @override
   final ValueChanged<int>? onServerSelected;
   @override
+  final ValueChanged<int>? onServerFailover;
+  @override
   final bool isLocked;
   @override
   final ValueChanged<bool>? onLockChanged;
@@ -100,6 +106,7 @@ class ChannelVideoPlayerWeb extends StatefulWidget implements ChannelVideoPlayer
     this.servers,
     this.activeServerIndex = 0,
     this.onServerSelected,
+    this.onServerFailover,
     this.isLocked = false,
     this.onLockChanged,
     this.onRefreshChannel,

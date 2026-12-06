@@ -23,6 +23,7 @@ class IptvAnimatedBackground extends StatefulWidget {
 class _IptvAnimatedBackgroundState extends State<IptvAnimatedBackground>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  late final bool _isTest;
 
   @override
   void initState() {
@@ -33,9 +34,38 @@ class _IptvAnimatedBackgroundState extends State<IptvAnimatedBackground>
     );
 
     // Suppress infinite repeating loop in widget test environment to prevent pumpAndSettle timeouts
-    final isTest = !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
-    if (widget.animate && !isTest) {
-      _controller.repeat();
+    _isTest = !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTickerState();
+  }
+
+  @override
+  void didUpdateWidget(covariant IptvAnimatedBackground oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animate != widget.animate) {
+      _syncTickerState();
+    }
+  }
+
+  /// Pauses the heavy dual-Gaussian-blur animation as soon as another route
+  /// (such as Full View playback) covers this screen, avoiding GPU contention
+  /// during player startup and route transitions.
+  void _syncTickerState() {
+    final routeIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final shouldAnimate =
+        widget.animate && !_isTest && routeIsCurrent && tickerEnabled;
+
+    if (shouldAnimate) {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else if (_controller.isAnimating) {
+      _controller.stop(canceled: false);
     }
   }
 

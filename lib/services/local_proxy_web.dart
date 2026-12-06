@@ -1,13 +1,9 @@
-Future<void> startProxy() async {
-  // No-op on web
-}
+bool get isKkx4AuthTimerActive => false;
 
-String getProxyUrl(String url, Map<String, dynamic> headers) {
-  // Return original URL on web (handled by MSE/blob converter)
-  return url;
-}
-
-void startKkx4AuthTimer() {
+void startKkx4AuthTimer({
+  Duration interval = const Duration(seconds: 5),
+  Future<void> Function()? authorizer,
+}) {
   // No-op on web
 }
 

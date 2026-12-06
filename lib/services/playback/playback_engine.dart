@@ -1,13 +1,15 @@
 import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../../models/channel.dart';
+import '../analytics_service.dart';
 import '../local_proxy.dart';
 import 'circuit_breaker.dart';
 import 'connectivity_service.dart';
+import 'error_classifier.dart';
 import 'playback_state.dart';
-import 'playback_state_machine.dart';
-import 'playback_telemetry.dart';
 
 /// Shared process-wide circuit breaker so channel outage memory persists
 /// across individual player sessions.
@@ -16,14 +18,18 @@ final CircuitBreaker sharedPlaybackCircuitBreaker = CircuitBreaker();
 /// Seam abstracting native video player commands (`MethodChannel` in production,
 /// fake in tests).
 abstract class NativePlayerPort {
+  bool get isAttached;
   Future<void> play(Map<String, dynamic> params);
   Future<void> setQuality(int height);
+  Future<List<int>?> getVideoQualities();
   Future<void> seekTo(int positionMs);
   Future<void> setVolume(double volume);
+  Future<void> setBrightness(double brightness);
   Future<void> setResizeMode(int mode);
   Future<Map<dynamic, dynamic>?> getState();
+  Future<Map<String, dynamic>?> getInitialState();
   Future<bool?> toggleSubtitles();
-  void setSpeed(double speed);
+  Future<bool?> setPlaybackSpeed(double speed);
   void pause();
   void resume();
   void setChannel(MethodChannel? channel);
@@ -34,6 +40,9 @@ class MethodChannelNativePlayerPort implements NativePlayerPort {
   MethodChannel? _channel;
 
   MethodChannelNativePlayerPort([this._channel]);
+
+  @override
+  bool get isAttached => _channel != null;
 
   @override
   void setChannel(MethodChannel? channel) {
@@ -51,6 +60,11 @@ class MethodChannelNativePlayerPort implements NativePlayerPort {
   }
 
   @override
+  Future<List<int>?> getVideoQualities() async {
+    return _channel?.invokeListMethod<int>('getVideoQualities');
+  }
+
+  @override
   Future<void> seekTo(int positionMs) async {
     await _channel?.invokeMethod('seekTo', positionMs);
   }
@@ -58,6 +72,11 @@ class MethodChannelNativePlayerPort implements NativePlayerPort {
   @override
   Future<void> setVolume(double volume) async {
     await _channel?.invokeMethod('setVolume', volume);
+  }
+
+  @override
+  Future<void> setBrightness(double brightness) async {
+    await _channel?.invokeMethod('setBrightness', brightness);
   }
 
   @override
@@ -71,13 +90,18 @@ class MethodChannelNativePlayerPort implements NativePlayerPort {
   }
 
   @override
+  Future<Map<String, dynamic>?> getInitialState() async {
+    return _channel?.invokeMapMethod<String, dynamic>('getInitialState');
+  }
+
+  @override
   Future<bool?> toggleSubtitles() async {
     return _channel?.invokeMethod<bool>('toggleSubtitles');
   }
 
   @override
-  void setSpeed(double speed) {
-    _channel?.invokeMethod('setSpeed', speed);
+  Future<bool?> setPlaybackSpeed(double speed) async {
+    return _channel?.invokeMethod<bool>('setPlaybackSpeed', speed);
   }
 
   @override
@@ -120,68 +144,89 @@ class LocalProxyKeepAlive implements StreamKeepAlive {
   }
 }
 
-/// Deep playback orchestrator owning recovery, single non-wrapping server failover,
-/// stall-to-Auto downgrade, and CDN auth keep-alive behind narrow seams.
+/// Deep playback orchestrator owning lifecycle transitions, error classification,
+/// retry backoff, buffering stall detection, circuit-breaker-aware Stream Server
+/// failover, stall-to-Auto quality downgrade, telemetry, and CDN keep-alive
+/// behind narrow external seams.
 class PlaybackEngine extends ChangeNotifier {
   PlaybackEngine({
     ConnectivityService? connectivityService,
     CircuitBreaker? circuitBreaker,
-    PlaybackTelemetry? telemetry,
+    ErrorClassifier? errorClassifier,
+    AnalyticsService? analytics,
     NativePlayerPort? nativePort,
     StreamKeepAlive? keepAlive,
+    Duration bufferStallTimeout = const Duration(seconds: 20),
+    Duration qualityStallTimeout = const Duration(seconds: 10),
+    Duration? retryDelayOverride,
     DateTime Function()? now,
-  })  : _connectivityService = connectivityService ?? ConnectivityService(),
+  })  : _connectivity = connectivityService ?? ConnectivityService(),
         _circuitBreaker = circuitBreaker ?? sharedPlaybackCircuitBreaker,
-        _telemetry = telemetry ?? PlaybackTelemetry(),
+        _classifier = errorClassifier ?? const ErrorClassifier(),
+        _analytics = analytics,
         _nativePort = nativePort ?? MethodChannelNativePlayerPort(),
         _keepAlive = keepAlive ?? LocalProxyKeepAlive(),
+        _bufferStallTimeout = bufferStallTimeout,
+        _qualityStallTimeout = qualityStallTimeout,
+        _retryDelayOverride = retryDelayOverride,
         _now = now ?? DateTime.now {
-    _stateMachine = PlaybackStateMachine(
-      connectivityService: _connectivityService,
-      circuitBreaker: _circuitBreaker,
-      telemetry: _telemetry,
-    );
-
-    _stateMachine.onRetryPlayback = () => onRetryRequested?.call();
-    _stateMachine.onSwitchChannel = (_) => _skipToAdjacentChannel();
-    _stateMachine.onSkipRequest = _handleFailoverOrSkip;
-    _stateMachine.addListener(notifyListeners);
+    _internetSub = _connectivity.stream.listen(_onInternetStateChanged);
   }
 
-  final ConnectivityService _connectivityService;
+  final ConnectivityService _connectivity;
   final CircuitBreaker _circuitBreaker;
-  final PlaybackTelemetry _telemetry;
+  final ErrorClassifier _classifier;
+  final AnalyticsService? _analytics;
   final NativePlayerPort _nativePort;
   final StreamKeepAlive _keepAlive;
+  final Duration _bufferStallTimeout;
+  final Duration _qualityStallTimeout;
+  final Duration? _retryDelayOverride;
   final DateTime Function() _now;
-  late final PlaybackStateMachine _stateMachine;
 
+  StreamSubscription<InternetState>? _internetSub;
+
+  // ─── Playback lifecycle state ────────────────────────────────────
+  PlaybackState _state = const PlaybackState();
+  Channel? _currentChannel;
+  DateTime? _playbackStartTime;
+
+  // ─── Server failover scope ───────────────────────────────────────
   List<Channel> _servers = const <Channel>[];
   int _activeServerIndex = 0;
-  String _currentQuality = 'Auto';
 
-  // Unified stall-downgrade tracking (absorbed out of widget state)
+  // ─── Retry backoff timer (inlined) ───────────────────────────────
+  Timer? _retryTimer;
+
+  // ─── Buffering stall detector (one-shot per stall window) ────────
+  Timer? _bufferStallTimer;
+  int? _lastBufferedMs;
+  bool _isBufferProgressing = false;
+
+  // ─── Manual-quality stall downgrade tracking ─────────────────────
+  String _currentQuality = 'Auto';
   bool _hasPlayedInitially = false;
   bool _isBuffering = false;
   int _consecutiveStalls = 0;
   DateTime? _lastStallTime;
-  Timer? _stallTimer;
+  Timer? _qualityStallTimer;
 
-  // Engine -> Host callbacks
+  // ─── Engine -> Host callbacks ────────────────────────────────────
   VoidCallback? onRetryRequested;
   ValueChanged<int>? onServerFailover;
-  VoidCallback? onNextChannelRequested;
-  VoidCallback? onPreviousChannelRequested;
+
+  /// Returns `true` if the host actually switched to an adjacent channel,
+  /// or `false` when no adjacent channel exists (triggering terminal failure).
+  bool Function()? onNextChannelRequested;
+  bool Function()? onPreviousChannelRequested;
   VoidCallback? onDowngradedToAuto;
 
-  PlaybackStateMachine get stateMachine => _stateMachine;
-  PlaybackState get state => _stateMachine.state;
+  PlaybackState get state => _state;
+  Channel? get currentChannel => _currentChannel;
   NativePlayerPort get nativePort => _nativePort;
   StreamKeepAlive get keepAlive => _keepAlive;
   String get currentQuality => _currentQuality;
   int get consecutiveStalls => _consecutiveStalls;
-
-  Future<void> initializeConnectivity() => _connectivityService.initialize();
 
   void updateServerScope(List<Channel>? servers, int activeServerIndex) {
     _servers = servers ?? const <Channel>[];
@@ -192,11 +237,11 @@ class PlaybackEngine extends ChangeNotifier {
     _currentQuality = label;
     _consecutiveStalls = 0;
     if (label == 'Auto') {
-      _stallTimer?.cancel();
-      _stallTimer = null;
+      _cancelQualityStallTimer();
     }
   }
 
+  /// Begin playback of a channel. Resets all recovery and stall state.
   void loadChannel(
     Channel channel, {
     List<Channel>? servers,
@@ -206,23 +251,59 @@ class PlaybackEngine extends ChangeNotifier {
       _servers = servers;
     }
     _activeServerIndex = activeServerIndex;
+    _currentChannel = channel;
+    _playbackStartTime = _now();
+
+    _cancelRetry();
+    _resetBufferStall();
+    _cancelQualityStallTimer();
+
     _hasPlayedInitially = false;
     _isBuffering = true;
     _consecutiveStalls = 0;
     _lastStallTime = null;
-    _stallTimer?.cancel();
-    _stallTimer = null;
 
     _keepAlive.syncForUrl(channel.streamUrl);
-    _stateMachine.playChannel(channel);
+
+    _state = _state.copyWith(
+      channelId: channel.id,
+      isBufferGrowing: false,
+    );
+    _transition(PlaybackPhase.preparing, clearError: true);
   }
 
+  /// Handle a state event pushed from `NativePlayerView.kt`.
   void handleNativeStateEvent(Map<String, dynamic> args) {
     final stateStr = args['state'] as String? ?? '';
+    final isPlaying = args['isPlaying'] as bool? ?? false;
+    final bufferedMs = (args['bufferedPosition'] as num?)?.toInt();
+
     final nowBuffering = stateStr == 'buffering';
     final isReady = stateStr == 'ready' || stateStr == 'playing';
 
-    _stateMachine.handleNativeStateEvent(args);
+    switch (stateStr) {
+      case 'buffering':
+        if (_state.phase != PlaybackPhase.buffering &&
+            _state.phase != PlaybackPhase.retrying) {
+          _transition(PlaybackPhase.buffering);
+          _startBufferStallTimer(initialBufferedMs: bufferedMs);
+        } else if (bufferedMs != null) {
+          _recordBufferProgress(bufferedMs);
+        }
+        break;
+
+      case 'ready':
+      case 'playing':
+        if (isPlaying) {
+          _onPlaybackStarted();
+        }
+        break;
+
+      case 'idle':
+      case 'ended':
+        _resetBufferStall();
+        break;
+    }
 
     final wasBuffering = _isBuffering;
     _isBuffering = nowBuffering;
@@ -230,7 +311,8 @@ class PlaybackEngine extends ChangeNotifier {
       _hasPlayedInitially = true;
     }
 
-    // Quality stall detection (when locked to manual quality, downgrade to Auto on stalls)
+    // Quality stall detection: when locked to manual quality, downgrade to Auto
+    // after 3 stalls within 30s or a single 10s stall.
     if (!wasBuffering &&
         nowBuffering &&
         _hasPlayedInitially &&
@@ -244,8 +326,8 @@ class PlaybackEngine extends ChangeNotifier {
       }
       _lastStallTime = currentNow;
 
-      _stallTimer?.cancel();
-      _stallTimer = Timer(const Duration(seconds: 10), () {
+      _cancelQualityStallTimer();
+      _qualityStallTimer = Timer(_qualityStallTimeout, () {
         if (_isBuffering && _hasPlayedInitially && _currentQuality != 'Auto') {
           _triggerStallDowngrade();
         }
@@ -255,79 +337,349 @@ class PlaybackEngine extends ChangeNotifier {
         _triggerStallDowngrade();
       }
     } else if (!nowBuffering) {
-      _stallTimer?.cancel();
-      _stallTimer = null;
+      _cancelQualityStallTimer();
     }
   }
 
-  void handleNativeError(Map<String, dynamic> args) {
-    _stateMachine.handleError(args);
+  /// Handle a raw error payload pushed from `NativePlayerView.kt`.
+  void handleNativeError(Map<String, dynamic> rawError) {
+    _resetBufferStall();
+    _cancelQualityStallTimer();
+
+    final classified = _classifier.classify(
+      rawError: rawError,
+      internetState: _connectivity.state,
+      isBufferGrowing: _isBufferProgressing,
+    );
+
+    debugPrint('PlaybackEngine: classified ${classified.type} -> ${classified.strategy}');
+
+    _analytics?.trackPlaybackError(
+      channelId: _currentChannel?.id ?? '',
+      channelName: _currentChannel?.name ?? '',
+      errorType: classified.type.name,
+      errorMessage: classified.rawMessage,
+    );
+
+    // Probe real internet reachability on demand when a network/timeout error
+    // occurs — zero background HTTP polling during healthy playback.
+    if (classified.type == ErrorType.cdnTimeout ||
+        classified.type == ErrorType.unknown) {
+      unawaited(_connectivity.checkNow());
+    }
+
+    _applyRecoveryStrategy(classified);
   }
 
-  void manualRetry() => _stateMachine.manualRetry();
-  void cancelSkip() => _stateMachine.cancelSkip();
-  void skipNow() => _stateMachine.skipNow();
+  /// Manual retry triggered by user tapping Retry.
+  void manualRetry() {
+    _cancelRetry();
+    _resetBufferStall();
+    _cancelQualityStallTimer();
+    _transition(PlaybackPhase.preparing, clearError: true);
+    onRetryRequested?.call();
+  }
+
+  // ─── Recovery strategy & failover ────────────────────────────────
+
+  void _applyRecoveryStrategy(ClassifiedError error) {
+    switch (error.strategy) {
+      case RecoveryStrategy.waitForInternet:
+        _cancelRetry();
+        _resetBufferStall();
+        _transition(PlaybackPhase.waitingForInternet, error: error);
+        break;
+
+      case RecoveryStrategy.keepBuffering:
+        break;
+
+      case RecoveryStrategy.retryWithBackoff:
+      case RecoveryStrategy.refreshAuth:
+      case RecoveryStrategy.refreshDrm:
+        _attemptRetry(error);
+        break;
+
+      case RecoveryStrategy.skip:
+        _circuitBreaker.recordFailure(_currentChannel?.id ?? '');
+        _handleFailoverOrSkip(error);
+        break;
+
+      case RecoveryStrategy.showError:
+        _circuitBreaker.recordFailure(_currentChannel?.id ?? '');
+        _transition(PlaybackPhase.failed, error: error);
+        break;
+    }
+  }
+
+  void _attemptRetry(ClassifiedError error) {
+    if (_circuitBreaker.isGlobalOutage) {
+      final isOffline = _connectivity.isOffline;
+      _transition(
+        PlaybackPhase.failed,
+        error: ClassifiedError(
+          type: isOffline ? ErrorType.noInternet : ErrorType.serverError,
+          strategy: RecoveryStrategy.showError,
+          rawMessage: isOffline
+              ? 'No internet connection. Please check your network.'
+              : 'Multiple channels failing. The provider server may be offline.',
+          isRecoverable: true,
+        ),
+      );
+      return;
+    }
+
+    final config = _classifier.getRetryConfig(error.type);
+    final nextAttempt = _state.retryAttempt + 1;
+
+    if (nextAttempt > config.maxAttempts || config.maxAttempts <= 0) {
+      _circuitBreaker.recordFailure(_currentChannel?.id ?? '');
+      _handleFailoverOrSkip(error);
+      return;
+    }
+
+    final delay = _retryDelayOverride ?? _computeBackoffDelay(config, nextAttempt);
+    _cancelRetry();
+
+    _state = _state.copyWith(
+      phase: PlaybackPhase.retrying,
+      error: error,
+      retryAttempt: nextAttempt,
+      maxRetries: config.maxAttempts,
+    );
+    notifyListeners();
+
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (_state.phase == PlaybackPhase.retrying) {
+        _transition(PlaybackPhase.preparing, clearError: true);
+        onRetryRequested?.call();
+      }
+    });
+  }
+
+  Duration _computeBackoffDelay(RetryConfig config, int attempt) {
+    final exponent = math.max(0, attempt - 1);
+    final multiplier = math.pow(config.backoffMultiplier, exponent).toDouble();
+    final ms = (config.baseDelay.inMilliseconds * multiplier).round();
+    final clampedMs = ms.clamp(0, config.maxDelay.inMilliseconds);
+    return Duration(milliseconds: clampedMs);
+  }
+
+  /// Deterministic non-wrapping Stream Server failover with CircuitBreaker
+  /// fast-skip, falling back to adjacent Channel or terminal failure.
+  void _handleFailoverOrSkip(ClassifiedError error) {
+    _cancelRetry();
+    _resetBufferStall();
+
+    if (_servers.length > 1 && _activeServerIndex < _servers.length - 1) {
+      // Advance sequentially without wrapping; fast-skip servers with open circuits.
+      for (int idx = _activeServerIndex + 1; idx < _servers.length; idx++) {
+        final candidate = _servers[idx];
+        if (_circuitBreaker.isOpen(candidate.id)) {
+          debugPrint('PlaybackEngine: skipping open-circuit server $idx (${candidate.id})');
+          continue;
+        }
+        final nextName = candidate.name.isNotEmpty
+            ? candidate.name
+            : 'Server ${idx + 1}';
+        debugPrint(
+          'PlaybackEngine: failing over from server $_activeServerIndex to $idx ($nextName)',
+        );
+        _activeServerIndex = idx;
+        _analytics?.trackServerSwitch(
+          channelId: _currentChannel?.id ?? '',
+          channelName: _currentChannel?.name ?? '',
+          serverIndex: idx,
+          serverName: nextName,
+          isAutoFailover: true,
+        );
+        onServerFailover?.call(idx);
+        return;
+      }
+    }
+
+    // All remaining Stream Servers exhausted — try adjacent Channel once.
+    if (onNextChannelRequested?.call() == true) {
+      debugPrint('PlaybackEngine: skipped to next channel');
+      return;
+    }
+    if (onPreviousChannelRequested?.call() == true) {
+      debugPrint('PlaybackEngine: skipped to previous channel');
+      return;
+    }
+
+    // Terminal failure — never hang silently.
+    debugPrint('PlaybackEngine: failover exhausted — transitioning to failed');
+    _transition(PlaybackPhase.failed, error: error);
+  }
+
+  // ─── Buffer stall & playback lifecycle helpers ───────────────────
+
+  void _startBufferStallTimer({int? initialBufferedMs}) {
+    _bufferStallTimer?.cancel();
+    _lastBufferedMs = initialBufferedMs;
+    _isBufferProgressing = false;
+    _bufferStallTimer = Timer(_bufferStallTimeout, _onBufferStalled);
+  }
+
+  void _recordBufferProgress(int bufferedMs) {
+    final prev = _lastBufferedMs;
+    if (prev == null) {
+      _lastBufferedMs = bufferedMs;
+      return;
+    }
+    if (bufferedMs > prev) {
+      _lastBufferedMs = bufferedMs;
+      _isBufferProgressing = true;
+      if (!_state.isBufferGrowing) {
+        _state = _state.copyWith(isBufferGrowing: true);
+        notifyListeners();
+      }
+      // Reset the one-shot stall timer because real buffer progress occurred.
+      _bufferStallTimer?.cancel();
+      _bufferStallTimer = Timer(_bufferStallTimeout, _onBufferStalled);
+    }
+  }
+
+  void _onBufferStalled() {
+    _bufferStallTimer = null;
+    if (_state.phase != PlaybackPhase.buffering) return;
+
+    if (_connectivity.isOffline) {
+      _transition(
+        PlaybackPhase.waitingForInternet,
+        error: const ClassifiedError(
+          type: ErrorType.noInternet,
+          strategy: RecoveryStrategy.waitForInternet,
+          rawMessage: 'Internet connection lost while buffering',
+          isRecoverable: true,
+        ),
+      );
+      return;
+    }
+
+    // Verify internet on demand during stall without polling healthy streams.
+    if (_connectivity.state == InternetState.unknown) {
+      unawaited(_connectivity.checkNow());
+    }
+
+    _attemptRetry(
+      ClassifiedError(
+        type: ErrorType.cdnTimeout,
+        strategy: RecoveryStrategy.retryWithBackoff,
+        rawMessage:
+            'Stream stalled — no data received for ${_bufferStallTimeout.inSeconds}s',
+        isRecoverable: true,
+      ),
+    );
+  }
+
+  void _onPlaybackStarted() {
+    if (_state.phase == PlaybackPhase.playing) return;
+
+    _resetBufferStall();
+    _cancelRetry();
+
+    final ch = _currentChannel;
+    if (ch != null) {
+      _circuitBreaker.recordSuccess(ch.id);
+      if (_playbackStartTime != null) {
+        final startupMs = _now().difference(_playbackStartTime!).inMilliseconds;
+        _analytics?.trackPlaybackStartup(
+          channelId: ch.id,
+          channelName: ch.name,
+          startupTimeMs: startupMs,
+        );
+      }
+    }
+
+    _transition(PlaybackPhase.playing, clearError: true);
+  }
+
+  void _onInternetStateChanged(InternetState internetState) {
+    if (internetState == InternetState.available) {
+      if (_state.phase == PlaybackPhase.waitingForInternet) {
+        _cancelRetry();
+        _transition(PlaybackPhase.preparing, clearError: true);
+        onRetryRequested?.call();
+      }
+    } else if (internetState == InternetState.noInternet ||
+        internetState == InternetState.dnsFailure) {
+      if (_state.isActive && _state.phase != PlaybackPhase.waitingForInternet) {
+        _cancelRetry();
+        _resetBufferStall();
+        _transition(
+          PlaybackPhase.waitingForInternet,
+          error: const ClassifiedError(
+            type: ErrorType.noInternet,
+            strategy: RecoveryStrategy.waitForInternet,
+            rawMessage: 'Internet connection lost',
+            isRecoverable: true,
+          ),
+        );
+      }
+    }
+  }
 
   void _triggerStallDowngrade() {
     if (_currentQuality == 'Auto') return;
     _consecutiveStalls = 0;
-    _stallTimer?.cancel();
-    _stallTimer = null;
+    _cancelQualityStallTimer();
     _currentQuality = 'Auto';
     _nativePort.setQuality(-1);
     onDowngradedToAuto?.call();
   }
 
-  /// Single deterministic failover: tries remaining servers once without wrapping back to 0,
-  /// then advances to next/previous channel or forces terminal failure.
-  void _handleFailoverOrSkip() {
-    if (_servers.length > 1 && _activeServerIndex < _servers.length - 1) {
-      final nextIdx = _activeServerIndex + 1;
-      final nextName = _servers[nextIdx].name.isNotEmpty
-          ? _servers[nextIdx].name
-          : 'Server ${nextIdx + 1}';
-      debugPrint(
-          'PlaybackEngine: error on server $_activeServerIndex, failing over to $nextIdx ($nextName)');
-      _activeServerIndex = nextIdx;
-      _telemetry.recordAutoFailover(
-        channelId: _stateMachine.currentChannel?.id ?? '',
-        channelName: _stateMachine.currentChannel?.name ?? '',
-        serverIndex: nextIdx,
-        serverName: nextName,
-      );
-      onServerFailover?.call(nextIdx);
-      return;
+  void _transition(
+    PlaybackPhase phase, {
+    ClassifiedError? error,
+    bool clearError = false,
+  }) {
+    final oldPhase = _state.phase;
+    final shouldResetRetry = phase == PlaybackPhase.playing ||
+        (phase == PlaybackPhase.preparing && oldPhase != PlaybackPhase.retrying);
+
+    if (phase == PlaybackPhase.waitingForInternet) {
+      _connectivity.startRecoveryPolling();
+    } else if (oldPhase == PlaybackPhase.waitingForInternet) {
+      _connectivity.stopRecoveryPolling();
     }
 
-    _skipToAdjacentChannel();
+    _state = _state.copyWith(
+      phase: phase,
+      error: error,
+      clearError: clearError && error == null,
+      retryAttempt: shouldResetRetry ? 0 : null,
+      isBufferGrowing: phase == PlaybackPhase.buffering ? null : false,
+    );
+    notifyListeners();
   }
 
-  void _skipToAdjacentChannel() {
-    if (onNextChannelRequested != null) {
-      debugPrint('PlaybackEngine: skipping to next channel');
-      onNextChannelRequested!();
-    } else if (onPreviousChannelRequested != null) {
-      debugPrint('PlaybackEngine: skipping to previous channel');
-      onPreviousChannelRequested!();
-    } else {
-      debugPrint('PlaybackEngine: all servers exhausted and no adjacent channels — failing');
-      _stateMachine.forceFail(const ClassifiedError(
-        type: ErrorType.unknown,
-        strategy: RecoveryStrategy.showError,
-        rawMessage: 'Stream failed across all available servers.',
-        isRecoverable: false,
-      ));
-    }
+  void _cancelRetry() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  void _resetBufferStall() {
+    _bufferStallTimer?.cancel();
+    _bufferStallTimer = null;
+    _lastBufferedMs = null;
+    _isBufferProgressing = false;
+  }
+
+  void _cancelQualityStallTimer() {
+    _qualityStallTimer?.cancel();
+    _qualityStallTimer = null;
   }
 
   @override
   void dispose() {
-    _stallTimer?.cancel();
-    _stallTimer = null;
+    _internetSub?.cancel();
+    _cancelRetry();
+    _resetBufferStall();
+    _cancelQualityStallTimer();
     _keepAlive.stop();
-    _stateMachine.removeListener(notifyListeners);
-    _stateMachine.dispose();
-    _connectivityService.dispose();
+    _connectivity.dispose();
     super.dispose();
   }
 }

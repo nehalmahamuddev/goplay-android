@@ -11,6 +11,7 @@ import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/iptv_providers.dart';
+import '../../providers/tv_provider.dart';
 import '../../models/channel.dart';
 import '../../models/category.dart';
 import '../../models/event.dart';
@@ -18,6 +19,7 @@ import '../../models/nav_destination.dart';
 import '../../widgets/player/channel_video_player.dart';
 import '../../widgets/tv_focus_wrapper.dart';
 import '../../widgets/main_bottom_nav_bar.dart';
+import '../../services/analytics_service.dart';
 import '../../services/playback/playback_session.dart';
 import '../../services/tv_service.dart';
 
@@ -84,6 +86,146 @@ const _kTileMetaNormalStyle = TextStyle(
 final _kIdentityMatrix = Matrix4.identity();
 final _kHoverMatrix = Matrix4.translationValues(0.0, -1.0, 0.0);
 
+/// Adapter seam for rendering the video surface inside [PlayerScreen].
+///
+/// Production mounts [ChannelVideoPlayer.create]; tests supply a lightweight
+/// fake surface to verify layout identity and Full View invariants in-process.
+typedef PlayerVideoSurfaceBuilder = Widget Function({
+  Key? key,
+  required Channel channel,
+  VoidCallback? onFullscreenToggle,
+  required bool isFullscreen,
+  required bool showControls,
+  required VoidCallback onTap,
+  VoidCallback? onPreviousChannel,
+  VoidCallback? onNextChannel,
+  VoidCallback? onInteract,
+  VoidCallback? onFocusChannelPanel,
+  required bool isTvDevice,
+  FocusNode? playPauseFocusNode,
+  List<Channel>? servers,
+  required int activeServerIndex,
+  ValueChanged<int>? onServerSelected,
+  ValueChanged<int>? onServerFailover,
+  required bool isLocked,
+  ValueChanged<bool>? onLockChanged,
+  Future<Channel?> Function(Channel failedChannel)? onRefreshChannel,
+});
+
+/// Owns transient viewport overlay state (controls visibility, screen lock,
+/// unlock pill) behind [ValueNotifier]s so taps and auto-hide timers rebuild
+/// only leaf overlay widgets instead of the entire [PlayerScreen].
+class _ViewportOverlayController {
+  final ValueNotifier<bool> controlsVisible = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> isLocked = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> showUnlockButton = ValueNotifier<bool>(false);
+
+  Timer? _controlsTimer;
+  Timer? _unlockButtonTimer;
+  bool _disposed = false;
+
+  void startControlsTimer({required bool isTv}) {
+    _controlsTimer?.cancel();
+    final delay = isTv ? const Duration(seconds: 8) : const Duration(seconds: 4);
+    _controlsTimer = Timer(delay, () {
+      if (!_disposed) {
+        controlsVisible.value = false;
+      }
+    });
+  }
+
+  void cancelControlsTimer() {
+    _controlsTimer?.cancel();
+  }
+
+  void showControls({required bool isTv, bool autoHide = true}) {
+    if (_disposed) return;
+    controlsVisible.value = true;
+    if (autoHide) {
+      startControlsTimer(isTv: isTv);
+    } else {
+      cancelControlsTimer();
+    }
+  }
+
+  void hideControls() {
+    if (_disposed) return;
+    _controlsTimer?.cancel();
+    controlsVisible.value = false;
+  }
+
+  void onTap({required bool isTv}) {
+    if (_disposed) return;
+    if (isLocked.value) {
+      showUnlockPrompt();
+      return;
+    }
+    final next = !controlsVisible.value;
+    controlsVisible.value = next;
+    if (next) {
+      startControlsTimer(isTv: isTv);
+    } else {
+      _controlsTimer?.cancel();
+    }
+  }
+
+  void onInteract({required bool isTv}) {
+    if (_disposed) return;
+    if (controlsVisible.value && !isLocked.value) {
+      startControlsTimer(isTv: isTv);
+    }
+  }
+
+  void setLocked(bool locked, {required bool isTv}) {
+    if (_disposed) return;
+    isLocked.value = locked;
+    if (locked) {
+      _controlsTimer?.cancel();
+      controlsVisible.value = false;
+    } else {
+      _unlockButtonTimer?.cancel();
+      showUnlockButton.value = false;
+      controlsVisible.value = true;
+      startControlsTimer(isTv: isTv);
+    }
+  }
+
+  void showUnlockPrompt() {
+    if (_disposed) return;
+    _unlockButtonTimer?.cancel();
+    showUnlockButton.value = true;
+    _unlockButtonTimer = Timer(const Duration(seconds: 3), () {
+      if (!_disposed) {
+        showUnlockButton.value = false;
+      }
+    });
+  }
+
+  void unlock({required bool isTv}) {
+    if (_disposed) return;
+    setLocked(false, isTv: isTv);
+    HapticFeedback.mediumImpact();
+  }
+
+  void resetForFullscreenExit({required bool isTv}) {
+    if (_disposed) return;
+    _unlockButtonTimer?.cancel();
+    isLocked.value = false;
+    showUnlockButton.value = false;
+    controlsVisible.value = true;
+    startControlsTimer(isTv: isTv);
+  }
+
+  void dispose() {
+    _disposed = true;
+    _controlsTimer?.cancel();
+    _unlockButtonTimer?.cancel();
+    controlsVisible.dispose();
+    isLocked.dispose();
+    showUnlockButton.dispose();
+  }
+}
+
 class PlayerScreen extends ConsumerStatefulWidget {
   final String channelId;
 
@@ -105,6 +247,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
 
   final bool forceFullscreen;
   final int initialServerIndex;
+  final PlayerVideoSurfaceBuilder? videoSurfaceBuilder;
 
   const PlayerScreen({
     super.key,
@@ -114,6 +257,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.sportEvent,
     this.forceFullscreen = false,
     this.initialServerIndex = 0,
+    this.videoSurfaceBuilder,
   });
 
   @override
@@ -123,7 +267,15 @@ class PlayerScreen extends ConsumerStatefulWidget {
 class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   static const PlaybackSessionCoordinator _sessionCoordinator =
       PlaybackSessionCoordinator();
+  static const _pipChannel = MethodChannel('com.goplay/pip');
+  static const _videoSurfaceKey = ValueKey<String>('player_video_surface');
+
   late PlaybackSessionState _session;
+  late final bool _isSelfContained;
+  late final AnalyticsService _analytics;
+  late final PlayerActiveNotifier _playerActiveNotifier;
+  bool _registeredPlayerActive = false;
+  final _ViewportOverlayController _overlay = _ViewportOverlayController();
 
   String get _currentChannelId => _session.currentChannelId;
   List<Channel> get _currentChannelServers => _session.servers;
@@ -132,38 +284,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   bool get _isResolvingStream => _session.isResolving;
   bool get _resolutionFailed => _session.resolutionFailed;
 
-  bool _controlsVisible = true;
   bool _isFullViewMode = false;
-  bool _isScreenLocked = false;
-  bool _showUnlockButton = false;
-  Timer? _controlsTimer;
-  Timer? _unlockButtonTimer;
+  bool get _isFullView => widget.forceFullscreen || _isFullViewMode;
   String? _lastHistoryChannelId;
-  static const _pipChannel = MethodChannel('com.goplay/pip');
-  bool _isTvDevice = false; // Set once in first build, used to skip orientation locks
+  String? _requestedEncryptedChannelId;
+  bool _isTvDevice = false;
 
-  void _showUnlockPrompt() {
-    _unlockButtonTimer?.cancel();
-    setState(() {
-      _showUnlockButton = true;
-    });
-    _unlockButtonTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) {
-        setState(() => _showUnlockButton = false);
-      }
-    });
-  }
+  // Memoized catalog & related channel resolution (avoids O(N) re-scans per build)
+  List<Channel>? _memoCatalogSource;
+  List<Channel>? _memoDynamicSource;
+  List<Channel>? _memoResolvedSource;
+  String? _memoPlaceholderId;
+  List<Channel> _memoAllChannels = const <Channel>[];
 
-  void _unlockScreen() {
-    _unlockButtonTimer?.cancel();
-    setState(() {
-      _isScreenLocked = false;
-      _showUnlockButton = false;
-      _controlsVisible = true;
-    });
-    _startControlsTimer();
-    HapticFeedback.mediumImpact();
-  }
+  List<Channel>? _memoRelatedMergedSource;
+  List<String>? _memoRelatedEventScope;
+  String? _memoRelatedCategory;
+  List<Channel> _memoRelatedChannels = const <Channel>[];
 
   // ── TV Panel Focus Routing ──────────────────────────────────────
   // Dedicated focus scope for the channel-list side panel.
@@ -175,17 +312,79 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   // _channelPanelFocusScope.requestFocus() when D-Pad Right is pressed.
   bool _channelPanelHasFocus = false;
 
-  void _handleServerSelected(int index) {
-    if (_currentChannelServers.isEmpty || index < 0 || index >= _currentChannelServers.length) return;
-    if (index == _activeServerIndex) return;
-    final selected = _currentChannelServers[index];
-    setState(() => _session = _session.copyWith(activeServerIndex: index));
-    ref.read(analyticsServiceProvider).trackServerSwitch(
-      channelId: _currentChannelId,
-      channelName: selected.name,
-      serverIndex: index,
-      serverName: selected.name,
+  void _setPipActive(bool active) {
+    unawaited(
+      _pipChannel.invokeMethod('setPlayerActive', active).catchError((_) {}),
     );
+  }
+
+  void _setWakelock(bool enabled) {
+    unawaited(
+      (enabled ? WakelockPlus.enable() : WakelockPlus.disable())
+          .catchError((_) {}),
+    );
+  }
+
+  List<Channel> _getAllChannels(List<Channel> catalog, Channel? eventPlaceholder) {
+    if (identical(catalog, _memoCatalogSource) &&
+        identical(widget.dynamicChannels, _memoDynamicSource) &&
+        identical(_resolvedDynamicChannels, _memoResolvedSource) &&
+        eventPlaceholder?.id == _memoPlaceholderId) {
+      return _memoAllChannels;
+    }
+    _memoCatalogSource = catalog;
+    _memoDynamicSource = widget.dynamicChannels;
+    _memoResolvedSource = _resolvedDynamicChannels;
+    _memoPlaceholderId = eventPlaceholder?.id;
+    _memoAllChannels = PlaybackSessionCoordinator.mergeCatalog(
+      catalog: catalog,
+      dynamicChannels: widget.dynamicChannels,
+      resolvedDynamicChannels: _resolvedDynamicChannels,
+      eventPlaceholder: eventPlaceholder,
+    );
+    return _memoAllChannels;
+  }
+
+  List<Channel> _getRelatedChannels(List<Channel> allChannels, String? category) {
+    if (identical(allChannels, _memoRelatedMergedSource) &&
+        identical(widget.eventChannels, _memoRelatedEventScope) &&
+        category == _memoRelatedCategory) {
+      return _memoRelatedChannels;
+    }
+    _memoRelatedMergedSource = allChannels;
+    _memoRelatedEventScope = widget.eventChannels;
+    _memoRelatedCategory = category;
+    _memoRelatedChannels = PlaybackSessionCoordinator.resolveRelatedFromMerged(
+      mergedChannels: allChannels,
+      eventChannels: widget.eventChannels,
+      category: category,
+    );
+    return _memoRelatedChannels;
+  }
+
+  void _handleServerSelected(
+    int index,
+    List<Channel> effectiveServers, {
+    bool isAutoFailover = false,
+  }) {
+    if (effectiveServers.isEmpty || index < 0 || index >= effectiveServers.length) return;
+    if (index == _activeServerIndex && _currentChannelServers.isNotEmpty) return;
+    final selected = effectiveServers[index];
+    setState(() {
+      _session = _session.copyWith(
+        servers: _currentChannelServers.isEmpty ? effectiveServers : null,
+        activeServerIndex: index,
+      );
+    });
+    // Automatic failover already logs `auto_failover: true` from PlaybackEngine.
+    if (!isAutoFailover) {
+      _analytics.trackServerSwitch(
+        channelId: _currentChannelId,
+        channelName: selected.name,
+        serverIndex: index,
+        serverName: selected.name,
+      );
+    }
   }
 
   Future<void> _selectChannel(String id, List<Channel> allChannels) async {
@@ -202,9 +401,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
     final next = await _sessionCoordinator.selectChannel(_session, id, allChannels);
     if (!mounted) return;
+    _requestedEncryptedChannelId = null;
     setState(() => _session = next);
     if (!next.resolutionFailed) {
-      _startControlsTimer();
+      _overlay.startControlsTimer(isTv: _isTvDevice);
     }
   }
 
@@ -255,7 +455,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     if (!mounted) return;
     setState(() => _session = next);
     if (!next.resolutionFailed) {
-      _startControlsTimer();
+      _overlay.startControlsTimer(isTv: _isTvDevice);
       _startEventStreamsRefreshTimer(event);
     }
   }
@@ -264,6 +464,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   void _startEventStreamsRefreshTimer(SportEvent event) {
     _eventStreamsRefreshTimer?.cancel();
+    // Skip periodic polling when the event carries inline streams with no remote refresh path.
+    final linksPath = event.links;
+    if (linksPath == null || linksPath.isEmpty || linksPath.startsWith('inline://')) {
+      return;
+    }
     _eventStreamsRefreshTimer = Timer.periodic(
       const Duration(seconds: 20),
       (_) => _refreshSportEventStreams(event),
@@ -281,98 +486,85 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   @override
   void initState() {
     super.initState();
-    _session = _sessionCoordinator.createInitialState(
-      PlaybackLaunchArgs(
-        channelId: widget.channelId,
-        eventChannels: widget.eventChannels,
-        dynamicChannels: widget.dynamicChannels,
-        sportEvent: widget.sportEvent,
-        forceFullscreen: widget.forceFullscreen,
-        initialServerIndex: widget.initialServerIndex,
-      ),
+    final launchArgs = PlaybackLaunchArgs(
+      channelId: widget.channelId,
+      eventChannels: widget.eventChannels,
+      dynamicChannels: widget.dynamicChannels,
+      sportEvent: widget.sportEvent,
+      forceFullscreen: widget.forceFullscreen,
+      initialServerIndex: widget.initialServerIndex,
     );
+    _isSelfContained = PlaybackSessionCoordinator.isSelfContained(launchArgs);
+    _session = _sessionCoordinator.createInitialState(launchArgs);
+
+    // Resolve cached TV mode and analytics synchronously in initState so
+    // non-TV Full View launches lock orientation immediately and dispose()
+    // never touches `ref` after unmount.
+    _isTvDevice = ref.read(isTvModeProvider);
+    _analytics = ref.read(analyticsServiceProvider);
+    _playerActiveNotifier = ref.read(isPlayerActiveProvider.notifier);
+    Future.microtask(() {
+      if (mounted && !_registeredPlayerActive) {
+        _registeredPlayerActive = true;
+        _playerActiveNotifier.enterPlayer();
+      }
+    });
+
     if (_session.isResolving && widget.sportEvent != null) {
       _resolveSportEvent(widget.sportEvent!);
     } else if (widget.sportEvent != null) {
       _startEventStreamsRefreshTimer(widget.sportEvent!);
     }
-    _startControlsTimer();
+    _overlay.startControlsTimer(isTv: _isTvDevice);
 
     // Keep screen awake while player is active
-    WakelockPlus.enable();
+    _setWakelock(true);
 
     if (widget.forceFullscreen) {
       _isFullViewMode = true;
-      // Orientation lock deferred to first build() where we can detect TV
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _applyFullscreenOrientation();
-      });
+      _applyFullscreenOrientation();
     }
 
     // Only enable PiP on app minimize when in Full View mode
-    _pipChannel.invokeMethod('setPlayerActive', widget.forceFullscreen);
+    _setPipActive(widget.forceFullscreen);
     _pipChannel.setMethodCallHandler((call) async {
       if (call.method == 'onPiPModeChanged') {
         final isInPiP = call.arguments as bool? ?? false;
         if (isInPiP) {
-          setState(() {
-            _controlsVisible = false;
-          });
+          _overlay.hideControls();
         }
       }
     });
   }
 
-  void _startControlsTimer() {
-    _controlsTimer?.cancel();
-    // Use a longer hide delay on TV — remote navigation is slower than touch
-    final delay = _isTvDevice ? const Duration(seconds: 8) : const Duration(seconds: 4);
-    _controlsTimer = Timer(delay, () {
-      if (mounted) setState(() => _controlsVisible = false);
-    });
-  }
+  void _onPlayerTap() => _overlay.onTap(isTv: _isTvDevice);
 
-  void _onPlayerTap() {
-    if (_isScreenLocked) {
-      _showUnlockPrompt();
-      return;
-    }
-    final next = !_controlsVisible;
-    setState(() => _controlsVisible = next);
-    if (next) {
-      _startControlsTimer();
-    } else {
-      _controlsTimer?.cancel();
-    }
-  }
-
-  void _onPlayerInteract() {
-    if (_controlsVisible) {
-      _startControlsTimer();
-    }
-  }
+  void _onPlayerInteract() => _overlay.onInteract(isTv: _isTvDevice);
 
   void _toggleFullscreen() {
+    // Strict Full View sessions (Live Events & IPTV Playlists) never collapse
+    // into portrait Catalog panels; Back pops the route directly.
+    if (widget.forceFullscreen) return;
+
+    final nextFullView = !_isFullViewMode;
     setState(() {
-      _isFullViewMode = !_isFullViewMode;
-      _controlsVisible = true;
-      if (!_isFullViewMode) {
-        _isScreenLocked = false;
-        _showUnlockButton = false;
-        _unlockButtonTimer?.cancel();
+      _isFullViewMode = nextFullView;
+      if (nextFullView) {
+        _channelPanelHasFocus = false;
       }
     });
 
-    // Toggle PiP mode on minimize — only active in Full View mode
-    _pipChannel.invokeMethod('setPlayerActive', _isFullViewMode);
-
-    if (_isFullViewMode) {
+    if (nextFullView) {
+      _overlay.showControls(isTv: _isTvDevice);
       _applyFullscreenOrientation();
     } else {
+      _overlay.resetForFullscreenExit(isTv: _isTvDevice);
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       _safeSetOrientation(DeviceOrientation.values);
     }
-    _startControlsTimer();
+
+    // Toggle PiP mode on minimize — only active in Full View mode
+    _setPipActive(nextFullView);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -381,7 +573,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     });
   }
 
-  /// Apply fullscreen orientation lock — skipped on TV devices (always landscape)
+  /// Apply Full View orientation lock — skipped on TV devices (always landscape)
   void _applyFullscreenOrientation() {
     if (!_isTvDevice) {
       _safeSetOrientation([
@@ -404,21 +596,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   void dispose() {
-    _controlsTimer?.cancel();
-    _unlockButtonTimer?.cancel();
+    if (_registeredPlayerActive) {
+      _registeredPlayerActive = false;
+      Future.microtask(_playerActiveNotifier.exitPlayer);
+    }
+    _overlay.dispose();
     _eventStreamsRefreshTimer?.cancel();
     _channelPanelFocusScope.dispose();
     _playPauseFocusNode.dispose();
-    _pipChannel.invokeMethod('setPlayerActive', false);
+    _setPipActive(false);
     _pipChannel.setMethodCallHandler(null);
     // Allow screen to sleep again when leaving the player
-    WakelockPlus.disable();
+    _setWakelock(false);
     _safeSetOrientation(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    
-    // Stop tracking active channel
-    ref.read(analyticsServiceProvider).stopWatching();
-    
+
+    // Stop tracking active channel (cached ref — safe after unmount)
+    _analytics.stopWatching();
+
     super.dispose();
   }
 
@@ -449,8 +644,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   /// Screen-level key handler.
   ///
   /// Handles:
-  ///  - F key          → toggle full-view mode
-  ///  - Escape / Back  → exit full-view or pop
+  ///  - F key          → toggle Full View (when allowed)
+  ///  - Escape / Back  → unlock prompt if locked, exit Full View if non-forced, else pop
   ///
   /// All other keys bubble to the inner ChannelVideoPlayerNative FocusNode.
   KeyEventResult _handlePlayerKeyEvent(FocusNode node, KeyEvent event) {
@@ -461,17 +656,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final lKey = event.logicalKey;
     final pKey = event.physicalKey;
 
-    // F key → toggle full-view mode
+    // F key → toggle Full View mode
     if (lKey == LogicalKeyboardKey.keyF ||
         pKey == PhysicalKeyboardKey.keyF) {
-      _toggleFullscreen();
-      return KeyEventResult.handled;
+      if (!widget.forceFullscreen) {
+        _toggleFullscreen();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
     }
 
-    // Escape / Back → exit full-view first, then pop
+    // Escape / Back → honor screen lock, else exit non-forced Full View, else pop
     if (lKey == LogicalKeyboardKey.goBack ||
         lKey == LogicalKeyboardKey.escape) {
-      if (_isFullViewMode) {
+      if (_overlay.isLocked.value) {
+        _overlay.showUnlockPrompt();
+        return KeyEventResult.handled;
+      }
+      if (!widget.forceFullscreen && _isFullViewMode) {
         _toggleFullscreen();
         return KeyEventResult.handled;
       }
@@ -481,17 +683,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     // Never intercept media/channel/directional keys here when hidden if the
     // channel panel isn't focused — ChannelVideoPlayerNative handles CH+/CH-,
     // media keys, VOD seek, and D-Pad Up/Down zapping cleanly.
-    if (!_controlsVisible && !_channelPanelHasFocus) {
+    if (!_overlay.controlsVisible.value && !_channelPanelHasFocus) {
       if (lKey == LogicalKeyboardKey.select ||
           lKey == LogicalKeyboardKey.enter ||
           lKey == LogicalKeyboardKey.space ||
           lKey == LogicalKeyboardKey.gameButtonA ||
           lKey == LogicalKeyboardKey.accept ||
           lKey == LogicalKeyboardKey.numpadEnter) {
-        setState(() {
-          _controlsVisible = true;
-        });
-        _startControlsTimer();
+        _overlay.showControls(isTv: _isTvDevice);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
             _playPauseFocusNode.requestFocus();
@@ -508,12 +707,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   /// and the user wants to shift focus to the channel list panel.
   void _focusChannelPanel() {
     if (!_channelPanelHasFocus) {
-      // Make controls visible so the panel is visible
+      _overlay.showControls(isTv: _isTvDevice, autoHide: false);
       setState(() {
-        _controlsVisible = true;
         _channelPanelHasFocus = true;
       });
-      _controlsTimer?.cancel();
       // Request focus on the side-panel scope
       _channelPanelFocusScope.requestFocus();
     }
@@ -525,44 +722,411 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       setState(() {
         _channelPanelHasFocus = false;
       });
-      _startControlsTimer();
+      _overlay.startControlsTimer(isTv: _isTvDevice);
     }
+  }
+
+  Widget _buildViewportBody({
+    required BuildContext context,
+    required ColorScheme cs,
+    required List<Channel> catalogChannels,
+    required List<Category>? categories,
+    required Size size,
+    required EdgeInsets padding,
+    required bool isTv,
+    required bool isWide,
+    required bool isFullView,
+    required double responsivePlayerHeight,
+  }) {
+    final eventPlaceholder = widget.sportEvent != null &&
+            !_resolvedDynamicChannels.any((c) => c.id == _currentChannelId)
+        ? Channel(
+            id: _currentChannelId,
+            name: '${widget.sportEvent!.homeTeam.name} vs ${widget.sportEvent!.awayTeam.name}',
+            category: widget.sportEvent!.sport.isNotEmpty ? widget.sportEvent!.sport : 'Live Sports',
+            streamUrl: '',
+            logo: widget.sportEvent!.banner,
+            headers: const {},
+          )
+        : null;
+
+    final allChannels = _getAllChannels(catalogChannels, eventPlaceholder);
+
+    final channel = allChannels.cast<Channel?>().firstWhere(
+      (c) => c?.id == _currentChannelId,
+      orElse: () => null,
+    );
+
+    if (channel == null ||
+        (_resolutionFailed &&
+            channel.streamUrl.isEmpty &&
+            _currentChannelServers.isEmpty)) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.live_tv_rounded, size: 48, color: GoPlayTheme.onSurfaceVariant),
+            const SizedBox(height: 12),
+            Text(
+              widget.sportEvent != null
+                  ? 'Live feed is not currently active.\nKickoff might not have started yet.'
+                  : 'Channel not found',
+              textAlign: TextAlign.center,
+              style: GoPlayType.body.copyWith(color: GoPlayTheme.darkOnSurface),
+            ),
+            if (widget.sportEvent != null) ...[
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: cs.primary,
+                  foregroundColor: cs.onPrimary,
+                ),
+                onPressed: () {
+                  setState(() {
+                    _session = _session.copyWith(
+                      resolutionFailed: false,
+                      isResolving: true,
+                    );
+                  });
+                  _resolveSportEvent(widget.sportEvent!);
+                },
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Retry Connection'),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    // Derive playable Stream Servers cleanly without mutating _session inside build().
+    final effectiveServers = _currentChannelServers.isNotEmpty
+        ? _currentChannelServers
+        : PlaybackSessionCoordinator.expandPlayableServers(channel);
+
+    // Auto-resolve encrypted stream asynchronously without mutating _session inside build().
+    if (PlaybackSessionCoordinator.isEncryptedManifestUrl(channel.streamUrl) &&
+        effectiveServers.isEmpty &&
+        !_isResolvingStream &&
+        _requestedEncryptedChannelId != channel.id) {
+      _requestedEncryptedChannelId = channel.id;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _currentChannelId == channel.id) {
+          _selectChannel(channel.id, allChannels);
+        }
+      });
+    }
+
+    final safeServerIndex = effectiveServers.isNotEmpty
+        ? _activeServerIndex.clamp(0, effectiveServers.length - 1)
+        : 0;
+    final currentPlayChannel = effectiveServers.isNotEmpty
+        ? effectiveServers[safeServerIndex]
+        : _session.activePlayableChannel(channel);
+
+    _addToHistory(channel);
+
+    // Memoized adjacent channels — computed once per session/catalog change, never per tap.
+    final relatedChannels = _getRelatedChannels(allChannels, channel.category);
+
+    final currentIndex = relatedChannels.indexWhere((c) => c.id == channel.id);
+    final prevChannel = (currentIndex > 0) ? relatedChannels[currentIndex - 1] : null;
+    final nextChannel = (currentIndex != -1 && currentIndex < relatedChannels.length - 1)
+        ? relatedChannels[currentIndex + 1]
+        : null;
+
+    final onPrev = prevChannel != null
+        ? () => _selectChannel(prevChannel.id, allChannels)
+        : null;
+    final onNext = nextChannel != null
+        ? () => _selectChannel(nextChannel.id, allChannels)
+        : null;
+
+    final sidePanelWidth = math.min(
+      size.width > 1100 ? 380.0 : 320.0,
+      size.width * 0.42,
+    );
+
+    // Build top bar lazily inside _PlayerViewportSlot only when controls are visible.
+    final bool showTopBar = isFullView || isWide;
+    Widget buildTopBar(BuildContext context) {
+      return _FullscreenTopBar(
+        relatedChannels: relatedChannels,
+        currentChannelId: channel.id,
+        isFullscreen: isFullView,
+        onBackPressed: (!isFullView || widget.forceFullscreen)
+            ? () => Navigator.of(context).pop()
+            : _toggleFullscreen,
+        onChannelSelected: (id) => _selectChannel(id, allChannels),
+        onFocusDown: () => _playPauseFocusNode.requestFocus(),
+        onInteract: _onPlayerInteract,
+      );
+    }
+
+    // Compute section title ONLY when the portrait/side Catalog panel is mounted.
+    String sectionTitle = 'SWITCH CHANNEL';
+    if (!isFullView &&
+        widget.sportEvent == null &&
+        channel.category != null &&
+        channel.category!.trim().isNotEmpty) {
+      final catTrimmed = channel.category!.trim();
+      final matchedCategory = categories?.cast<Category?>().firstWhere(
+            (c) =>
+                c != null &&
+                (c.id.toLowerCase() == catTrimmed.toLowerCase() ||
+                    c.name.toLowerCase() == catTrimmed.toLowerCase()),
+            orElse: () => null,
+          );
+      final rawName = (matchedCategory?.name.trim().isNotEmpty == true)
+          ? matchedCategory!.name.trim()
+          : catTrimmed;
+      final upper = rawName.toUpperCase();
+      sectionTitle = upper.endsWith(' CHANNELS') ? upper : '$upper CHANNELS';
+    }
+
+    // INVARIANT TREE ACROSS PORTRAIT, WIDESCREEN SPLIT, AND FULL VIEW:
+    // One FocusTraversalGroup + one Stack + pinned Positioned slot at index 0.
+    // Toggling Full View or rotating only updates the Positioned rect — the
+    // native AndroidView / ExoPlayer element never detaches or recreates.
+    return FocusTraversalGroup(
+      policy: ReadingOrderTraversalPolicy(),
+      child: Stack(
+        children: [
+          // 1. Pinned Video Viewport — ALWAYS index 0 with stable key
+          Positioned(
+            key: const ValueKey<String>('player_video_positioned'),
+            top: isFullView ? 0 : (isWide ? 0 : padding.top),
+            left: 0,
+            right: isFullView ? 0 : (isWide ? sidePanelWidth : 0),
+            bottom: (isFullView || isWide) ? 0 : null,
+            height: (isFullView || isWide) ? null : responsivePlayerHeight,
+            child: _PlayerViewportSlot(
+              key: const ValueKey<String>('player_viewport_slot'),
+              surfaceKey: _videoSurfaceKey,
+              videoSurfaceBuilder: widget.videoSurfaceBuilder ?? ChannelVideoPlayer.create,
+              overlay: _overlay,
+              channel: currentPlayChannel,
+              servers: effectiveServers.length > 1 ? effectiveServers : null,
+              activeServerIndex: safeServerIndex,
+              onServerSelected: (idx) => _handleServerSelected(idx, effectiveServers),
+              onServerFailover: (idx) => _handleServerSelected(
+                idx,
+                effectiveServers,
+                isAutoFailover: true,
+              ),
+              isFullscreen: isFullView,
+              onTap: _onPlayerTap,
+              onFullscreenToggle: widget.forceFullscreen ? null : _toggleFullscreen,
+              showBackButton: !isFullView && !isWide,
+              topBarBuilder: showTopBar ? buildTopBar : null,
+              onPreviousChannel: onPrev,
+              onNextChannel: onNext,
+              onInteract: _onPlayerInteract,
+              onFocusChannelPanel: (!isFullView && isWide && isTv) ? _focusChannelPanel : null,
+              isTvDevice: isTv,
+              playPauseFocusNode: _playPauseFocusNode,
+              onUnlock: () => _overlay.unlock(isTv: _isTvDevice),
+              onLockChanged: (locked) => _overlay.setLocked(locked, isTv: _isTvDevice),
+              onRefreshChannel: _refreshFailedIptvChannel,
+            ),
+          ),
+
+          // 2. Portrait / Side Catalog Panel — completely UNMOUNTED in Full View
+          if (!isFullView)
+            Positioned(
+              key: const ValueKey<String>('player_catalog_panel'),
+              top: isWide ? 0 : (padding.top + responsivePlayerHeight),
+              left: isWide ? (size.width - sidePanelWidth) : 0,
+              right: 0,
+              bottom: 0,
+              child: isWide
+                  ? FocusScope(
+                      node: _channelPanelFocusScope,
+                      onFocusChange: (hasFocus) {
+                        if (!hasFocus && _channelPanelHasFocus) {
+                          _focusPlayer();
+                        }
+                      },
+                      child: Focus(
+                        canRequestFocus: false,
+                        onKeyEvent: (node, event) {
+                          if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+                              event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                            FocusScope.of(context).previousFocus();
+                            _focusPlayer();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          decoration: _channelPanelHasFocus
+                              ? BoxDecoration(
+                                  color: cs.surfaceContainerLow,
+                                  border: Border(
+                                    left: BorderSide(color: cs.primary, width: 1.5),
+                                  ),
+                                )
+                              : BoxDecoration(
+                                  color: cs.surface,
+                                  border: Border(
+                                    left: BorderSide(
+                                      color: cs.outline.withValues(alpha: 0.2),
+                                      width: 0.8,
+                                    ),
+                                  ),
+                                ),
+                          child: SafeArea(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (effectiveServers.length > 1)
+                                  _ServerBadgesRow(
+                                    servers: effectiveServers,
+                                    activeServerIndex: safeServerIndex,
+                                    onServerSelected: (idx) =>
+                                        _handleServerSelected(idx, effectiveServers),
+                                  ),
+                                _SectionLabel(text: sectionTitle),
+                                Expanded(
+                                  child: _RelatedChannelsList(
+                                    relatedChannels: relatedChannels,
+                                    currentChannelId: channel.id,
+                                    isScrollable: true,
+                                    onChannelSelected: (id) async {
+                                      await _selectChannel(id, allChannels);
+                                      if (isTv) _focusPlayer();
+                                    },
+                                    panelHasFocus: _channelPanelHasFocus && isTv,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : SafeArea(
+                      top: false,
+                      bottom: true,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (effectiveServers.length > 1)
+                            _ServerBadgesRow(
+                              servers: effectiveServers,
+                              activeServerIndex: safeServerIndex,
+                              onServerSelected: (idx) =>
+                                  _handleServerSelected(idx, effectiveServers),
+                            ),
+                          _SectionLabel(text: sectionTitle),
+                          Expanded(
+                            child: _RelatedChannelsList(
+                              relatedChannels: relatedChannels,
+                              currentChannelId: channel.id,
+                              isScrollable: true,
+                              onChannelSelected: (id) =>
+                                  _selectChannel(id, allChannels),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+            ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final channelsAsync = ref.watch(channelsProvider);
-    final categoriesAsync = ref.watch(categoriesProvider);
-    final mq = MediaQuery.of(context);
+    final size = MediaQuery.sizeOf(context);
+    final padding = MediaQuery.paddingOf(context);
+
     // TV detection via TvScope (native detection + user override + directional mode)
     final isTv = TvScope.isTvOf(context);
-    // Cache TV detection for orientation logic (only set once)
     if (!_isTvDevice && isTv) _isTvDevice = true;
-    final isLandscape = mq.orientation == Orientation.landscape || mq.size.width > mq.size.height;
-    final isWide = isTv || isLandscape || mq.size.width >= 600;
-    final isFullscreen = _isFullViewMode || widget.forceFullscreen;
-    final maxPlayerH = mq.size.height * 0.45;
-    final responsivePlayerHeight = (mq.size.width * 9 / 16).clamp(maxPlayerH < 180.0 ? maxPlayerH : 180.0, maxPlayerH);
 
-    return PopScope(
-      // Allow pop only when not in full-view and not screen-locked
-      canPop: !_isFullViewMode && !_isScreenLocked,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_isScreenLocked) {
-          _showUnlockPrompt();
-          return;
-        }
-        // canPop==false means we're in full-view mode — collapse it
-        _toggleFullscreen();
+    final isLandscape = size.width > size.height;
+    final isWide = isTv || isLandscape || size.width >= 600;
+    final isFullView = _isFullView;
+    final maxPlayerH = size.height * 0.45;
+    final responsivePlayerHeight = (size.width * 9 / 16)
+        .clamp(maxPlayerH < 180.0 ? maxPlayerH : 180.0, maxPlayerH);
+
+    // Self-contained Playback Sessions (inline/encrypted Live Events and IPTV
+    // Playlists) never subscribe to global Catalog providers.
+    final AsyncValue<List<Channel>>? channelsAsync =
+        _isSelfContained ? null : ref.watch(channelsProvider);
+    final List<Category>? categories = (_isSelfContained || isFullView)
+        ? null
+        : ref.watch(categoriesProvider).asData?.value;
+
+    final Widget bodyContent = channelsAsync == null
+        ? _buildViewportBody(
+            context: context,
+            cs: cs,
+            catalogChannels: const <Channel>[],
+            categories: null,
+            size: size,
+            padding: padding,
+            isTv: isTv,
+            isWide: isWide,
+            isFullView: isFullView,
+            responsivePlayerHeight: responsivePlayerHeight,
+          )
+        : channelsAsync.when(
+            data: (channels) => _buildViewportBody(
+              context: context,
+              cs: cs,
+              catalogChannels: channels,
+              categories: categories,
+              size: size,
+              padding: padding,
+              isTv: isTv,
+              isWide: isWide,
+              isFullView: isFullView,
+              responsivePlayerHeight: responsivePlayerHeight,
+            ),
+            loading: () => Center(
+              child: CircularProgressIndicator(
+                color: cs.primary,
+                strokeWidth: 2,
+              ),
+            ),
+            error: (e, s) => Center(
+              child: Text(
+                'Error: $e',
+                style: GoPlayType.body.copyWith(color: GoPlayTheme.error),
+              ),
+            ),
+          );
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: _overlay.isLocked,
+      builder: (context, isLocked, child) {
+        return PopScope(
+          // Strict Full View pops directly unless screen-locked.
+          // Non-forced Full View collapses back to portrait/split first.
+          canPop: !isLocked && (widget.forceFullscreen || !_isFullViewMode),
+          onPopInvokedWithResult: (didPop, result) {
+            if (didPop) return;
+            if (isLocked) {
+              _overlay.showUnlockPrompt();
+              return;
+            }
+            _toggleFullscreen();
+          },
+          child: child!,
+        );
       },
       child: Focus(
         canRequestFocus: false,
         onKeyEvent: _handlePlayerKeyEvent,
         child: Scaffold(
-          backgroundColor: cs.surface,
-                  bottomNavigationBar: (!isWide && !isFullscreen)
+          backgroundColor: isFullView ? Colors.black : cs.surface,
+          bottomNavigationBar: (!isWide && !isFullView)
               ? MainBottomNavBar(
                   currentIndex: 2,
                   onDestinationTap: (dest) => navigateToDestination(context, ref, dest),
@@ -576,448 +1140,62 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 )
               : null,
           body: DecoratedBox(
-            decoration: BoxDecoration(color: cs.surface),
-          child: channelsAsync.when(
-            data: (channels) {
-              final eventPlaceholder = widget.sportEvent != null &&
-                      !_resolvedDynamicChannels.any((c) => c.id == _currentChannelId)
-                  ? Channel(
-                      id: _currentChannelId,
-                      name: '${widget.sportEvent!.homeTeam.name} vs ${widget.sportEvent!.awayTeam.name}',
-                      category: widget.sportEvent!.sport.isNotEmpty ? widget.sportEvent!.sport : 'Live Sports',
-                      streamUrl: '',
-                      logo: widget.sportEvent!.banner,
-                      headers: const {},
-                    )
-                  : null;
-
-              final allChannels = PlaybackSessionCoordinator.mergeCatalog(
-                catalog: channels,
-                dynamicChannels: widget.dynamicChannels,
-                resolvedDynamicChannels: _resolvedDynamicChannels,
-                eventPlaceholder: eventPlaceholder,
-              );
-
-
-              final channel = allChannels.cast<Channel?>().firstWhere(
-                (c) => c?.id == _currentChannelId,
-                orElse: () => null,
-              );
-
-              if (channel == null ||
-                  (_resolutionFailed &&
-                      channel.streamUrl.isEmpty &&
-                      _currentChannelServers.isEmpty)) {
-                return Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.live_tv_rounded, size: 48, color: GoPlayTheme.onSurfaceVariant),
-                      const SizedBox(height: 12),
-                      Text(
-                        widget.sportEvent != null
-                            ? 'Live feed is not currently active.\nKickoff might not have started yet.'
-                            : 'Channel not found',
-                        textAlign: TextAlign.center,
-                        style: GoPlayType.body.copyWith(color: GoPlayTheme.darkOnSurface),
-                      ),
-                      if (widget.sportEvent != null) ...[
-                        const SizedBox(height: 16),
-                        ElevatedButton.icon(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: cs.primary,
-                            foregroundColor: cs.onPrimary,
-                          ),
-                          onPressed: () {
-                            setState(() {
-                              _session = _session.copyWith(
-                                resolutionFailed: false,
-                                isResolving: true,
-                              );
-                            });
-                            _resolveSportEvent(widget.sportEvent!);
-                          },
-                          icon: const Icon(Icons.refresh_rounded, size: 18),
-                          label: const Text('Retry Connection'),
-                        ),
-                      ],
-                    ],
-                  ),
-                );
-              }
-
-              // Populate from native Supabase streamServers if present
-              if (_currentChannelServers.isEmpty) {
-                final servers = PlaybackSessionCoordinator.expandPlayableServers(channel);
-                if (servers.isNotEmpty) {
-                  _session = _session.copyWith(servers: servers);
-                }
-              }
-
-              // Auto-resolve encrypted stream in the background without blocking pure native player mount
-              if (PlaybackSessionCoordinator.isEncryptedManifestUrl(channel.streamUrl) &&
-                  _currentChannelServers.isEmpty &&
-                  !_isResolvingStream) {
-                _session = _session.copyWith(isResolving: true);
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted) _selectChannel(channel.id, allChannels);
-                });
-              }
-
-              final currentPlayChannel = _session.activePlayableChannel(channel);
-
-              _addToHistory(channel);
-
-              // Find related channels to enable prev/next buttons
-              final relatedChannels = PlaybackSessionCoordinator.resolveRelatedChannels(
-                catalog: channels,
-                eventChannels: widget.eventChannels,
-                dynamicChannels: widget.dynamicChannels,
-                resolvedDynamicChannels: _resolvedDynamicChannels,
-                category: channel.category,
-              );
-
-              final currentIndex = relatedChannels.indexWhere(
-                (c) => c.id == channel.id,
-              );
-              final prevChannel = (currentIndex > 0)
-                  ? relatedChannels[currentIndex - 1]
-                  : null;
-              final nextChannel =
-                  (currentIndex != -1 &&
-                      currentIndex < relatedChannels.length - 1)
-                  ? relatedChannels[currentIndex + 1]
-                  : null;
-
-              final onPrev = prevChannel != null
-                  ? () => _selectChannel(prevChannel.id, allChannels)
-                  : null;
-
-              final onNext = nextChannel != null
-                  ? () => _selectChannel(nextChannel.id, allChannels)
-                  : null;
-
-              // Compute dynamic section title for related channels panel
-              String sectionTitle = 'SWITCH CHANNEL';
-              if (widget.sportEvent == null &&
-                  channel.category != null &&
-                  channel.category!.trim().isNotEmpty) {
-                final catTrimmed = channel.category!.trim();
-                final categories = categoriesAsync.asData?.value;
-                final matchedCategory = categories?.cast<Category?>().firstWhere(
-                      (c) =>
-                          c != null &&
-                          (c.id.toLowerCase() == catTrimmed.toLowerCase() ||
-                              c.name.toLowerCase() == catTrimmed.toLowerCase()),
-                      orElse: () => null,
-                    );
-                final rawName = (matchedCategory?.name.trim().isNotEmpty == true)
-                    ? matchedCategory!.name.trim()
-                    : catTrimmed;
-                final upper = rawName.toUpperCase();
-                sectionTitle = upper.endsWith(' CHANNELS') ? upper : '$upper CHANNELS';
-              }
-
-              // WIDESCREEN / TV RESPONSIVE SPLIT LAYOUT (NON-FULLSCREEN)
-              if (isWide && !isFullscreen) {
-                return Row(
-                  children: [
-                    // ── Player panel ──────────────────────────────
-                    Expanded(
-                      flex: 7,
-                      child: _PlayerContainer(
-                        channel: currentPlayChannel,
-                        servers: _currentChannelServers.length > 1 ? _currentChannelServers : null,
-                        activeServerIndex: _activeServerIndex,
-                        onServerSelected: _handleServerSelected,
-                        isFullscreen: false,
-                        controlsVisible: _controlsVisible,
-                        onTap: _onPlayerTap,
-                        onFullscreenToggle: _toggleFullscreen,
-                        showBackButton: true,
-                        isLocked: _isScreenLocked,
-                        showUnlockButton: _showUnlockButton,
-                        onUnlock: _unlockScreen,
-                        onLockChanged: (locked) => setState(() => _isScreenLocked = locked),
-                        onRefreshChannel: _refreshFailedIptvChannel,
-                        topBar: _FullscreenTopBar(
-                          category: channel.category ?? '',
-                          currentChannelId: channel.id,
-                          isFullscreen: false,
-                          onBackPressed: () => Navigator.of(context).pop(),
-                          onChannelSelected: (id) => _selectChannel(id, allChannels),
-                          eventChannels: widget.eventChannels,
-                          dynamicChannels: widget.dynamicChannels,
-                          onFocusDown: () {
-                            _playPauseFocusNode.requestFocus();
-                          },
-                          onInteract: _onPlayerInteract,
-                        ),
-                        onPreviousChannel: onPrev,
-                        onNextChannel: onNext,
-                        onInteract: _onPlayerInteract,
-                        // TV: D-Pad Right from player → shift focus to channel panel
-                        onFocusChannelPanel: isTv ? _focusChannelPanel : null,
-                        isTvDevice: isTv,
-                        playPauseFocusNode: _playPauseFocusNode,
-                      ),
-                    ),
-                    const VerticalDivider(
-                      width: 0.8,
-                      thickness: 0.8,
-                      color: Color(0x14FFFFFF),
-                    ),
-
-                    // ── Channel list side panel ────────────────────
-                    // Wrapped in a FocusScope so we can route focus in/out cleanly.
-                    FocusScope(
-                      node: _channelPanelFocusScope,
-                      onFocusChange: (hasFocus) {
-                        // When the panel LOSES focus back to the player area
-                        if (!hasFocus && _channelPanelHasFocus) {
-                          _focusPlayer();
-                        }
-                      },
-                      child: Focus(
-                        canRequestFocus: false,
-                        onKeyEvent: (node, event) {
-                          // D-Pad Left from channel list → return focus to player
-                          if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
-                              event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-                            // Move focus back to player — find nearest sibling
-                            FocusScope.of(context).previousFocus();
-                            _focusPlayer();
-                            return KeyEventResult.handled;
-                          }
-                          return KeyEventResult.ignored;
-                        },
-                        child: SizedBox(
-                          width: mq.size.width > 1100 ? 380 : 320,
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
-                            decoration: _channelPanelHasFocus
-                                ? BoxDecoration(
-                                    color: cs.surfaceContainerLow,
-                                    border: Border(
-                                      left: BorderSide(color: cs.primary, width: 1.5),
-                                    ),
-                                  )
-                                : BoxDecoration(
-                                    color: cs.surface,
-                                    border: Border(
-                                      left: BorderSide(color: cs.outline.withValues(alpha: 0.2), width: 0.8),
-                                    ),
-                                  ),
-                            child: SafeArea(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  if (_currentChannelServers.length > 1)
-                                    _ServerBadgesRow(
-                                      servers: _currentChannelServers,
-                                      activeServerIndex: _activeServerIndex,
-                                      onServerSelected: _handleServerSelected,
-                                    ),
-                                  _SectionLabel(text: sectionTitle),
-                                  Expanded(
-                                    child: _RelatedChannelsList(
-                                      category: channel.category ?? '',
-                                      currentChannelId: channel.id,
-                                      isScrollable: true,
-                                      onChannelSelected: (id) async {
-                                        await _selectChannel(id, allChannels);
-                                        // Return focus to player after switching channel
-                                        if (isTv) _focusPlayer();
-                                      },
-                                      eventChannels: widget.eventChannels,
-                                      dynamicChannels: [
-                                        if (widget.dynamicChannels != null) ...widget.dynamicChannels!,
-                                        ..._resolvedDynamicChannels,
-                                      ],
-                                      panelHasFocus: _channelPanelHasFocus && isTv,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              }
-
-              // PORTRAIT / MOBILE LAYOUT (also handles fullscreen)
-              // Both children always exist in the Stack to preserve
-              // widget identity and prevent AndroidView recreation.
-              return Stack(
-                children: [
-                  // 1. Channel list — always present, hidden via Offstage
-                  Positioned.fill(
-                    child: Offstage(
-                      offstage: isFullscreen,
-                      child: Column(
-                        children: [
-                          SizedBox(
-                            height: mq.padding.top + responsivePlayerHeight,
-                          ), // Placeholder for the player
-                          Expanded(
-                            child: SafeArea(
-                              top: false,
-                              bottom: true,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  if (_currentChannelServers.length > 1)
-                                    _ServerBadgesRow(
-                                      servers: _currentChannelServers,
-                                      activeServerIndex: _activeServerIndex,
-                                      onServerSelected: _handleServerSelected,
-                                    ),
-                                  _SectionLabel(text: sectionTitle),
-                                  Expanded(
-                                    child: _RelatedChannelsList(
-                                      category: channel.category ?? '',
-                                      currentChannelId: channel.id,
-                                      isScrollable: true,
-                                      onChannelSelected: (id) =>
-                                          _selectChannel(id, allChannels),
-                                      eventChannels: widget.eventChannels,
-                                      dynamicChannels: [
-                                        if (widget.dynamicChannels != null) ...widget.dynamicChannels!,
-                                        ..._resolvedDynamicChannels,
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  // 2. The Video Player — same tree position, same constraint type
-                  Positioned(
-                    top: isFullscreen ? 0 : mq.padding.top,
-                    left: 0,
-                    right: 0,
-                    height: isFullscreen ? mq.size.height : responsivePlayerHeight,
-                    child: _PlayerContainer(
-                      channel: currentPlayChannel,
-                      servers: _currentChannelServers.length > 1 ? _currentChannelServers : null,
-                      activeServerIndex: _activeServerIndex,
-                      onServerSelected: _handleServerSelected,
-                      isFullscreen: isFullscreen,
-                      controlsVisible: _controlsVisible,
-                      onTap: _onPlayerTap,
-                      onFullscreenToggle: _toggleFullscreen,
-                      showBackButton: !isFullscreen,
-                      onPreviousChannel: onPrev,
-                      onNextChannel: onNext,
-                      onInteract: _onPlayerInteract,
-                      isLocked: _isScreenLocked,
-                      showUnlockButton: _showUnlockButton,
-                      onUnlock: _unlockScreen,
-                      onLockChanged: (locked) => setState(() => _isScreenLocked = locked),
-                      onRefreshChannel: _refreshFailedIptvChannel,
-                      height: responsivePlayerHeight,
-                      topBar: isFullscreen
-                          ? _FullscreenTopBar(
-                              category: channel.category ?? '',
-                              currentChannelId: channel.id,
-                              isFullscreen: true,
-                              onBackPressed: widget.forceFullscreen
-                                  ? () => Navigator.of(context).pop()
-                                  : _toggleFullscreen,
-                              onChannelSelected: (id) =>
-                                  _selectChannel(id, allChannels),
-                              eventChannels: widget.eventChannels,
-                              dynamicChannels: [
-                                if (widget.dynamicChannels != null) ...widget.dynamicChannels!,
-                                ..._resolvedDynamicChannels,
-                              ],
-                              onFocusDown: () {
-                                _playPauseFocusNode.requestFocus();
-                              },
-                              onInteract: _onPlayerInteract,
-                            )
-                          : null,
-                      playPauseFocusNode: _playPauseFocusNode,
-                    ),
-                  ),
-                ],
-              );
-            },
-            loading: () => Center(
-              child: CircularProgressIndicator(
-                color: cs.primary,
-                strokeWidth: 2,
-              ),
-            ),
-            error: (e, s) => Center(
-              child: Text(
-                'Error: $e',
-                style: GoPlayType.body.copyWith(color: GoPlayTheme.error),
-              ),
-            ),
+            decoration: BoxDecoration(color: isFullView ? Colors.black : cs.surface),
+            child: bodyContent,
           ),
         ),
       ),
-    ),
     );
   }
 }
 
-// ─── Player Container (isolated repaints) ───────────────────────
+// ─── Pinned Video Viewport Slot (isolated repaints & reactive overlays) ──
 
-class _PlayerContainer extends StatelessWidget {
+class _PlayerViewportSlot extends StatelessWidget {
+  final Key surfaceKey;
+  final PlayerVideoSurfaceBuilder videoSurfaceBuilder;
+  final _ViewportOverlayController overlay;
   final Channel channel;
   final List<Channel>? servers;
   final int activeServerIndex;
   final ValueChanged<int>? onServerSelected;
+  final ValueChanged<int>? onServerFailover;
   final bool isFullscreen;
-  final double? height;
-  final bool controlsVisible;
   final VoidCallback onTap;
-  final VoidCallback onFullscreenToggle;
+  final VoidCallback? onFullscreenToggle;
   final bool showBackButton;
-  final Widget? topBar;
+  final WidgetBuilder? topBarBuilder;
   final VoidCallback? onPreviousChannel;
   final VoidCallback? onNextChannel;
   final VoidCallback? onInteract;
-  // TV-only: called when D-Pad Right is pressed to shift focus to channel list
   final VoidCallback? onFocusChannelPanel;
   final bool isTvDevice;
   final FocusNode? playPauseFocusNode;
-  final bool isLocked;
-  final bool showUnlockButton;
   final VoidCallback? onUnlock;
   final ValueChanged<bool>? onLockChanged;
   final Future<Channel?> Function(Channel failedChannel)? onRefreshChannel;
 
-  const _PlayerContainer({
+  const _PlayerViewportSlot({
+    super.key,
+    required this.surfaceKey,
+    required this.videoSurfaceBuilder,
+    required this.overlay,
     required this.channel,
     this.servers,
     this.activeServerIndex = 0,
     this.onServerSelected,
+    this.onServerFailover,
     required this.isFullscreen,
-    this.height,
-    required this.controlsVisible,
     required this.onTap,
-    required this.onFullscreenToggle,
+    this.onFullscreenToggle,
     this.showBackButton = false,
-    this.topBar,
+    this.topBarBuilder,
     this.onPreviousChannel,
     this.onNextChannel,
     this.onInteract,
     this.onFocusChannelPanel,
     this.isTvDevice = false,
     this.playPauseFocusNode,
-    this.isLocked = false,
-    this.showUnlockButton = false,
     this.onUnlock,
     this.onLockChanged,
     this.onRefreshChannel,
@@ -1025,152 +1203,164 @@ class _PlayerContainer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // In fullscreen: wrap the entire stack in a FocusTraversalGroup so the
-    // top bar (Back + channel chips) and the player controls (center + bottom)
-    // all participate in ONE unified focus tree. ReadingOrderTraversalPolicy
-    // traverses naturally top→bottom so D-Pad Up/Down moves between the 3 rows.
-    final stack = SizedBox(
-      height: isFullscreen ? double.infinity : (height ?? double.infinity),
-      width: double.infinity,
+    final controlsAndLock = Listenable.merge([
+      overlay.controlsVisible,
+      overlay.isLocked,
+    ]);
+
+    return SizedBox.expand(
       child: ColoredBox(
         color: Colors.black,
         child: Stack(
           children: [
-            // Video — isolated from overlay repaints
+            // Video — isolated from overlay repaints; listens only to leaf overlay notifiers
             RepaintBoundary(
-              child: ChannelVideoPlayer.create(
-                channel: channel,
-                isFullscreen: isFullscreen,
-                onFullscreenToggle: onFullscreenToggle,
-                showControls: isLocked ? false : controlsVisible,
-                onTap: onTap,
-                onPreviousChannel: onPreviousChannel,
-                onNextChannel: onNextChannel,
-                onInteract: onInteract,
-                onFocusChannelPanel: onFocusChannelPanel,
-                isTvDevice: isTvDevice,
-                playPauseFocusNode: playPauseFocusNode,
-                servers: servers,
-                activeServerIndex: activeServerIndex,
-                onServerSelected: onServerSelected,
-                isLocked: isLocked,
-                onLockChanged: onLockChanged,
-                onRefreshChannel: onRefreshChannel,
+              child: ListenableBuilder(
+                listenable: controlsAndLock,
+                builder: (context, _) {
+                  final isLocked = overlay.isLocked.value;
+                  final controlsVisible = overlay.controlsVisible.value;
+                  return videoSurfaceBuilder(
+                    key: surfaceKey,
+                    channel: channel,
+                    isFullscreen: isFullscreen,
+                    onFullscreenToggle: onFullscreenToggle,
+                    showControls: isLocked ? false : controlsVisible,
+                    onTap: onTap,
+                    onPreviousChannel: onPreviousChannel,
+                    onNextChannel: onNextChannel,
+                    onInteract: onInteract,
+                    onFocusChannelPanel: onFocusChannelPanel,
+                    isTvDevice: isTvDevice,
+                    playPauseFocusNode: playPauseFocusNode,
+                    servers: servers,
+                    activeServerIndex: activeServerIndex,
+                    onServerSelected: onServerSelected,
+                    onServerFailover: onServerFailover,
+                    isLocked: isLocked,
+                    onLockChanged: onLockChanged,
+                    onRefreshChannel: onRefreshChannel,
+                  );
+                },
               ),
             ),
 
-            // If locked: tap anywhere triggers onTap -> _showUnlockPrompt
-            if (isLocked)
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: onTap,
-                  child: const ColoredBox(color: Colors.transparent),
-                ),
-              ),
+            // Screen lock tap catcher — mounted only while locked
+            ValueListenableBuilder<bool>(
+              valueListenable: overlay.isLocked,
+              builder: (context, isLocked, _) {
+                if (!isLocked) return const SizedBox.shrink();
+                return Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onTap,
+                    child: const ColoredBox(color: Colors.transparent),
+                  ),
+                );
+              },
+            ),
 
-            // Floating Unlock Pill (Single-tap to unlock)
-            if (showUnlockButton && onUnlock != null)
-              Positioned(
-                bottom: isFullscreen ? 50 : 24,
-                left: 0,
-                right: 0,
-                child: Center(
-                  child: TweenAnimationBuilder<double>(
-                    tween: Tween(begin: 0.0, end: 1.0),
-                    duration: const Duration(milliseconds: 200),
-                    curve: Curves.easeOutCubic,
-                    builder: (context, value, child) {
-                      return Opacity(
-                        opacity: value,
-                        child: Transform.scale(
-                          scale: 0.92 + (0.08 * value),
-                          child: child,
-                        ),
-                      );
-                    },
-                    child: Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        onTap: onUnlock,
-                        borderRadius: BorderRadius.circular(30),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                          decoration: BoxDecoration(
-                            color: const Color(0xEE141418),
-                            borderRadius: BorderRadius.circular(30),
+            // Floating Unlock Pill — mounted only while unlock prompt is active
+            ValueListenableBuilder<bool>(
+              valueListenable: overlay.showUnlockButton,
+              builder: (context, showUnlock, _) {
+                if (!showUnlock || onUnlock == null) {
+                  return const SizedBox.shrink();
+                }
+                return Positioned(
+                  bottom: isFullscreen ? 50 : 24,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(begin: 0.0, end: 1.0),
+                      duration: const Duration(milliseconds: 200),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, value, child) {
+                        return Opacity(
+                          opacity: value,
+                          child: Transform.scale(
+                            scale: 0.92 + (0.08 * value),
+                            child: child,
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.lock_open_rounded,
-                                color: Theme.of(context).colorScheme.primary,
-                                size: 19,
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                'Tap to unlock',
-                                style: TextStyle(
-                                  fontFamily: GoPlayType.family,
-                                  color: Colors.white,
-                                  fontSize: GoPlayType.sm,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.2,
+                        );
+                      },
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: onUnlock,
+                          borderRadius: BorderRadius.circular(30),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xEE141418),
+                              borderRadius: BorderRadius.circular(30),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.lock_open_rounded,
+                                  color: Theme.of(context).colorScheme.primary,
+                                  size: 19,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 8),
+                                Text(
+                                  'Tap to unlock',
+                                  style: TextStyle(
+                                    fontFamily: GoPlayType.family,
+                                    color: Colors.white,
+                                    fontSize: GoPlayType.sm,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.2,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                ),
+                );
+              },
+            ),
+
+            // Portrait Back Button — mounted lazily only when controls are visible
+            if (showBackButton && topBarBuilder == null)
+              ListenableBuilder(
+                listenable: controlsAndLock,
+                builder: (context, _) {
+                  if (!overlay.controlsVisible.value || overlay.isLocked.value) {
+                    return const SizedBox.shrink();
+                  }
+                  return const Positioned(
+                    top: 16,
+                    left: 16,
+                    child: _BackButton(),
+                  );
+                },
               ),
 
-            // Back button
-            if (showBackButton && topBar == null && !isLocked)
-              Positioned(
-                top: 16,
-                left: 16,
-                child: IgnorePointer(
-                  ignoring: !controlsVisible,
-                  child: AnimatedOpacity(
-                    opacity: controlsVisible ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 250),
-                    child: const _BackButton(),
-                  ),
-                ),
-              ),
-
-            // Fullscreen top bar
-            if (topBar != null && !isLocked)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: IgnorePointer(
-                  ignoring: !controlsVisible,
-                  child: AnimatedOpacity(
-                    opacity: controlsVisible ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 250),
-                    child: topBar!,
-                  ),
-                ),
+            // Full View / Widescreen Top Bar — mounted lazily ONLY when controls are visible
+            if (topBarBuilder != null)
+              ListenableBuilder(
+                listenable: controlsAndLock,
+                builder: (context, _) {
+                  if (!overlay.controlsVisible.value || overlay.isLocked.value) {
+                    return const SizedBox.shrink();
+                  }
+                  return Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: topBarBuilder!(context),
+                  );
+                },
               ),
           ],
         ),
       ),
-    );
-
-    if (!isFullscreen) return stack;
-
-    // Fullscreen: wrap in a single FocusTraversalGroup so the top bar and
-    // the player center/bottom controls are one contiguous focus scope that
-    // Flutter can traverse with D-Pad Up/Down/Left/Right.
-    return FocusTraversalGroup(
-      policy: ReadingOrderTraversalPolicy(),
-      child: stack,
     );
   }
 }
@@ -1371,113 +1561,88 @@ class _ChannelAvatar extends StatelessWidget {
   }
 }
 
-class _RelatedChannelsList extends ConsumerStatefulWidget {
-  final String category;
+class _RelatedChannelsList extends StatefulWidget {
+  final List<Channel> relatedChannels;
   final String currentChannelId;
   final bool isScrollable;
   final Function(String) onChannelSelected;
-  final List<String>? eventChannels;
-  final List<Channel>? dynamicChannels;
   /// When true (TV + panel has focus), the current playing or last-focused channel item gets autofocus
   final bool panelHasFocus;
 
   const _RelatedChannelsList({
-    required this.category,
+    required this.relatedChannels,
     required this.currentChannelId,
     required this.isScrollable,
     required this.onChannelSelected,
-    this.eventChannels,
-    this.dynamicChannels,
     this.panelHasFocus = false,
   });
 
   @override
-  ConsumerState<_RelatedChannelsList> createState() => _RelatedChannelsListState();
+  State<_RelatedChannelsList> createState() => _RelatedChannelsListState();
 }
 
-class _RelatedChannelsListState extends ConsumerState<_RelatedChannelsList> {
+class _RelatedChannelsListState extends State<_RelatedChannelsList> {
   String? _lastFocusedChannelId;
 
   @override
   Widget build(BuildContext context) {
-    final channelsAsync = ref.watch(channelsProvider);
+    final related = widget.relatedChannels;
 
-    return channelsAsync.when(
-      data: (channels) {
-        final related = PlaybackSessionCoordinator.resolveRelatedChannels(
-          catalog: channels,
-          eventChannels: widget.eventChannels,
-          dynamicChannels: widget.dynamicChannels,
-          category: widget.category,
-        );
-
-        if (related.isEmpty) {
-          return Padding(
-            padding: const EdgeInsets.all(20),
-            child: Center(
-              child: Text(
-                'No other channels in this category',
-                textAlign: TextAlign.center,
-                style: GoPlayType.body.copyWith(color: GoPlayTheme.darkOnSurfaceMuted),
-              ),
-            ),
-          );
-        }
-
-        // Target last focused channel if available; fallback to currently playing channel
-        final targetId = _lastFocusedChannelId ?? widget.currentChannelId;
-        int targetIdx = related.indexWhere((c) => c.id == targetId);
-        if (targetIdx == -1) {
-          targetIdx = related.indexWhere((c) => c.id == widget.currentChannelId);
-        }
-        if (targetIdx == -1) targetIdx = 0;
-
-        final autoFocusIdx = widget.panelHasFocus ? targetIdx : -1;
-
-        if (widget.isScrollable) {
-          return ListView.builder(
-            padding: const EdgeInsets.only(bottom: 20),
-            itemCount: related.length,
-            physics: const BouncingScrollPhysics(),
-            itemBuilder: (context, index) {
-              final ch = related[index];
-              final isCurrent = ch.id == widget.currentChannelId;
-              return _ChannelTile(
-                key: ValueKey(ch.id),
-                channel: ch,
-                isCurrent: isCurrent,
-                autoFocus: index == autoFocusIdx,
-                onFocused: () {
-                  _lastFocusedChannelId = ch.id;
-                },
-                onTap: () => widget.onChannelSelected(ch.id),
-              );
-            },
-          );
-        }
-
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final ch in related)
-              _ChannelTile(
-                channel: ch,
-                isCurrent: ch.id == widget.currentChannelId,
-                onTap: () => widget.onChannelSelected(ch.id),
-              ),
-          ],
-        );
-      },
-      loading: () => Padding(
+    if (related.isEmpty) {
+      return Padding(
         padding: const EdgeInsets.all(20),
         child: Center(
-          child: CircularProgressIndicator(
-            color: Theme.of(context).colorScheme.primary,
-            strokeWidth: 2,
+          child: Text(
+            'No other channels in this category',
+            textAlign: TextAlign.center,
+            style: GoPlayType.body.copyWith(color: GoPlayTheme.darkOnSurfaceMuted),
           ),
         ),
-      ),
-      error: (e, s) => const SizedBox.shrink(),
+      );
+    }
+
+    // Target last focused channel if available; fallback to currently playing channel
+    final targetId = _lastFocusedChannelId ?? widget.currentChannelId;
+    int targetIdx = related.indexWhere((c) => c.id == targetId);
+    if (targetIdx == -1) {
+      targetIdx = related.indexWhere((c) => c.id == widget.currentChannelId);
+    }
+    if (targetIdx == -1) targetIdx = 0;
+
+    final autoFocusIdx = widget.panelHasFocus ? targetIdx : -1;
+
+    if (widget.isScrollable) {
+      return ListView.builder(
+        padding: const EdgeInsets.only(bottom: 20),
+        itemCount: related.length,
+        physics: const BouncingScrollPhysics(),
+        itemBuilder: (context, index) {
+          final ch = related[index];
+          final isCurrent = ch.id == widget.currentChannelId;
+          return _ChannelTile(
+            key: ValueKey(ch.id),
+            channel: ch,
+            isCurrent: isCurrent,
+            autoFocus: index == autoFocusIdx,
+            onFocused: () {
+              _lastFocusedChannelId = ch.id;
+            },
+            onTap: () => widget.onChannelSelected(ch.id),
+          );
+        },
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final ch in related)
+          _ChannelTile(
+            channel: ch,
+            isCurrent: ch.id == widget.currentChannelId,
+            onTap: () => widget.onChannelSelected(ch.id),
+          ),
+      ],
     );
   }
 }
@@ -1692,19 +1857,13 @@ class _LiveDot extends StatelessWidget {
   }
 }
 
-// ─── Equalizer Bars (CustomPainter — zero widget rebuilds) ──────
+// ─── Full View Top Bar ──────────────────────────────────────────
 
-
-
-// ─── Fullscreen Top Bar ─────────────────────────────────────────
-
-class _FullscreenTopBar extends ConsumerWidget {
-  final String category;
+class _FullscreenTopBar extends StatelessWidget {
+  final List<Channel> relatedChannels;
   final String currentChannelId;
   final VoidCallback onBackPressed;
   final Function(String) onChannelSelected;
-  final List<String>? eventChannels;
-  final List<Channel>? dynamicChannels;
   final bool isFullscreen;
   /// Called when D-Pad Down is pressed in the top bar, allowing the parent
   /// to move focus explicitly to the center player controls.
@@ -1712,25 +1871,23 @@ class _FullscreenTopBar extends ConsumerWidget {
   final VoidCallback? onInteract;
 
   const _FullscreenTopBar({
-    required this.category,
+    required this.relatedChannels,
     required this.currentChannelId,
     required this.onBackPressed,
     required this.onChannelSelected,
-    this.eventChannels,
-    this.dynamicChannels,
     this.isFullscreen = true,
     this.onFocusDown,
     this.onInteract,
   });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final channelsAsync = ref.watch(channelsProvider);
-    final mq = MediaQuery.of(context);
-    final bool isCompact = mq.size.width < 580;
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final padding = MediaQuery.paddingOf(context);
+    final bool isCompact = width < 580;
     final double iconSize = isFullscreen ? (isCompact ? 22.0 : 28.0) : 24.0;
-    final double leftInset = isFullscreen ? math.max(16.0, mq.padding.left) : 8.0;
-    final double rightInset = isFullscreen ? math.max(16.0, mq.padding.right) : 8.0;
+    final double leftInset = isFullscreen ? math.max(16.0, padding.left) : 8.0;
+    final double rightInset = isFullscreen ? math.max(16.0, padding.right) : 8.0;
 
     final bar = DecoratedBox(
       decoration: _kTopBarGradient,
@@ -1769,37 +1926,26 @@ class _FullscreenTopBar extends ConsumerWidget {
 
                 const SizedBox(width: 12),
 
-                // 2. Horizontal Channels list
+                // 2. Horizontal Channels list (uses memoized list — zero re-computation)
                 Expanded(
-                  child: channelsAsync.when(
-                    data: (channels) {
-                      final related = PlaybackSessionCoordinator.resolveRelatedChannels(
-                        catalog: channels,
-                        eventChannels: eventChannels,
-                        dynamicChannels: dynamicChannels,
-                        category: category,
-                      );
-                      if (related.isEmpty) return const SizedBox.shrink();
-                      return ListView.builder(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.only(right: 8),
-                        physics: const BouncingScrollPhysics(),
-                        itemCount: related.length,
-                        itemBuilder: (context, index) {
-                          final ch = related[index];
-                          final isCurrent = ch.id == currentChannelId;
-                          return _ServerChip(
-                            label: ch.displayName,
-                            isCurrent: isCurrent,
-                            onTap: () => onChannelSelected(ch.id),
-                            onFocusDown: onFocusDown,
-                          );
-                        },
-                      );
-                    },
-                    loading: () => const SizedBox.shrink(),
-                    error: (e, s) => const SizedBox.shrink(),
-                  ),
+                  child: relatedChannels.isEmpty
+                      ? const SizedBox.shrink()
+                      : ListView.builder(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.only(right: 8),
+                          physics: const BouncingScrollPhysics(),
+                          itemCount: relatedChannels.length,
+                          itemBuilder: (context, index) {
+                            final ch = relatedChannels[index];
+                            final isCurrent = ch.id == currentChannelId;
+                            return _ServerChip(
+                              label: ch.displayName,
+                              isCurrent: isCurrent,
+                              onTap: () => onChannelSelected(ch.id),
+                              onFocusDown: onFocusDown,
+                            );
+                          },
+                        ),
                 ),
               ],
             ),

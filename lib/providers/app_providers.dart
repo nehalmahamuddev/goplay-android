@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -224,11 +225,84 @@ final eventsProvider = FutureProvider<List<SportEvent>>((ref) async {
   return ref.watch(catalogRepositoryProvider).loadEvents();
 });
 
+// ─── Active Playback Session Flag ──────────────────────────────
+/// Tracks whether any [PlayerScreen] Playback Session is currently mounted.
+/// Reference-counted so overlapping route transitions never clear an active
+/// session early.
+class PlayerActiveNotifier extends Notifier<bool> {
+  int _activeCount = 0;
+
+  @override
+  bool build() => false;
+
+  void enterPlayer() {
+    _activeCount++;
+    if (!ref.mounted) return;
+    if (!state) state = true;
+  }
+
+  void exitPlayer() {
+    if (_activeCount > 0) _activeCount--;
+    if (!ref.mounted) return;
+    if (_activeCount == 0 && state) state = false;
+  }
+}
+
+final isPlayerActiveProvider =
+    NotifierProvider<PlayerActiveNotifier, bool>(PlayerActiveNotifier.new);
+
+/// Tick cadence for [eventClockTickerProvider] (overridable in tests).
+final eventClockTickIntervalProvider = Provider<Duration>(
+  (ref) => const Duration(seconds: 5),
+);
+
 // ─── Real-Time Clock Ticker (Drives 0ms Lifecycle Transitions) ──
 /// Emits a tick every 5 seconds to transition fixtures (Upcoming -> Live -> Ended)
 /// dynamically without waiting for network polling or screen rebuilds.
+///
+/// Pauses completely while [isPlayerActiveProvider] is `true` so offscreen
+/// Live Event providers do zero background sorting during Full View playback,
+/// and emits an immediate catch-up tick when playback ends.
 final eventClockTickerProvider = StreamProvider<DateTime>((ref) {
-  return Stream.periodic(const Duration(seconds: 5), (_) => DateTime.now().toUtc());
+  final interval = ref.watch(eventClockTickIntervalProvider);
+  final controller = StreamController<DateTime>();
+  Timer? timer;
+
+  void stopTimer() {
+    timer?.cancel();
+    timer = null;
+  }
+
+  void startTimer() {
+    stopTimer();
+    timer = Timer.periodic(interval, (_) {
+      if (!controller.isClosed) {
+        controller.add(DateTime.now().toUtc());
+      }
+    });
+  }
+
+  if (!ref.read(isPlayerActiveProvider)) {
+    startTimer();
+  }
+
+  ref.listen<bool>(isPlayerActiveProvider, (previous, next) {
+    if (next) {
+      stopTimer();
+    } else if (previous == true) {
+      if (!controller.isClosed) {
+        controller.add(DateTime.now().toUtc());
+      }
+      startTimer();
+    }
+  });
+
+  ref.onDispose(() {
+    stopTimer();
+    controller.close();
+  });
+
+  return controller.stream;
 });
 
 bool _hasPlayableSource(SportEvent e) =>

@@ -34,6 +34,10 @@ _Avoid_: Sync cache, mixed app cache
 A resolved viewing context containing the target channel or Live Event, its expanded Stream Servers, its adjacent channel scope, and any active loading or failure state.
 _Avoid_: Player launch map, playback context
 
+**Full View**:
+The immersive, edge-to-edge player presentation mode where only the video surface and transient controls are mounted, with portrait or side Catalog panels unmounted.
+_Avoid_: Fullscreen mode, expanded view, full-view mode
+
 **Nav Destination**:
 A top-level shell destination that maps both a route branch and any coupled filter state (such as selecting the Favorites category on Channels).
 _Avoid_: Tab target, menu route
