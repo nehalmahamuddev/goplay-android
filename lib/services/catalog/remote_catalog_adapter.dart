@@ -29,6 +29,11 @@ abstract interface class RemoteCatalogAdapter {
   Future<List<Announcement>> getAnnouncements();
   Future<List<HeroBannerItem>> getHeroBanners();
   Future<AppUiConfig?> getUiConfig();
+  Future<({List<SportEvent> events, bool succeeded})> fetchLiveEventsWithResult({
+    String? baseUrl,
+    List<String>? fallbackBaseUrls,
+    bool forceRefresh = false,
+  });
   Future<List<SportEvent>> fetchLiveEvents({
     String? baseUrl,
     List<String>? fallbackBaseUrls,
@@ -94,6 +99,20 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
 
   @override
   Future<AppUiConfig?> getUiConfig() => _supabase.getUiConfig();
+
+  @override
+  Future<({List<SportEvent> events, bool succeeded})> fetchLiveEventsWithResult({
+    String? baseUrl,
+    List<String>? fallbackBaseUrls,
+    bool forceRefresh = false,
+  }) async {
+    final res = await StreamDecryptor.fetchLiveEventsWithResult(
+      customBaseUrl: baseUrl,
+      fallbackBaseUrls: fallbackBaseUrls,
+      forceRefresh: forceRefresh,
+    );
+    return (events: res.events, succeeded: res.succeeded);
+  }
 
   @override
   Future<List<SportEvent>> fetchLiveEvents({

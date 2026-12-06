@@ -14,21 +14,26 @@ void main() {
       StreamDecryptor.resetEndpointStateForTest();
     });
 
-    test('cold-start defaults point to Sports_data.json without proxy and preserve file URLs without trailing slash', () {
+    test('cold-start defaults point to rtsplays V2 getData.php with Sports_data.json fallback and preserve php/file URLs without trailing slash', () {
+      const v2EndpointUrl = 'https://rtsplays.com/data/getData.php';
       const sportsDataUrl =
           'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
 
-      expect(StreamDecryptor.defaultEventsApiUrl, sportsDataUrl);
+      expect(StreamDecryptor.defaultEventsApiUrl, v2EndpointUrl);
+      expect(StreamDecryptor.fallbackEventsApiUrl, sportsDataUrl);
       expect(StreamDecryptor.defaultEventsProxyUrl, '');
-      expect(StreamDecryptor.defaultBaseProUrl, sportsDataUrl);
+      expect(StreamDecryptor.defaultBaseProUrl, v2EndpointUrl);
+      expect(StreamDecryptor.isSignedEventsEndpointUrl(v2EndpointUrl), isTrue);
+      expect(StreamDecryptor.isDirectFeedFileUrl(v2EndpointUrl), isFalse);
       expect(StreamDecryptor.isDirectFeedFileUrl(sportsDataUrl), isTrue);
+      expect(StreamDecryptor.normalizeBaseUrl(v2EndpointUrl), v2EndpointUrl);
       expect(StreamDecryptor.normalizeBaseUrl(sportsDataUrl), sportsDataUrl);
 
       final directCandidates = StreamDecryptor.resolveCandidateBaseUrls(
-        apiUrl: sportsDataUrl,
+        apiUrl: v2EndpointUrl,
         proxyUrl: '',
       );
-      expect(directCandidates, [sportsDataUrl]);
+      expect(directCandidates, [v2EndpointUrl]);
 
       final proxiedDir = StreamDecryptor.resolveCandidateBaseUrls(
         apiUrl: 'https://tourniquest.site',
@@ -263,6 +268,7 @@ void main() {
 
       // Direct file URL (Sports_data.json) skips event_cats.txt entirely.
       final skipped = await StreamDecryptor.fetchEventCategories(
+        customBaseUrl: StreamDecryptor.fallbackEventsApiUrl,
         httpFetcher: fakeFetch,
       );
       expect(skipped, isEmpty);
@@ -380,6 +386,258 @@ void main() {
       expect(res.succeeded, isTrue);
       expect(res.events, hasLength(1));
       expect(res.events.single.homeTeam.name, 'India');
+    });
+  });
+
+  group('StreamDecryptor Cricfy V2 signed client & decodeV2', () {
+    setUp(() {
+      StreamDecryptor.resetEndpointStateForTest();
+    });
+
+    String reverseThenSwapPairs(String input) {
+      final chars = input.split('').reversed.toList();
+      for (int i = 0; i < chars.length - 1; i += 2) {
+        final tmp = chars[i];
+        chars[i] = chars[i + 1];
+        chars[i + 1] = tmp;
+      }
+      return chars.join();
+    }
+
+    String encodeV2Payload(String plainJson) {
+      final b64Inner = base64.encode(utf8.encode(plainJson));
+      final stage2Plain = reverseThenSwapPairs(b64Inner);
+      final encV2 = enc.Encrypter(
+        enc.AES(
+          enc.Key(Uint8List.fromList(utf8.encode('WT1sdkEvUlR4ckd2'))),
+          mode: enc.AESMode.cbc,
+        ),
+      );
+      final ivV2 = enc.IV(Uint8List.fromList(utf8.encode('Q7sKcm9LR4VaX2pN')));
+      final cipherB64 = encV2.encrypt(stage2Plain, iv: ivV2).base64;
+      final stage1 = reverseThenSwapPairs('${cipherB64}abcdefghijklmnop');
+      return base64.encode(utf8.encode(stage1));
+    }
+
+    test('q0Encode, v2AuthToken, buildSignedV2Url, and decodeV2 match events.py spec', () {
+      expect(StreamDecryptor.q0Encode('v2/events.txt'), '2c68753f2c3f342e29742e222e');
+      expect(StreamDecryptor.q0Encode('v2/event_cats.txt'), '2c68753f2c3f342e05393b2e29742e222e');
+      expect(StreamDecryptor.v2AuthToken(), startsWith('8f4g'));
+      expect(StreamDecryptor.v2AuthToken().length, 63);
+
+      final signed = StreamDecryptor.buildSignedV2Url(
+        'events.txt',
+        timestampSeconds: 1700000000,
+      );
+      expect(
+        signed,
+        'https://rtsplays.com/data/getData.php'
+        '?key=2c68753f2c3f342e29742e222e'
+        '&hmac=${StreamDecryptor.q0Encode('1700000000|${StreamDecryptor.v2AuthToken()}')}',
+      );
+
+      const sampleJson = '{"ok":true,"msg":"hello v2"}';
+      final encoded = encodeV2Payload(sampleJson);
+      final wrapped = '${encoded.substring(0, 12)}\r\n  ${encoded.substring(12)} \n';
+      expect(StreamDecryptor.decodeV2(encoded), sampleJson);
+      expect(StreamDecryptor.decodeV2(wrapped), sampleJson);
+      expect(StreamDecryptor.decryptAuto(encoded), sampleJson);
+
+      expect(
+        () => StreamDecryptor.decodeV2(base64.encode(utf8.encode('not_a_v2_payload'))),
+        throwsFormatException,
+      );
+    });
+
+    test('parses Cricfy V2 events payload, resolves inline streams with tag/tokenApi, and falls back to Sports_data.json only on failure', () async {
+      final v2EventsJson = jsonEncode([
+        {
+          'id': 901,
+          'order_index': 3,
+          'event': jsonEncode({
+            'id': 999,
+            'order_index': 99,
+            'visible': true,
+            'priority': 5,
+            'date': '06/12/2026',
+            'time': '14:00:00',
+            'end_time': '18:00:00',
+            'eventDetails': {
+              'category': 'Cricket',
+              'eventName': 'BPL T20',
+              'eventLogo': 'https://img.test/bpl.png',
+            },
+            'teamA': {
+              'name': 'Dhaka',
+              'logo': 'https://img.test/dhaka.png',
+            },
+            'teamB': {
+              'name': 'Sylhet',
+              'logo': 'https://img.test/sylhet.png',
+            },
+          }),
+          'links': jsonEncode([
+            {
+              'name': 'Willow',
+              'link': 'https://cdn.example/live.m3u8|Referer=https://ref.test&User-Agent=ExoPlayer',
+              'api': '11111111111111111111111111111111:22222222222222222222222222222222',
+              'tokenApi': 'https://tok.test/get',
+              'tag': '1080p',
+            },
+          ]),
+        },
+        {
+          'id': 902,
+          'order_index': 4,
+          'event': jsonEncode({
+            'visible': false,
+            'date': '06/12/2026',
+            'time': '15:00:00',
+            'eventDetails': {'category': 'Football'},
+            'teamA': {'name': 'Hidden A'},
+            'teamB': {'name': 'Hidden B'},
+          }),
+          'links': '[]',
+        },
+      ]);
+
+      final requested = <({String url, Map<String, String> headers})>[];
+      final res = await StreamDecryptor.fetchLiveEventsWithResult(
+        httpFetcher: (url, headers) async {
+          requested.add((url: url, headers: headers));
+          return (statusCode: 200, body: encodeV2Payload(v2EventsJson));
+        },
+      );
+
+      expect(requested, hasLength(1));
+      expect(
+        requested.single.url,
+        startsWith(
+          'https://rtsplays.com/data/getData.php?key=2c68753f2c3f342e29742e222e&hmac=',
+        ),
+      );
+      expect(requested.single.headers['User-Agent'], 'okhttp/4.12.0');
+      expect(res.succeeded, isTrue);
+      expect(res.events, hasLength(1));
+
+      final ev = res.events.single;
+      expect(ev.id, '901');
+      expect(ev.sport, 'Cricket');
+      expect(ev.league, 'BPL T20');
+      expect(ev.banner, 'https://img.test/bpl.png');
+      expect(ev.homeTeam.name, 'Dhaka');
+      expect(ev.homeTeam.flag, 'https://img.test/dhaka.png');
+      expect(ev.awayTeam.name, 'Sylhet');
+      expect(ev.awayTeam.flag, 'https://img.test/sylhet.png');
+      expect(ev.startTime.toUtc(), DateTime.utc(2026, 12, 6, 14, 0, 0));
+      expect(ev.endTime?.toUtc(), DateTime.utc(2026, 12, 6, 18, 0, 0));
+      expect(ev.sortOrder, 5);
+      expect(ev.links, 'inline://901');
+      expect(ev.linkNames, ['Willow 1080p']);
+      expect(ev.inlineStreams, hasLength(1));
+      expect(ev.inlineStreams.single['tokenApi'], 'https://tok.test/get');
+      expect(ev.inlineStreams.single['tag'], '1080p');
+
+      final roundTripped = SportEvent.fromJson(ev.toJson());
+      final servers = const DefaultStreamResolver().getCachedEventStreams(roundTripped);
+      expect(servers, isNotNull);
+      expect(servers!, hasLength(1));
+      expect(servers.single.name, 'Willow');
+      expect(servers.single.quality, '1080p');
+      expect(servers.single.streamUrl, 'https://cdn.example/live.m3u8');
+      expect(servers.single.headers['Referer'], 'https://ref.test');
+      expect(servers.single.headers['User-Agent'], 'ExoPlayer');
+      expect(servers.single.drm?.type, DrmType.clearkey);
+      expect(servers.single.drm?.kid, '11111111111111111111111111111111');
+      expect(servers.single.drm?.key, '22222222222222222222222222222222');
+
+      // Clean empty V2 payload (0 events) must NOT fall back to Sports_data.json.
+      StreamDecryptor.clearEventsCaches();
+      final emptyReqs = <String>[];
+      final emptyRes = await StreamDecryptor.fetchLiveEventsWithResult(
+        forceRefresh: true,
+        httpFetcher: (url, _) async {
+          emptyReqs.add(url);
+          return (statusCode: 200, body: encodeV2Payload('[]'));
+        },
+      );
+      expect(emptyReqs, hasLength(1));
+      expect(emptyReqs.single, contains('getData.php'));
+      expect(emptyRes.succeeded, isTrue);
+      expect(emptyRes.events, isEmpty);
+
+      // Failed V2 request (e.g. HTTP 502) MUST fall back to Sports_data.json.
+      StreamDecryptor.clearEventsCaches();
+      final fallbackReqs = <String>[];
+      final fallbackBody = jsonEncode({
+        'matches': [
+          {
+            'status': 'LIVE',
+            'Category': 'Football',
+            'event_name': 'Arsenal Vs Chelsea',
+            'eventInfo': {
+              'teamA': 'Arsenal',
+              'teamB': 'Chelsea',
+              'eventName': 'EPL',
+              'startTime': '06/12/2026 09:00:00 PM',
+            },
+            'streams': [],
+          },
+        ],
+      });
+      final fallbackRes = await StreamDecryptor.fetchLiveEventsWithResult(
+        forceRefresh: true,
+        httpFetcher: (url, _) async {
+          fallbackReqs.add(url);
+          if (url.contains('getData.php')) {
+            return (statusCode: 502, body: 'Bad Gateway');
+          }
+          return (statusCode: 200, body: fallbackBody);
+        },
+      );
+      expect(fallbackReqs, hasLength(2));
+      expect(fallbackReqs.first, contains('getData.php'));
+      expect(fallbackReqs.last, startsWith(StreamDecryptor.fallbackEventsApiUrl));
+      expect(fallbackRes.succeeded, isTrue);
+      expect(fallbackRes.events, hasLength(1));
+      expect(fallbackRes.events.single.homeTeam.name, 'Arsenal');
+    });
+
+    test('fetchEventCategories fetches and decodes signed v2/event_cats.txt from rtsplays getData.php', () async {
+      final catsJson = jsonEncode([
+        {
+          'id': 1,
+          'cat': jsonEncode({
+            'name': 'Cricket',
+            'logo': 'https://img.test/cricket.png',
+          }),
+        },
+        {
+          'name': 'Football',
+          'logo': 'https://img.test/football.png',
+        },
+      ]);
+
+      final requested = <({String url, Map<String, String> headers})>[];
+      final result = await StreamDecryptor.fetchEventCategories(
+        httpFetcher: (url, headers) async {
+          requested.add((url: url, headers: headers));
+          return (statusCode: 200, body: encodeV2Payload(catsJson));
+        },
+      );
+
+      expect(requested, hasLength(1));
+      expect(
+        requested.single.url,
+        startsWith(
+          'https://rtsplays.com/data/getData.php?key=2c68753f2c3f342e05393b2e29742e222e&hmac=',
+        ),
+      );
+      expect(requested.single.headers['User-Agent'], 'okhttp/4.12.0');
+      expect(result, {
+        'Cricket': 'https://img.test/cricket.png',
+        'Football': 'https://img.test/football.png',
+      });
     });
   });
 }

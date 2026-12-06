@@ -74,6 +74,7 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   @override
   Future<List<HeroBannerItem>> getHeroBanners() async => banners;
 
+  bool liveEventsSucceeded = true;
   int fetchLiveEventsCalls = 0;
   String? lastFetchedEventsBaseUrl;
   List<String>? lastFetchedFallbackBaseUrls;
@@ -82,7 +83,7 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
   Future<AppUiConfig?> getUiConfig() async => uiConfig;
 
   @override
-  Future<List<SportEvent>> fetchLiveEvents({
+  Future<({List<SportEvent> events, bool succeeded})> fetchLiveEventsWithResult({
     String? baseUrl,
     List<String>? fallbackBaseUrls,
     bool forceRefresh = false,
@@ -90,7 +91,21 @@ class _FakeRemoteCatalogAdapter implements RemoteCatalogAdapter {
     fetchLiveEventsCalls++;
     lastFetchedEventsBaseUrl = baseUrl;
     lastFetchedFallbackBaseUrls = fallbackBaseUrls;
-    return liveEvents;
+    return (events: liveEvents, succeeded: liveEventsSucceeded);
+  }
+
+  @override
+  Future<List<SportEvent>> fetchLiveEvents({
+    String? baseUrl,
+    List<String>? fallbackBaseUrls,
+    bool forceRefresh = false,
+  }) async {
+    final res = await fetchLiveEventsWithResult(
+      baseUrl: baseUrl,
+      fallbackBaseUrls: fallbackBaseUrls,
+      forceRefresh: forceRefresh,
+    );
+    return res.events;
   }
 
   @override
@@ -680,6 +695,45 @@ void main() {
         httpFetcher: fakeFetch,
       );
       expect(reqCount, 2);
+    });
+
+    test('refreshEventsDirectly clears stale events on clean 0-event V2 response but keeps cache on failure', () async {
+      StreamDecryptor.resetEndpointStateForTest();
+      final store = InMemoryCatalogStore();
+      await store.saveLocalEvents([
+        SportEvent(
+          id: 'stale_1',
+          sport: 'Football',
+          league: 'EPL',
+          homeTeam: const Team(name: 'Home'),
+          awayTeam: const Team(name: 'Away'),
+          startTime: DateTime.utc(2026, 12, 6, 14, 0),
+          status: 'live',
+        ),
+      ]);
+
+      final remote = _FakeRemoteCatalogAdapter()
+        ..liveEvents = const []
+        ..liveEventsSucceeded = false;
+
+      final repo = CatalogRepository(
+        store: store,
+        remote: remote,
+        m3uSync: CategoryM3uSyncService(
+          cache: store,
+          fetcher: (url, {ifNoneMatch, ifModifiedSince}) async =>
+              const CategoryM3uHttpResponse(statusCode: 304),
+        ),
+      );
+
+      // Network/decode failure preserves existing cached events.
+      expect(await repo.refreshEventsDirectly(), isFalse);
+      expect(store.getLocalEvents(), hasLength(1));
+
+      // Clean 0-event V2 feed (succeeded == true) clears stale cached events.
+      remote.liveEventsSucceeded = true;
+      expect(await repo.refreshEventsDirectly(), isTrue);
+      expect(store.getLocalEvents(), isEmpty);
     });
   });
 }

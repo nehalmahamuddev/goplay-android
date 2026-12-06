@@ -69,8 +69,9 @@ class CatalogRepository {
 
   Stream<void> watchRemoteCatalogChanges() => _remote.watchAppSettingsChanges();
 
-  /// Resolves ordered direct candidate events endpoints (`Sports_data.json` /
-  /// configured direct API) without reading Supabase or legacy Hive overrides.
+  /// Resolves ordered direct candidate events endpoints (signed Cricfy V2
+  /// `getData.php` primary with `Sports_data.json` fallback) without reading
+  /// Supabase or legacy Hive overrides.
   List<String> getEffectiveEventsCandidateUrls() {
     if (_store.getLocalEventsBaseUrl() != null ||
         _store.getLocalEventsApiUrl() != null ||
@@ -431,20 +432,20 @@ class CatalogRepository {
   Future<bool> _syncDirectEvents({bool force = false}) async {
     await _store.clearLocalEventsEndpointConfig();
     final candidates = getEffectiveEventsCandidateUrls();
-    final directEvents = await _remote.fetchLiveEvents(
+    final res = await _remote.fetchLiveEventsWithResult(
       baseUrl: candidates.first,
       fallbackBaseUrls: candidates.skip(1).toList(growable: false),
       forceRefresh: force,
     );
 
-    if (directEvents.isEmpty) return false;
+    if (!res.succeeded) return false;
 
     final existing = _store.getLocalEvents();
-    if (!force && !_eventsChanged(existing, directEvents)) {
+    if (!force && !_eventsChanged(existing, res.events)) {
       return false;
     }
 
-    await _store.saveLocalEvents(directEvents);
+    await _store.saveLocalEvents(res.events);
     return true;
   }
 

@@ -136,64 +136,103 @@ class SportEvent {
     }
   }
 
+  static int? _parseIntSafe(dynamic val) {
+    if (val is int) return val;
+    if (val is num) return val.toInt();
+    if (val is String) return int.tryParse(val.trim());
+    return null;
+  }
+
+  static DateTime? _parseDdMmYyyyUtc(dynamic rawDate, dynamic rawTime) {
+    final dateStr = (rawDate is String ? rawDate : '').trim();
+    if (dateStr.isEmpty) return null;
+    final timeStr = (rawTime is String && rawTime.trim().isNotEmpty)
+        ? rawTime.trim()
+        : '00:00:00';
+    try {
+      final dateParts = dateStr.split('/');
+      final timeParts = timeStr.split(':');
+      if (dateParts.length == 3 && timeParts.length >= 2) {
+        return DateTime.utc(
+          int.parse(dateParts[2]),
+          int.parse(dateParts[1]),
+          int.parse(dateParts[0]),
+          int.parse(timeParts[0]),
+          int.parse(timeParts[1]),
+          timeParts.length > 2 ? int.parse(timeParts[2]) : 0,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
   factory SportEvent.fromJson(Map<String, dynamic> json) {
+    final details = json['eventDetails'] is Map
+        ? Map<String, dynamic>.from(json['eventDetails'] as Map)
+        : const <String, dynamic>{};
+    final teamAMap = json['teamA'] is Map
+        ? Map<String, dynamic>.from(json['teamA'] as Map)
+        : null;
+    final teamBMap = json['teamB'] is Map
+        ? Map<String, dynamic>.from(json['teamB'] as Map)
+        : null;
+
     DateTime start = _parseDateSafe(json['start_time']) ?? DateTime.now();
     DateTime? end = _parseDateSafe(json['end_time']);
 
-    // If start_time was in dd/MM/yyyy format (from direct API)
-    if (json.containsKey('date') && json.containsKey('time')) {
-      try {
-        final dateParts = (json['date'] as String).split('/');
-        final timeParts = (json['time'] as String).split(':');
-        if (dateParts.length == 3 && timeParts.length >= 2) {
-          start = DateTime.utc(
-            int.parse(dateParts[2]),
-            int.parse(dateParts[1]),
-            int.parse(dateParts[0]),
-            int.parse(timeParts[0]),
-            int.parse(timeParts[1]),
-            timeParts.length > 2 ? int.parse(timeParts[2]) : 0,
-          );
-        }
-      } catch (_) {}
+    // Direct API uses dd/MM/yyyy + HH:MM:SS in UTC; end_date falls back to date.
+    final parsedStart = _parseDdMmYyyyUtc(json['date'], json['time']);
+    if (parsedStart != null) {
+      start = parsedStart;
     }
 
-    if (json.containsKey('end_date') && json.containsKey('end_time')) {
-      try {
-        final dateParts = (json['end_date'] as String).split('/');
-        final timeParts = (json['end_time'] as String).split(':');
-        if (dateParts.length == 3 && timeParts.length >= 2) {
-          end = DateTime.utc(
-            int.parse(dateParts[2]),
-            int.parse(dateParts[1]),
-            int.parse(dateParts[0]),
-            int.parse(timeParts[0]),
-            int.parse(timeParts[1]),
-            timeParts.length > 2 ? int.parse(timeParts[2]) : 0,
-          );
-        }
-      } catch (_) {}
+    final rawEndTime = (json['end_time'] as String?)?.trim() ?? '';
+    if (rawEndTime.isNotEmpty) {
+      final rawEndDate = (json['end_date'] as String?)?.trim();
+      final effectiveEndDate =
+          (rawEndDate != null && rawEndDate.isNotEmpty) ? rawEndDate : json['date'];
+      final parsedEnd = _parseDdMmYyyyUtc(effectiveEndDate, rawEndTime);
+      if (parsedEnd != null) {
+        end = parsedEnd;
+      }
     }
 
-    final rawSport = json['sport'] as String? ?? json['category'] as String? ?? 'Sports';
-    final rawLeague = json['league'] as String? ?? json['eventName'] as String? ?? '';
+    final rawSport = json['sport'] as String? ??
+        json['category'] as String? ??
+        details['category'] as String? ??
+        'Sports';
+    final rawLeague = json['league'] as String? ??
+        json['eventName'] as String? ??
+        details['eventName'] as String? ??
+        '';
     final rawStatus = json['status'] as String? ?? 'upcoming';
+    final rawLinks = json['links'] is String ? json['links'] as String : null;
 
     return SportEvent(
-      id: (json['id'] ?? (json['links'] != null ? (json['links'] as String).replaceAll('/', '_') : null) ?? UniqueKey().toString()).toString().replaceAll('/', '_'),
+      id: (json['id'] ??
+              rawLinks?.replaceAll('/', '_') ??
+              UniqueKey().toString())
+          .toString()
+          .replaceAll('/', '_'),
       sport: rawSport.trim().isEmpty ? 'Sports' : rawSport.trim(),
       league: rawLeague.trim(),
       homeTeam: json['home_team'] is Map
           ? Team.fromJson(Map<String, dynamic>.from(json['home_team'] as Map))
           : Team(
-              name: (json['teamAName'] as String? ?? 'Team A').trim(),
-              flag: json['teamAFlag'] as String?,
+              name: ((teamAMap?['name'] as String?) ??
+                      (json['teamAName'] as String?) ??
+                      'Team A')
+                  .trim(),
+              flag: (teamAMap?['logo'] as String?) ?? json['teamAFlag'] as String?,
             ),
       awayTeam: json['away_team'] is Map
           ? Team.fromJson(Map<String, dynamic>.from(json['away_team'] as Map))
           : Team(
-              name: (json['teamBName'] as String? ?? 'Team B').trim(),
-              flag: json['teamBFlag'] as String?,
+              name: ((teamBMap?['name'] as String?) ??
+                      (json['teamBName'] as String?) ??
+                      'Team B')
+                  .trim(),
+              flag: (teamBMap?['logo'] as String?) ?? json['teamBFlag'] as String?,
             ),
       startTime: start,
       endTime: end,
@@ -204,18 +243,23 @@ class SportEvent {
       linkNames: json['link_names'] is List
           ? (json['link_names'] as List).map((e) => e.toString()).toList()
           : [],
-      links: json['links'] as String?,
+      links: rawLinks,
       inlineStreams: json['inline_streams'] is List
           ? (json['inline_streams'] as List)
               .whereType<Map>()
               .map((m) => Map<String, dynamic>.from(m))
               .toList(growable: false)
           : const [],
-      banner: json['banner'] as String? ?? json['eventLogo'] as String?,
+      banner: json['banner'] as String? ??
+          json['eventLogo'] as String? ??
+          details['eventLogo'] as String?,
       categoryLogo: json['categoryLogo'] as String?,
       strokeColor: json['strokeColor'] as String?,
       isFeatured: json['is_featured'] as bool? ?? json['isHot'] as bool? ?? false,
-      sortOrder: json['sort_order'] as int? ?? json['priority'] as int? ?? 0,
+      sortOrder: _parseIntSafe(json['sort_order']) ??
+          _parseIntSafe(json['priority']) ??
+          _parseIntSafe(json['order_index']) ??
+          0,
     );
   }
 

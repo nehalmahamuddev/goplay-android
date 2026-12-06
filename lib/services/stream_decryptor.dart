@@ -74,6 +74,23 @@ class StreamDecryptor {
   static final List<int> _decryptMap = List<int>.generate(128, (i) => i);
   static bool _initialized = false;
 
+  static const String v2EventsEndpointUrl =
+      'https://rtsplays.com/data/getData.php';
+  static const String v2Prefix = 'v2/';
+  static const String v2Marker = 'abcdefghijklmnop';
+  static const List<int> _v2TokenBytes = [
+    13, 83, 1, 82, 93, 84, 12, 84, 83, 83, 80, 80, 82, 82, 2, 86, 92, 82,
+    84, 83, 81, 82, 86, 2, 93, 80, 82, 83, 94, 80, 83, 84, 92, 86, 92, 82,
+    81, 82, 82, 4, 93, 84, 83, 83, 93, 80, 94, 82, 80, 80, 92, 82, 86, 83,
+    82, 84, 93, 80, 81, 83, 93, 80, 83,
+  ];
+
+  // Cricfy V2 AES-128-CBC keys (a.g / app.cricfy.tv.utils.a.g)
+  static final enc.Key _keyV2 =
+      enc.Key(Uint8List.fromList(utf8.encode('WT1sdkEvUlR4ckd2')));
+  static final enc.IV _ivV2 =
+      enc.IV(Uint8List.fromList(utf8.encode('Q7sKcm9LR4VaX2pN')));
+
   // Tier-1 PlayZ TV AES Keys
   static final enc.Key _keyPx =
       enc.Key(Uint8List.fromList(utf8.encode('cz14RStkN01PVE5w')));
@@ -91,8 +108,9 @@ class StreamDecryptor {
   static final enc.IV _ivTier3 =
       enc.IV(Uint8List.fromList(utf8.encode('k5K4nM8mKlNL7l15')));
 
-  static const String defaultEventsApiUrl =
+  static const String fallbackEventsApiUrl =
       'https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json';
+  static const String defaultEventsApiUrl = v2EventsEndpointUrl;
   static const String defaultEventsProxyUrl = '';
   static const String defaultBaseProUrl = defaultEventsApiUrl;
 
@@ -133,14 +151,58 @@ class StreamDecryptor {
         .hasMatch(cleanPath);
   }
 
+  /// Returns `true` when [rawUrl] points to a signed `getData.php` endpoint.
+  static bool isSignedEventsEndpointUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final cleanPath =
+        trimmed.split('#').first.split('?').first.replaceAll(RegExp(r'/+$'), '').toLowerCase();
+    return cleanPath.endsWith('/getdata.php') || cleanPath == 'getdata.php';
+  }
+
   /// Normalizes an optional URL (`''` stays `''`; directory URLs keep a single
-  /// trailing `/` while direct `.json`/`.txt`/`.m3u` file URLs omit it).
+  /// trailing `/` while direct `.json`/`.txt`/`.m3u`/`.php` file URLs omit it).
   static String normalizeOptionalUrl(String? rawUrl) {
     final trimmed = rawUrl?.trim() ?? '';
     if (trimmed.isEmpty) return '';
     final noTrailingSlash = trimmed.replaceAll(RegExp(r'/+$'), '');
-    if (isDirectFeedFileUrl(noTrailingSlash)) return noTrailingSlash;
+    if (isDirectFeedFileUrl(noTrailingSlash) ||
+        isSignedEventsEndpointUrl(noTrailingSlash)) {
+      return noTrailingSlash;
+    }
     return '$noTrailingSlash/';
+  }
+
+  /// Decodes the embedded Cricfy V2 auth token (`x9.e` XOR 53).
+  static String v2AuthToken() =>
+      String.fromCharCodes(_v2TokenBytes.map((b) => b ^ 53));
+
+  /// Encodes UTF-8 bytes of [text] as lowercase hex XOR `0x5A` (`x9.q0`).
+  static String q0Encode(String text) {
+    final bytes = utf8.encode(text);
+    final sb = StringBuffer();
+    for (final b in bytes) {
+      sb.write(((b ^ 90) & 0xFF).toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
+  /// Builds `getData.php?key=<q0(v2/path)>&hmac=<q0(ts|token)>`.
+  static String buildSignedV2Url(
+    String path, {
+    String? baseUrl,
+    int? timestampSeconds,
+  }) {
+    final rawBase = (baseUrl ?? v2EventsEndpointUrl).trim();
+    final noQuery = rawBase.split('#').first.split('?').first.replaceAll(RegExp(r'/+$'), '');
+    final endpointUrl = isSignedEventsEndpointUrl(noQuery)
+        ? noQuery
+        : '$noQuery/getData.php';
+    final ts = timestampSeconds ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    final cleanPath = path.replaceAll(RegExp(r'^/+'), '');
+    final key = q0Encode('$v2Prefix$cleanPath');
+    final mac = q0Encode('$ts|${v2AuthToken()}');
+    return '$endpointUrl?key=$key&hmac=$mac';
   }
 
   static ({String proxyUrl, String apiUrl}) _splitProxiedBaseUrl(String baseUrl) {
@@ -279,6 +341,7 @@ class StreamDecryptor {
   /// Clears in-memory event and stream caches (e.g., on admin domain swap).
   static void clearEventsCaches() {
     _lastRawEventsData = '';
+    _lastEventsSucceeded = false;
     _cachedLiveEvents = [];
     _streamCache.clear();
     _missingEventCatsBaseUrls.clear();
@@ -310,6 +373,34 @@ class StreamDecryptor {
   ) {
     final encrypter = enc.Encrypter(enc.AES(key, mode: enc.AESMode.cbc));
     return encrypter.decrypt(enc.Encrypted(cipherBytes), iv: iv);
+  }
+
+  static String _swapPairsThenReverse(String text) {
+    final chars = text.split('');
+    for (int i = 0; i < chars.length - 1; i += 2) {
+      final tmp = chars[i];
+      chars[i] = chars[i + 1];
+      chars[i + 1] = tmp;
+    }
+    return chars.reversed.join();
+  }
+
+  /// Decodes a Cricfy GenZ-mode V2 payload (`a.g` equivalent).
+  static String decodeV2(String raw) {
+    final compactRaw = raw.replaceAll(RegExp(r'\s+'), '');
+    final stage1Bytes = base64.decode(base64.normalize(compactRaw));
+    final stage1 = _swapPairsThenReverse(utf8.decode(stage1Bytes));
+    if (!stage1.endsWith(v2Marker)) {
+      throw const FormatException('V2 marker not found');
+    }
+    final innerB64 = stage1
+        .substring(0, stage1.length - v2Marker.length)
+        .replaceAll(RegExp(r'\s+'), '');
+    final ciphertext = Uint8List.fromList(base64.decode(base64.normalize(innerB64)));
+    final plain = _decryptAesCbcBytes(ciphertext, _keyV2, _ivV2);
+    final stage2 = _swapPairsThenReverse(plain);
+    final cleaned = stage2.replaceAll(RegExp(r'[^A-Za-z0-9+/]'), '');
+    return utf8.decode(base64.decode(base64.normalize(cleaned)));
   }
 
   /// Decrypts Tier-1 AES-128-CBC cipher:
@@ -394,6 +485,7 @@ class StreamDecryptor {
     }
 
     final attempts = <String Function()>[
+      () => decodeV2(trimmed),
       () => decryptPx(trimmed),
       () {
         final decoded = _decodeSubstitutionStage(trimmed);
@@ -471,6 +563,7 @@ class StreamDecryptor {
   // ── In-Memory Caches for Instant (0ms) Response ───────────────────
   static final Map<String, ({DateTime cachedAt, String rawPayload, List<Channel> channels})> _streamCache = {};
   static String _lastRawEventsData = '';
+  static bool _lastEventsSucceeded = false;
   static List<SportEvent> _cachedLiveEvents = [];
   static final Set<String> _missingEventCatsBaseUrls = <String>{};
 
@@ -594,6 +687,9 @@ class StreamDecryptor {
         }
       }
 
+      final rawTag = (map['tag'] as String? ?? '').trim();
+      final quality = rawTag.isNotEmpty ? rawTag : 'HD';
+
       channels.add(Channel(
         id: 'live_${safeEventId}_$i',
         name: streamName,
@@ -603,7 +699,7 @@ class StreamDecryptor {
         headers: headers,
         drm: DrmConfig.fromJson(drmMap),
         isLive: true,
-        quality: 'HD',
+        quality: quality,
       ));
     }
     return channels;
@@ -813,8 +909,88 @@ class StreamDecryptor {
     );
   }
 
-  /// Parses and decrypts event payload. Designed to run inside a background isolate.
-  static List<SportEvent> parseEventsFromRaw(String raw) {
+  static SportEvent? _parseListEventEntry(Map<String, dynamic> outerMap) {
+    final Map<String, dynamic> eventMap;
+    if (outerMap.containsKey('event')) {
+      final dynamic inner = outerMap['event'];
+      if (inner is String) {
+        final parsedInner = json.decode(inner);
+        if (parsedInner is! Map) return null;
+        eventMap = Map<String, dynamic>.from(parsedInner);
+      } else if (inner is Map) {
+        eventMap = Map<String, dynamic>.from(inner);
+      } else {
+        return null;
+      }
+    } else {
+      eventMap = Map<String, dynamic>.from(outerMap);
+    }
+
+    if (eventMap['visible'] == false) return null;
+
+    if (outerMap['id'] != null) {
+      eventMap['id'] = outerMap['id'];
+    }
+    if (outerMap['order_index'] != null) {
+      eventMap['order_index'] = outerMap['order_index'];
+    }
+
+    final dynamic rawLinks = outerMap['links'] ?? eventMap['links'];
+    List<dynamic>? decodedLinks;
+    if (rawLinks is List) {
+      decodedLinks = rawLinks;
+    } else if (rawLinks is String) {
+      final trimmed = rawLinks.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          final parsed = json.decode(trimmed);
+          if (parsed is List) {
+            decodedLinks = parsed;
+          }
+        } catch (_) {}
+      } else if (trimmed.isNotEmpty) {
+        eventMap['links'] = trimmed;
+      }
+    }
+
+    if (decodedLinks != null) {
+      final inlineStreams = decodedLinks
+          .whereType<Map>()
+          .map((m) => Map<String, dynamic>.from(m))
+          .toList(growable: false);
+      final linkNames = <String>[];
+      for (final s in inlineStreams) {
+        final name =
+            (s['channel_name'] as String? ?? s['name'] as String? ?? '').trim();
+        final tag = (s['tag'] as String? ?? '').trim();
+        if (name.isEmpty && tag.isEmpty) continue;
+        if (tag.isNotEmpty &&
+            name.isNotEmpty &&
+            !name.toLowerCase().contains(tag.toLowerCase())) {
+          linkNames.add('$name $tag');
+        } else {
+          linkNames.add(name.isNotEmpty ? name : tag);
+        }
+      }
+      final resolvedId = (eventMap['id'] ?? '').toString().replaceAll('/', '_');
+      eventMap['inline_streams'] = inlineStreams;
+      if (linkNames.isNotEmpty) {
+        eventMap['link_names'] = linkNames;
+      }
+      eventMap['links'] =
+          inlineStreams.isNotEmpty && resolvedId.isNotEmpty
+              ? 'inline://$resolvedId'
+              : (inlineStreams.isNotEmpty ? 'inline://event' : null);
+    }
+
+    return SportEvent.fromJson(eventMap);
+  }
+
+  /// Parses and decrypts event payload, distinguishing a valid empty feed from
+  /// a decode/parse failure. Designed to run inside a background isolate.
+  static ({List<SportEvent> events, bool valid}) parseEventsResultFromRaw(
+    String raw,
+  ) {
     try {
       final decrypted = decryptAuto(raw);
       final dynamic decoded = json.decode(decrypted);
@@ -831,44 +1007,29 @@ class StreamDecryptor {
           );
           if (parsed != null) events.add(parsed);
         }
-        return events;
+        return (events: events, valid: true);
       }
 
-      if (decoded is! List) return const [];
+      if (decoded is! List) return const (events: [], valid: false);
 
       final events = <SportEvent>[];
       for (final item in decoded) {
         if (item is! Map) continue;
-        final map = Map<String, dynamic>.from(item);
-
-        // API wraps each item as {"event": "{\"visible\":true,...}"}
-        if (map.containsKey('event')) {
-          final dynamic inner = map['event'];
-          if (inner is String) {
-            try {
-              final parsedInner = json.decode(inner);
-              if (parsedInner is Map) {
-                final eventMap = Map<String, dynamic>.from(parsedInner);
-                if (eventMap['visible'] == false) continue;
-                events.add(SportEvent.fromJson(eventMap));
-              }
-            } catch (_) {}
-          } else if (inner is Map) {
-            final eventMap = Map<String, dynamic>.from(inner);
-            if (eventMap['visible'] == false) continue;
-            events.add(SportEvent.fromJson(eventMap));
-          }
-        } else {
-          if (map['visible'] == false) continue;
-          events.add(SportEvent.fromJson(map));
-        }
+        try {
+          final parsed = _parseListEventEntry(Map<String, dynamic>.from(item));
+          if (parsed != null) events.add(parsed);
+        } catch (_) {}
       }
 
-      return events;
+      return (events: events, valid: true);
     } catch (_) {
-      return const [];
+      return const (events: [], valid: false);
     }
   }
+
+  /// Parses and decrypts event payload. Designed to run inside a background isolate.
+  static List<SportEvent> parseEventsFromRaw(String raw) =>
+      parseEventsResultFromRaw(raw).events;
 
   /// Extracts dynamic `api_url` / `proxy_url` candidates from an `api-url.json`
   /// manifest payload (`{"success": true, "api_url": "...", "proxy_url": "..."}`).
@@ -887,6 +1048,34 @@ class StreamDecryptor {
     }
   }
 
+  static ({String url, Map<String, String> headers}) _resolveEventsRequest(
+    String path,
+    String baseUrl, {
+    int? timestampMs,
+    bool includeNoCache = false,
+  }) {
+    final isSignedV2 = isSignedEventsEndpointUrl(baseUrl);
+    final url = isSignedV2
+        ? buildSignedV2Url(path, baseUrl: baseUrl)
+        : (isDirectFeedFileUrl(baseUrl)
+            ? (timestampMs != null
+                ? '$baseUrl${baseUrl.contains('?') ? '&' : '?'}_t=$timestampMs'
+                : baseUrl)
+            : (timestampMs != null
+                ? '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/$path?_t=$timestampMs'
+                : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/$path'));
+    final headers = <String, String>{
+      'User-Agent': isSignedV2
+          ? 'okhttp/4.12.0'
+          : 'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+      if (includeNoCache) ...const {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache',
+      },
+    };
+    return (url: url, headers: headers);
+  }
+
   /// Fetches raw encrypted `events.txt` from candidate base URLs (`proxy+api`
   /// first, direct `api_url` fallback), resolving any `api-url.json` manifest
   /// and decrypting in a background isolate. Falls back to [defaultEventsApiUrl]
@@ -902,8 +1091,21 @@ class StreamDecryptor {
       customBaseUrl: customBaseUrl,
       fallbackBaseUrls: fallbackBaseUrls,
     );
-    if (httpFetcher == null && !queue.contains(defaultEventsApiUrl)) {
-      queue.add(defaultEventsApiUrl);
+    final isUsingDefaultV2 =
+        (fallbackBaseUrls == null || fallbackBaseUrls.isEmpty) &&
+        (customBaseUrl == null ||
+            normalizeOptionalUrl(customBaseUrl) == defaultEventsApiUrl) &&
+        _activeBaseProUrl == defaultEventsApiUrl;
+    if (isUsingDefaultV2 && !queue.contains(fallbackEventsApiUrl)) {
+      queue.add(fallbackEventsApiUrl);
+    }
+    if (httpFetcher == null) {
+      if (!queue.contains(defaultEventsApiUrl)) {
+        queue.add(defaultEventsApiUrl);
+      }
+      if (!queue.contains(fallbackEventsApiUrl)) {
+        queue.add(fallbackEventsApiUrl);
+      }
     }
 
     final visited = <String>{};
@@ -912,22 +1114,19 @@ class StreamDecryptor {
       httpFetcher,
       timeout: const Duration(seconds: 12),
     );
-    const headers = <String, String>{
-      'User-Agent':
-          'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-      'Cache-Control': 'no-cache, no-store, must-revalidate',
-      'Pragma': 'no-cache',
-    };
 
     for (int i = 0; i < queue.length; i++) {
       final baseUrl = queue[i];
       if (!visited.add(baseUrl)) continue;
 
-      final url = isDirectFeedFileUrl(baseUrl)
-          ? '$baseUrl${baseUrl.contains('?') ? '&' : '?'}_t=$timestamp'
-          : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/events.txt?_t=$timestamp';
+      final request = _resolveEventsRequest(
+        'events.txt',
+        baseUrl,
+        timestampMs: timestamp,
+        includeNoCache: true,
+      );
       try {
-        final response = await fetch(url, headers);
+        final response = await fetch(request.url, request.headers);
         if (response.statusCode < 200 || response.statusCode >= 300) {
           continue;
         }
@@ -949,7 +1148,7 @@ class StreamDecryptor {
         // Fast zero-cost return if backend payload hasn't changed
         if (!forceRefresh &&
             raw == _lastRawEventsData &&
-            _cachedLiveEvents.isNotEmpty) {
+            _lastEventsSucceeded) {
           return (
             events: List<SportEvent>.from(_cachedLiveEvents),
             changed: false,
@@ -958,13 +1157,14 @@ class StreamDecryptor {
         }
 
         // Offload heavy crypto + JSON decodes to background worker isolate
-        final parsedEvents = await compute(StreamDecryptor.parseEventsFromRaw, raw);
-        if (parsedEvents.isNotEmpty) {
+        final parsed = await compute(StreamDecryptor.parseEventsResultFromRaw, raw);
+        if (parsed.valid) {
           final payloadChanged = raw != _lastRawEventsData;
           _lastRawEventsData = raw;
-          _cachedLiveEvents = parsedEvents;
+          _lastEventsSucceeded = true;
+          _cachedLiveEvents = parsed.events;
           return (
-            events: List<SportEvent>.from(parsedEvents),
+            events: List<SportEvent>.from(parsed.events),
             changed: payloadChanged,
             succeeded: true,
           );
@@ -1014,15 +1214,11 @@ class StreamDecryptor {
       return const {};
     }
 
-    final url = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/event_cats.txt';
+    final request = _resolveEventsRequest('event_cats.txt', baseUrl);
     final fetch = _resolveFetcher(httpFetcher);
-    const headers = <String, String>{
-      'User-Agent':
-          'Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-    };
 
     try {
-      final response = await fetch(url, headers);
+      final response = await fetch(request.url, request.headers);
       if (response.statusCode == 404) {
         _missingEventCatsBaseUrls.add(baseUrl);
         return const {};
@@ -1043,18 +1239,25 @@ class StreamDecryptor {
         }
       } else if (decoded is List) {
         for (final item in decoded) {
-          if (item is Map && item.containsKey('cat')) {
+          if (item is! Map) continue;
+          Map<String, dynamic>? catMap;
+          if (item.containsKey('cat')) {
             final dynamic catData = item['cat'];
             if (catData is String) {
               try {
-                final catMap = json.decode(catData);
-                if (catMap is Map &&
-                    catMap['name'] != null &&
-                    catMap['logo'] != null) {
-                  result[catMap['name'].toString()] = catMap['logo'].toString();
-                }
+                final parsed = json.decode(catData);
+                if (parsed is Map) catMap = Map<String, dynamic>.from(parsed);
               } catch (_) {}
+            } else if (catData is Map) {
+              catMap = Map<String, dynamic>.from(catData);
             }
+          } else {
+            catMap = Map<String, dynamic>.from(item);
+          }
+          if (catMap != null &&
+              catMap['name'] != null &&
+              catMap['logo'] != null) {
+            result[catMap['name'].toString()] = catMap['logo'].toString();
           }
         }
       }
