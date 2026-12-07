@@ -8,6 +8,7 @@ import '../../../core/typography.dart';
 import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
 import '../../../providers/theme_provider.dart';
+import '../../../services/playback/iptv_playback_launcher.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../../../widgets/tv_modal.dart';
 import '../../iptv/widgets/iptv_category_sheets.dart';
@@ -343,7 +344,7 @@ class IptvSettingsScreen extends ConsumerWidget {
                   subtitle: 'Copy playlist configuration JSON to clipboard',
                   onTap: () async {
                     HapticFeedback.lightImpact();
-                    final jsonStr = ref
+                    final jsonStr = await ref
                         .read(iptvPlaylistsProvider.notifier)
                         .exportBackupJson();
                     await Clipboard.setData(ClipboardData(text: jsonStr));
@@ -658,14 +659,15 @@ class _BackgroundPickerSheetState
 
 // ─── Import Backup Dialog ───────────────────────────────────────────────────
 
-class _ImportBackupDialog extends StatefulWidget {
+class _ImportBackupDialog extends ConsumerStatefulWidget {
   const _ImportBackupDialog();
 
   @override
-  State<_ImportBackupDialog> createState() => _ImportBackupDialogState();
+  ConsumerState<_ImportBackupDialog> createState() =>
+      _ImportBackupDialogState();
 }
 
-class _ImportBackupDialogState extends State<_ImportBackupDialog> {
+class _ImportBackupDialogState extends ConsumerState<_ImportBackupDialog> {
   final _controller = TextEditingController();
 
   @override
@@ -678,13 +680,14 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final themeMode = ref.watch(activeThemeModeProvider);
 
     return AlertDialog(
-      backgroundColor: const Color(0xFF161616),
+      backgroundColor: themeMode.surfaceContainerHigh,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(20),
-        side: const BorderSide(color: Color(0x1AFFFFFF), width: 1),
+        side: BorderSide(color: themeMode.dividerColor, width: 1),
       ),
       titlePadding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
       contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
@@ -707,21 +710,21 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
           fontSize: 13,
         ),
         decoration: InputDecoration(
-          hintText: 'Paste exported IPTV backup JSON array...',
+          hintText: 'Paste exported IPTV backup JSON...',
           hintStyle: TextStyle(
             fontFamily: GoPlayType.family,
             color: cs.onSurfaceVariant.withValues(alpha: 0.5),
             fontSize: 13,
           ),
           filled: true,
-          fillColor: const Color(0xFF0F0F0F),
+          fillColor: themeMode.cardColor,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: Color(0x1AFFFFFF)),
+            borderSide: BorderSide(color: themeMode.dividerColor),
           ),
           enabledBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: Color(0x1AFFFFFF)),
+            borderSide: BorderSide(color: themeMode.dividerColor),
           ),
           focusedBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(12),

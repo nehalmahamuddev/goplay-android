@@ -405,7 +405,49 @@ class IptvBookmarkItem {
   }
 }
 
-/// Data model representing a user-managed IPTV playlist or connection
+/// Lazy-loaded Xtream Codes series episode resolved on tap (`get_series_info`).
+class XtreamSeriesEpisode {
+  final String episodeId;
+  final int seasonNumber;
+  final int episodeNumber;
+  final String title;
+  final String? containerExtension;
+  final String? duration;
+  final String? plot;
+  final String? poster;
+  final Channel playableChannel;
+
+  const XtreamSeriesEpisode({
+    required this.episodeId,
+    required this.seasonNumber,
+    required this.episodeNumber,
+    required this.title,
+    this.containerExtension,
+    this.duration,
+    this.plot,
+    this.poster,
+    required this.playableChannel,
+  });
+}
+
+/// Season grouping for lazy-loaded Xtream Codes series episodes.
+class XtreamSeriesSeason {
+  final int seasonNumber;
+  final String name;
+  final List<XtreamSeriesEpisode> episodes;
+
+  const XtreamSeriesSeason({
+    required this.seasonNumber,
+    required this.name,
+    required this.episodes,
+  });
+}
+
+/// Data model representing a user-managed IPTV playlist or connection.
+///
+/// When stored in the split metadata box, [channels] is empty and [channelCount]
+/// reflects the persisted count while actual [Channel] rows live in the lazy
+/// channel storage box.
 class IptvPlaylist {
   final String id;
   final String name;
@@ -415,7 +457,6 @@ class IptvPlaylist {
   final String? password;
   final String? macAddress;
   final String? epgUrl;
-  final String? dohEndpoint;
   final String? userAgent;
   final String? referer;
   final String? cookie;
@@ -434,6 +475,11 @@ class IptvPlaylist {
   final String? parserType;
   final String? stalkerToken;
   final String? stalkerExpiry;
+  final String? xtreamExpiry;
+  final String? localFileName;
+  final String? etag;
+  final String? lastModified;
+  final String? contentHash;
   final DateTime addedAt;
   final DateTime? lastSync;
   final int channelCount;
@@ -448,7 +494,6 @@ class IptvPlaylist {
     this.password,
     this.macAddress,
     this.epgUrl,
-    this.dohEndpoint,
     this.userAgent,
     this.referer,
     this.cookie,
@@ -467,6 +512,11 @@ class IptvPlaylist {
     this.parserType,
     this.stalkerToken,
     this.stalkerExpiry,
+    this.xtreamExpiry,
+    this.localFileName,
+    this.etag,
+    this.lastModified,
+    this.contentHash,
     required this.addedAt,
     this.lastSync,
     this.channelCount = 0,
@@ -480,20 +530,68 @@ class IptvPlaylist {
 
   bool get hasRemoteEndpoint => isRemoteSource && url.trim().isNotEmpty;
 
-  bool get isCacheFresh =>
-      channels.isNotEmpty &&
-      lastSync != null &&
-      DateTime.now().difference(lastSync!).inHours < 24;
+  /// True when this playlist can be re-fetched from a remote endpoint or
+  /// re-read from a persisted local file path (false for built-in demo packs,
+  /// pasted raw M3U text, and single direct streams).
+  bool get canResync {
+    if (hasRemoteEndpoint) return true;
+    if (sourceType == IptvSourceType.m3uFile) {
+      final trimmed = url.trim();
+      if (trimmed.isEmpty || trimmed.contains('\n')) return false;
+      return trimmed.startsWith('/') ||
+          trimmed.startsWith('file://') ||
+          RegExp(r'^[a-zA-Z]:[/\\]').hasMatch(trimmed);
+    }
+    return false;
+  }
 
-  /// Whether a remote playlist should re-fetch fresh channel links/tokens in the
-  /// background on open while showing cached channels immediately.
+  /// Human-readable source subtitle suitable for cards and info dialogs
+  /// (avoids rendering raw pasted M3U text).
+  String get displaySourceLabel {
+    if (sourceType == IptvSourceType.m3uFile) {
+      if (localFileName != null && localFileName!.trim().isNotEmpty) {
+        return localFileName!.trim();
+      }
+      final trimmed = url.trim();
+      if (trimmed.isEmpty || trimmed.contains('\n') || trimmed.startsWith('#')) {
+        return 'Local M3U / JSON Playlist';
+      }
+      final sep = trimmed.lastIndexOf(RegExp(r'[/\\]'));
+      return sep >= 0 && sep < trimmed.length - 1
+          ? trimmed.substring(sep + 1)
+          : trimmed;
+    }
+    return url;
+  }
+
+  /// Effective persisted count even when [channels] have not been hydrated yet.
+  int get effectiveChannelCount =>
+      channelCount > 0 ? channelCount : channels.length;
+
+  bool get isCacheFresh =>
+      effectiveChannelCount > 0 &&
+      lastSync != null &&
+      DateTime.now().difference(lastSync!) < const Duration(hours: 24);
+
+  /// Whether a remote playlist should revalidate in the background.
+  ///
+  /// Strictly honors [cacheEnabled] (24-hour freshness window when enabled).
   bool needsBackgroundRevalidation({
-    Duration maxAge = const Duration(minutes: 2),
+    bool cacheEnabled = true,
+    Duration maxAge = const Duration(hours: 24),
   }) {
     if (!hasRemoteEndpoint) return false;
-    if (channels.isEmpty || lastSync == null) return true;
+    if (effectiveChannelCount == 0 || lastSync == null) return true;
+    if (!cacheEnabled) return true;
     return DateTime.now().difference(lastSync!) >= maxAge;
   }
+
+  /// Returns a lightweight metadata-only copy without embedded [channels],
+  /// preserving [channelCount].
+  IptvPlaylist withoutChannels() => copyWith(
+        channelCount: effectiveChannelCount,
+        channels: const [],
+      );
 
   IptvPlaylist copyWith({
     String? id,
@@ -504,13 +602,14 @@ class IptvPlaylist {
     String? password,
     String? macAddress,
     String? epgUrl,
-    String? dohEndpoint,
+    bool clearEpgUrl = false,
     String? userAgent,
     String? referer,
     String? cookie,
     String? origin,
     String? manifestType,
     DrmConfig? drm,
+    bool clearDrm = false,
     Map<String, String>? headers,
     bool? importLive,
     bool? importVod,
@@ -523,6 +622,11 @@ class IptvPlaylist {
     String? parserType,
     String? stalkerToken,
     String? stalkerExpiry,
+    String? xtreamExpiry,
+    String? localFileName,
+    String? etag,
+    String? lastModified,
+    String? contentHash,
     DateTime? addedAt,
     DateTime? lastSync,
     int? channelCount,
@@ -536,14 +640,13 @@ class IptvPlaylist {
       username: username ?? this.username,
       password: password ?? this.password,
       macAddress: macAddress ?? this.macAddress,
-      epgUrl: epgUrl ?? this.epgUrl,
-      dohEndpoint: dohEndpoint ?? this.dohEndpoint,
+      epgUrl: clearEpgUrl ? null : (epgUrl ?? this.epgUrl),
       userAgent: userAgent ?? this.userAgent,
       referer: referer ?? this.referer,
       cookie: cookie ?? this.cookie,
       origin: origin ?? this.origin,
       manifestType: manifestType ?? this.manifestType,
-      drm: drm ?? this.drm,
+      drm: clearDrm ? null : (drm ?? this.drm),
       headers: headers ?? this.headers,
       importLive: importLive ?? this.importLive,
       importVod: importVod ?? this.importVod,
@@ -556,6 +659,11 @@ class IptvPlaylist {
       parserType: parserType ?? this.parserType,
       stalkerToken: stalkerToken ?? this.stalkerToken,
       stalkerExpiry: stalkerExpiry ?? this.stalkerExpiry,
+      xtreamExpiry: xtreamExpiry ?? this.xtreamExpiry,
+      localFileName: localFileName ?? this.localFileName,
+      etag: etag ?? this.etag,
+      lastModified: lastModified ?? this.lastModified,
+      contentHash: contentHash ?? this.contentHash,
       addedAt: addedAt ?? this.addedAt,
       lastSync: lastSync ?? this.lastSync,
       channelCount: channelCount ?? this.channelCount,
@@ -563,7 +671,8 @@ class IptvPlaylist {
     );
   }
 
-  Map<String, dynamic> toJson() => {
+  /// Serializes lightweight metadata without the [channels] array.
+  Map<String, dynamic> toMetadataJson() => {
         'id': id,
         'name': name,
         'sourceType': sourceType.name,
@@ -572,7 +681,6 @@ class IptvPlaylist {
         if (password != null) 'password': password,
         if (macAddress != null) 'macAddress': macAddress,
         if (epgUrl != null) 'epgUrl': epgUrl,
-        if (dohEndpoint != null) 'dohEndpoint': dohEndpoint,
         if (userAgent != null) 'userAgent': userAgent,
         if (referer != null) 'referer': referer,
         if (cookie != null) 'cookie': cookie,
@@ -591,9 +699,18 @@ class IptvPlaylist {
         if (parserType != null) 'parserType': parserType,
         if (stalkerToken != null) 'stalkerToken': stalkerToken,
         if (stalkerExpiry != null) 'stalkerExpiry': stalkerExpiry,
+        if (xtreamExpiry != null) 'xtreamExpiry': xtreamExpiry,
+        if (localFileName != null) 'localFileName': localFileName,
+        if (etag != null) 'etag': etag,
+        if (lastModified != null) 'lastModified': lastModified,
+        if (contentHash != null) 'contentHash': contentHash,
         'addedAt': addedAt.toIso8601String(),
         if (lastSync != null) 'lastSync': lastSync!.toIso8601String(),
-        'channelCount': channelCount,
+        'channelCount': effectiveChannelCount,
+      };
+
+  Map<String, dynamic> toJson() => {
+        ...toMetadataJson(),
         'channels': channels.map((c) => c.toJson()).toList(),
       };
 
@@ -621,7 +738,6 @@ class IptvPlaylist {
       password: json['password'] as String?,
       macAddress: json['macAddress'] as String?,
       epgUrl: json['epgUrl'] as String?,
-      dohEndpoint: json['dohEndpoint'] as String?,
       userAgent: json['userAgent'] as String?,
       referer: json['referer'] as String?,
       cookie: json['cookie'] as String?,
@@ -630,7 +746,9 @@ class IptvPlaylist {
       drm: DrmConfig.fromJson(json['drm']),
       headers: json['headers'] is Map
           ? Map<String, String>.from(
-              (json['headers'] as Map).map((k, v) => MapEntry(k.toString(), v.toString())))
+              (json['headers'] as Map)
+                  .map((k, v) => MapEntry(k.toString(), v.toString())),
+            )
           : const {},
       importLive: json['importLive'] as bool? ?? true,
       importVod: json['importVod'] as bool? ?? true,
@@ -643,13 +761,19 @@ class IptvPlaylist {
       parserType: json['parserType'] as String?,
       stalkerToken: json['stalkerToken'] as String?,
       stalkerExpiry: json['stalkerExpiry'] as String?,
+      xtreamExpiry: json['xtreamExpiry'] as String?,
+      localFileName: json['localFileName'] as String?,
+      etag: json['etag'] as String?,
+      lastModified: json['lastModified'] as String?,
+      contentHash: json['contentHash'] as String?,
       addedAt: json['addedAt'] != null
           ? DateTime.tryParse(json['addedAt'] as String) ?? DateTime.now()
           : DateTime.now(),
       lastSync: json['lastSync'] != null
           ? DateTime.tryParse(json['lastSync'] as String)
           : null,
-      channelCount: json['channelCount'] as int? ?? parsedChannels.length,
+      channelCount:
+          (json['channelCount'] as num?)?.toInt() ?? parsedChannels.length,
       channels: parsedChannels,
     );
   }

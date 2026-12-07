@@ -5,18 +5,26 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import '../../../core/theme.dart';
 import '../../../core/typography.dart';
+import '../../../models/app_theme_options.dart';
 import '../../../models/channel.dart';
 import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
 import '../../../providers/theme_provider.dart';
-import '../../../services/iptv_service.dart';
+import '../../../services/iptv/iptv_catalog_index.dart';
+import '../../../services/iptv/iptv_epg_index.dart';
+import '../../../services/iptv/iptv_source_engine.dart';
+import '../../../services/playback/iptv_playback_launcher.dart';
 import '../../../services/tv_service.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../../../widgets/tv_modal.dart';
 import 'iptv_category_sheets.dart';
 import 'iptv_svg_icon.dart';
 import 'iptv_view_settings_sheet.dart';
+
+final DateFormat _kEpgTimeFormat = DateFormat('HH:mm');
+final RegExp _kLogoSplitRegex = RegExp(r'\s+');
 
 /// Full-screen channel browser matching the APK opened playlist activity
 /// (`All (N)` / group tabs, horizontal swipe via TabBarView, 300ms title search,
@@ -73,20 +81,19 @@ class _IptvChannelBrowserSheetState
     if (playlist.epgUrl != null && playlist.epgUrl!.isNotEmpty) {
       unawaited(ref.read(iptvEpgProvider.notifier).loadEpgForPlaylist(playlist));
     }
+    unawaited(ref.read(iptvEpgProvider.notifier).ensureGlobalSourcesLoaded());
 
     if (!playlist.hasRemoteEndpoint) return;
 
-    // Show cached channels immediately while keeping frequently-updating
-    // playlists fresh via stale-while-revalidate background sync.
-    final mustSyncImmediately =
-        !settings.cacheEnabled || !playlist.isCacheFresh;
-    final shouldRevalidateInBackground =
-        playlist.needsBackgroundRevalidation(maxAge: const Duration(minutes: 2));
-
-    if (mustSyncImmediately || shouldRevalidateInBackground) {
+    // Strictly honor the 24-hour Smart Cache setting; revalidate only when
+    // cache is disabled, empty, or past its 24h freshness window.
+    if (playlist.needsBackgroundRevalidation(
+      cacheEnabled: settings.cacheEnabled,
+    )) {
       await _refreshPlaylist(
+        force: false,
         silentOnSuccess: true,
-        silentOnError: playlist.channels.isNotEmpty,
+        silentOnError: playlist.effectiveChannelCount > 0,
       );
     }
   }
@@ -166,6 +173,7 @@ class _IptvChannelBrowserSheetState
   }
 
   Future<void> _refreshPlaylist({
+    bool force = true,
     bool silentOnSuccess = false,
     bool silentOnError = false,
   }) async {
@@ -173,24 +181,21 @@ class _IptvChannelBrowserSheetState
     final current = ref.read(selectedIptvPlaylistProvider) ?? widget.playlist;
     setState(() {
       _isRefreshing = true;
-      _syncProgress = 0.20;
+      _syncProgress = 0.25;
     });
 
     try {
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      if (mounted) setState(() => _syncProgress = 0.52);
-
       final refreshed = await ref
           .read(iptvPlaylistsProvider.notifier)
-          .refreshPlaylist(current.id);
+          .refreshPlaylist(current.id, force: force);
 
-      if (mounted) setState(() => _syncProgress = 0.90);
+      if (mounted) setState(() => _syncProgress = 0.92);
 
       if (mounted && refreshed != null && !silentOnSuccess) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Synced ${refreshed.channels.length} channels',
+              'Synced ${refreshed.effectiveChannelCount} channels',
             ),
             behavior: SnackBarBehavior.floating,
             duration: const Duration(seconds: 2),
@@ -201,8 +206,10 @@ class _IptvChannelBrowserSheetState
       if (mounted && !silentOnError) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Sync failed: $e'),
-            backgroundColor: const Color(0xFFB3261E),
+            content: Text(
+              'Sync failed: ${e.toString().replaceFirst(RegExp(r'^Bad state:\s*'), '')}',
+            ),
+            backgroundColor: GoPlayTheme.error,
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -215,6 +222,27 @@ class _IptvChannelBrowserSheetState
         });
       }
     }
+  }
+
+  Future<void> _onChannelTap(
+    Channel ch,
+    List<Channel> scope,
+    IptvPlaylist activePlaylist,
+  ) async {
+    if (isXtreamSeriesChannel(ch)) {
+      await IptvSeriesEpisodesSheet.show(
+        context,
+        playlist: activePlaylist,
+        seriesChannel: ch,
+      );
+      return;
+    }
+    await launchIptvChannelPlayback(
+      context,
+      ref,
+      channel: ch,
+      scopeChannels: scope,
+    );
   }
 
   Future<void> _handleBookmarkTap(
@@ -336,30 +364,12 @@ class _IptvChannelBrowserSheetState
             ? selectedFromState
             : widget.playlist;
 
-    final settings = ref.watch(iptvSettingsProvider);
-    final groupsFromProvider = ref.watch(iptvGroupedCategoriesProvider);
-    final groups = groupsFromProvider.isNotEmpty ||
-            selectedFromState?.id == activePlaylist.id
-        ? groupsFromProvider
-        : buildGroupedCategories(
-            activePlaylist.channels,
-            sortByCountDesc: settings.sortCategoriesByCount,
-            hideAllCategory:
-                activePlaylist.hideAllCategory || settings.hideAllCategory,
-          );
+    final catalogAsync = ref.watch(iptvCatalogIndexProvider(activePlaylist.id));
+    final catalog = catalogAsync.value ?? IptvChannelCatalogIndex.empty;
+    final groups = catalog.categories;
+    final isLoadingChannels = catalogAsync.isLoading && catalog.isEmpty;
 
     _ensureTabController(groups);
-
-    final searchQuery = ref.watch(iptvSearchQueryProvider);
-    final viewConfigs = ref.watch(iptvViewConfigsProvider);
-    final viewConfig = viewConfigs[activePlaylist.id] ??
-        viewConfigs['default'] ??
-        const IptvViewConfig();
-
-    final bookmarks = ref.watch(iptvBookmarksProvider);
-    final epgMap = ref.watch(iptvEpgProvider)[activePlaylist.id];
-    ref.watch(iptvEpgClockProvider);
-    final now = DateTime.now();
 
     final tc = _tabController;
     final activeTitle = (tc != null &&
@@ -646,25 +656,30 @@ class _IptvChannelBrowserSheetState
             ];
           },
           body: groups.isEmpty || tc == null
-              ? (_isRefreshing
+              ? ((_isRefreshing || isLoadingChannels)
                   ? _buildLoadingState(
                       accentColor.color,
                       themeMode.onSurfaceColor,
                       themeMode.onSurfaceMutedColor,
                     )
-                  : _buildEmptyState(hasSearch: false))
+                  : _buildEmptyState(
+                      hasSearch: false,
+                      themeMode: themeMode,
+                    ))
               : TabBarView(
                   controller: tc,
                   children: [
-                    for (final group in groups)
-                      _buildTabContent(
-                        group: group,
-                        activePlaylist: activePlaylist,
-                        searchQuery: searchQuery,
-                        viewConfig: viewConfig,
-                        bookmarks: bookmarks,
-                        epgMap: epgMap,
-                        now: now,
+                    for (var i = 0; i < groups.length; i++)
+                      _CategoryTabView(
+                        key: ValueKey('${activePlaylist.id}_tab_${groups[i].title}'),
+                        playlist: activePlaylist,
+                        tabIndex: i,
+                        group: groups[i],
+                        onRefresh: _refreshPlaylist,
+                        onTapChannel: (ch, scope) =>
+                            _onChannelTap(ch, scope, activePlaylist),
+                        onBookmarkTap: (ch, isBookmarked) =>
+                            _handleBookmarkTap(ch, activePlaylist, isBookmarked),
                       ),
                   ],
                 ),
@@ -673,18 +688,185 @@ class _IptvChannelBrowserSheetState
     );
   }
 
-  Widget _buildTabContent({
-    required IptvGroupedCategory group,
-    required IptvPlaylist activePlaylist,
-    required String searchQuery,
-    required IptvViewConfig viewConfig,
-    required Map<String, IptvBookmarkItem> bookmarks,
-    required Map<String, List<IptvEpgProgramme>>? epgMap,
-    required DateTime now,
+  Widget _buildLoadingState(
+    Color accentColor,
+    Color onSurfaceColor,
+    Color onSurfaceMutedColor,
+  ) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: accentColor),
+            const SizedBox(height: 16),
+            Text(
+              'Loading playlist channels...',
+              style: TextStyle(
+                fontFamily: GoPlayType.family,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: onSurfaceColor,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Preparing indexed channel categories',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: GoPlayType.family,
+                fontSize: 12.5,
+                color: onSurfaceMutedColor,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyState({
+    required bool hasSearch,
+    required AppThemeMode themeMode,
   }) {
-    final channels = filterIptvCategoryChannels(group.channels, searchQuery);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              hasSearch ? Icons.search_off_rounded : Icons.live_tv_rounded,
+              size: 46,
+              color: themeMode.onSurfaceMutedColor,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              hasSearch ? 'No matching channels' : 'No channels in this playlist',
+              style: TextStyle(
+                fontFamily: GoPlayType.family,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: themeMode.onSurfaceColor,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              hasSearch
+                  ? 'Try clearing or shortening your title filter.'
+                  : 'Tap Re-sync Now or pull down to fetch channels from source.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: GoPlayType.family,
+                fontSize: 12.5,
+                color: themeMode.onSurfaceMutedColor,
+              ),
+            ),
+            if (!hasSearch && widget.playlist.hasRemoteEndpoint) ...[
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: _isRefreshing ? null : () => _refreshPlaylist(),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Re-sync Now'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Dedicated lazy tab child widget mounted by `TabBarView` ONLY for the active
+/// (and adjacent swipe) category tab. Filters only its own tab using the
+/// pre-indexed `Channel.searchIndex` and subscribes to the `autoDispose`
+/// 60-second EPG clock ONLY when the playlist actually has matched EPG data.
+class _CategoryTabView extends ConsumerWidget {
+  final IptvPlaylist playlist;
+  final int tabIndex;
+  final IptvGroupedCategory group;
+  final Future<void> Function() onRefresh;
+  final Future<void> Function(Channel ch, List<Channel> scope) onTapChannel;
+  final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
+
+  const _CategoryTabView({
+    super.key,
+    required this.playlist,
+    required this.tabIndex,
+    required this.group,
+    required this.onRefresh,
+    required this.onTapChannel,
+    required this.onBookmarkTap,
+  });
+
+  String _groupLabel(Channel ch) =>
+      (ch.category != null && ch.category!.trim().isNotEmpty)
+          ? ch.category!.trim()
+          : 'Undefined';
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final themeMode = ref.watch(activeThemeModeProvider);
+    final accentColor = ref.watch(activeAccentColorProvider);
+    final searchQuery = ref.watch(iptvSearchQueryProvider);
+    final viewConfig = ref.watch(
+      iptvViewConfigsProvider.select(
+        (m) => m[playlist.id] ?? m['default'] ?? const IptvViewConfig(),
+      ),
+    );
+    final bookmarks = ref.watch(iptvBookmarksProvider);
+    final epgIndex = ref.watch(iptvEpgIndexProvider(playlist.id));
+
+    // Only activate the autoDispose 60s clock when this playlist has EPG data.
+    final DateTime now;
+    if (epgIndex.isNotEmpty) {
+      now = ref.watch(iptvEpgClockProvider).value ?? DateTime.now();
+    } else {
+      now = DateTime.now();
+    }
+
+    final channels = IptvChannelCatalogIndex.filterChannels(
+      group.channels,
+      searchQuery,
+    );
+
     if (channels.isEmpty) {
-      return _buildEmptyState(hasSearch: searchQuery.trim().isNotEmpty);
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.search_off_rounded,
+                size: 46,
+                color: themeMode.onSurfaceMutedColor,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No matching channels',
+                style: TextStyle(
+                  fontFamily: GoPlayType.family,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: themeMode.onSurfaceColor,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Try clearing or shortening your title filter.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: GoPlayType.family,
+                  fontSize: 12.5,
+                  color: themeMode.onSurfaceMutedColor,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
     }
 
     final Widget content;
@@ -697,12 +879,14 @@ class _IptvChannelBrowserSheetState
           itemBuilder: (context, index) {
             final ch = channels[index];
             return _buildListCard(
+              context: context,
               ch: ch,
               scope: channels,
-              activePlaylist: activePlaylist,
               isBookmarked: bookmarks.containsKey(ch.id),
-              epgMap: epgMap,
+              epgIndex: epgIndex,
               now: now,
+              themeMode: themeMode,
+              accentColor: accentColor,
             );
           },
         );
@@ -711,7 +895,8 @@ class _IptvChannelBrowserSheetState
       case IptvDisplayMode.poster:
         final cols = viewConfig.spanCount.clamp(1, 12);
         final ratio =
-            IptvPosterRatioPreset.byIndex(viewConfig.posterRatioIndex).aspectRatio;
+            IptvPosterRatioPreset.byIndex(viewConfig.posterRatioIndex)
+                .aspectRatio;
         content = GridView.builder(
           padding: const EdgeInsets.fromLTRB(8, 8, 8, 24),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -724,12 +909,14 @@ class _IptvChannelBrowserSheetState
           itemBuilder: (context, index) {
             final ch = channels[index];
             return _buildPosterCard(
+              context: context,
               ch: ch,
               scope: channels,
-              activePlaylist: activePlaylist,
               isBookmarked: bookmarks.containsKey(ch.id),
-              epgMap: epgMap,
+              epgIndex: epgIndex,
               now: now,
+              themeMode: themeMode,
+              accentColor: accentColor,
             );
           },
         );
@@ -749,12 +936,14 @@ class _IptvChannelBrowserSheetState
           itemBuilder: (context, index) {
             final ch = channels[index];
             return _buildSquareCard(
+              context: context,
               ch: ch,
               scope: channels,
-              activePlaylist: activePlaylist,
               isBookmarked: bookmarks.containsKey(ch.id),
-              epgMap: epgMap,
+              epgIndex: epgIndex,
               now: now,
+              themeMode: themeMode,
+              accentColor: accentColor,
             );
           },
         );
@@ -774,84 +963,53 @@ class _IptvChannelBrowserSheetState
           itemBuilder: (context, index) {
             final ch = channels[index];
             return _buildGridCard(
+              context: context,
               ch: ch,
               scope: channels,
-              activePlaylist: activePlaylist,
               isBookmarked: bookmarks.containsKey(ch.id),
-              epgMap: epgMap,
+              epgIndex: epgIndex,
               now: now,
+              themeMode: themeMode,
+              accentColor: accentColor,
             );
           },
         );
         break;
     }
 
-    final accentColor = ref.watch(activeAccentColorProvider);
     return RefreshIndicator(
-      onRefresh: () => _refreshPlaylist(),
+      onRefresh: onRefresh,
       color: accentColor.color,
       child: content,
     );
   }
 
-  List<IptvEpgProgramme> _programmesFor(
-    Channel ch,
-    Map<String, List<IptvEpgProgramme>>? epgMap,
-  ) {
-    if (epgMap == null || epgMap.isEmpty) return const [];
-    return lookupEpgProgrammesForChannel(ch, epgMap);
-  }
-
-  IptvEpgProgramme? _liveProgramme(
-    List<IptvEpgProgramme> progs,
-    DateTime now,
-  ) {
-    for (final p in progs) {
-      if (p.isLiveAt(now)) return p;
-    }
-    return null;
-  }
-
-  String _groupLabel(Channel ch) =>
-      (ch.category != null && ch.category!.trim().isNotEmpty)
-          ? ch.category!.trim()
-          : 'Undefined';
-
   Widget _buildGridCard({
+    required BuildContext context,
     required Channel ch,
     required List<Channel> scope,
-    required IptvPlaylist activePlaylist,
     required bool isBookmarked,
-    required Map<String, List<IptvEpgProgramme>>? epgMap,
+    required IptvEpgIndex epgIndex,
     required DateTime now,
+    required AppThemeMode themeMode,
+    required AppAccentColor accentColor,
   }) {
-    final themeMode = ref.watch(activeThemeModeProvider);
-    final accentColor = ref.watch(activeAccentColorProvider);
-    final progs = _programmesFor(ch, epgMap);
-    final liveProg = _liveProgramme(progs, now);
+    final liveProg = epgIndex.liveProgrammeAt(ch, now);
     final groupLabel = _groupLabel(ch);
-    final subtitle =
-        liveProg != null ? liveProg.title : 'No TV guide available | $groupLabel';
+    final isSeries = isXtreamSeriesChannel(ch);
+    final subtitle = liveProg != null
+        ? liveProg.title
+        : (isSeries ? 'Series • Tap for episodes' : 'No TV guide available | $groupLabel');
 
     return TvFocusable(
       excludeChildFocus: true,
       borderRadius: BorderRadius.circular(10),
-      onTap: () => launchIptvChannelPlayback(
-        context,
-        ref,
-        channel: ch,
-        scopeChannels: scope,
-      ),
+      onTap: () => onTapChannel(ch, scope),
       onLongPress: () => IptvEpgInfoBottomSheet.show(
         context,
         channel: ch,
-        programmes: progs,
-        onPlay: () => launchIptvChannelPlayback(
-          context,
-          ref,
-          channel: ch,
-          scopeChannels: scope,
-        ),
+        programmes: epgIndex.programmesFor(ch),
+        onPlay: () => onTapChannel(ch, scope),
       ),
       child: Material(
         color: themeMode.cardColor,
@@ -873,8 +1031,7 @@ class _IptvChannelBrowserSheetState
                     right: 2,
                     child: _BookmarkHeartButton(
                       isBookmarked: isBookmarked,
-                      onTap: () =>
-                          _handleBookmarkTap(ch, activePlaylist, isBookmarked),
+                      onTap: () => onBookmarkTap(ch, isBookmarked),
                     ),
                   ),
                 ],
@@ -909,7 +1066,7 @@ class _IptvChannelBrowserSheetState
                           fontFamily: GoPlayType.family,
                           fontSize: 11.2,
                           height: 1.22,
-                          color: liveProg != null
+                          color: (liveProg != null || isSeries)
                               ? accentColor.color
                               : themeMode.onSurfaceMutedColor,
                         ),
@@ -940,42 +1097,31 @@ class _IptvChannelBrowserSheetState
   }
 
   Widget _buildListCard({
+    required BuildContext context,
     required Channel ch,
     required List<Channel> scope,
-    required IptvPlaylist activePlaylist,
     required bool isBookmarked,
-    required Map<String, List<IptvEpgProgramme>>? epgMap,
+    required IptvEpgIndex epgIndex,
     required DateTime now,
+    required AppThemeMode themeMode,
+    required AppAccentColor accentColor,
   }) {
-    final themeMode = ref.watch(activeThemeModeProvider);
-    final accentColor = ref.watch(activeAccentColorProvider);
-    final progs = _programmesFor(ch, epgMap);
-    final liveProg = _liveProgramme(progs, now);
+    final liveProg = epgIndex.liveProgrammeAt(ch, now);
     final groupLabel = _groupLabel(ch);
-    final timeFmt = DateFormat('HH:mm');
+    final isSeries = isXtreamSeriesChannel(ch);
     final subtitle = liveProg != null
-        ? '${timeFmt.format(liveProg.startTime)}-${timeFmt.format(liveProg.stopTime)} ${liveProg.title}'
-        : 'No TV guide available | $groupLabel';
+        ? '${_kEpgTimeFormat.format(liveProg.startTime)}-${_kEpgTimeFormat.format(liveProg.stopTime)} ${liveProg.title}'
+        : (isSeries ? 'Series • Tap for seasons & episodes' : 'No TV guide available | $groupLabel');
 
     return TvFocusable(
       excludeChildFocus: true,
       borderRadius: BorderRadius.circular(10),
-      onTap: () => launchIptvChannelPlayback(
-        context,
-        ref,
-        channel: ch,
-        scopeChannels: scope,
-      ),
+      onTap: () => onTapChannel(ch, scope),
       onLongPress: () => IptvEpgInfoBottomSheet.show(
         context,
         channel: ch,
-        programmes: progs,
-        onPlay: () => launchIptvChannelPlayback(
-          context,
-          ref,
-          channel: ch,
-          scopeChannels: scope,
-        ),
+        programmes: epgIndex.programmesFor(ch),
+        onPlay: () => onTapChannel(ch, scope),
       ),
       child: Material(
         color: themeMode.cardColor,
@@ -1020,7 +1166,7 @@ class _IptvChannelBrowserSheetState
                       style: TextStyle(
                         fontFamily: GoPlayType.family,
                         fontSize: 11.5,
-                        color: liveProg != null
+                        color: (liveProg != null || isSeries)
                             ? accentColor.color
                             : themeMode.onSurfaceMutedColor,
                       ),
@@ -1053,7 +1199,7 @@ class _IptvChannelBrowserSheetState
               ),
               _BookmarkHeartButton(
                 isBookmarked: isBookmarked,
-                onTap: () => _handleBookmarkTap(ch, activePlaylist, isBookmarked),
+                onTap: () => onBookmarkTap(ch, isBookmarked),
               ),
             ],
           ),
@@ -1063,39 +1209,30 @@ class _IptvChannelBrowserSheetState
   }
 
   Widget _buildPosterCard({
+    required BuildContext context,
     required Channel ch,
     required List<Channel> scope,
-    required IptvPlaylist activePlaylist,
     required bool isBookmarked,
-    required Map<String, List<IptvEpgProgramme>>? epgMap,
+    required IptvEpgIndex epgIndex,
     required DateTime now,
+    required AppThemeMode themeMode,
+    required AppAccentColor accentColor,
   }) {
-    final progs = _programmesFor(ch, epgMap);
-    final liveProg = _liveProgramme(progs, now);
+    final liveProg = epgIndex.liveProgrammeAt(ch, now);
     final groupLabel = _groupLabel(ch);
 
     return TvFocusable(
       excludeChildFocus: true,
       borderRadius: BorderRadius.circular(10),
-      onTap: () => launchIptvChannelPlayback(
-        context,
-        ref,
-        channel: ch,
-        scopeChannels: scope,
-      ),
+      onTap: () => onTapChannel(ch, scope),
       onLongPress: () => IptvEpgInfoBottomSheet.show(
         context,
         channel: ch,
-        programmes: progs,
-        onPlay: () => launchIptvChannelPlayback(
-          context,
-          ref,
-          channel: ch,
-          scopeChannels: scope,
-        ),
+        programmes: epgIndex.programmesFor(ch),
+        onPlay: () => onTapChannel(ch, scope),
       ),
       child: Material(
-        color: const Color(0xFF141519),
+        color: themeMode.cardColor,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
         ),
@@ -1104,7 +1241,7 @@ class _IptvChannelBrowserSheetState
           fit: StackFit.expand,
           children: [
             _ChannelLogoView(channel: ch, fit: BoxFit.cover),
-            Positioned.fill(
+            const Positioned.fill(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
@@ -1112,10 +1249,10 @@ class _IptvChannelBrowserSheetState
                     end: Alignment.bottomCenter,
                     colors: [
                       Colors.transparent,
-                      const Color(0x440C0D10),
-                      const Color(0xEB0C0D10),
+                      Color(0x440C0D10),
+                      Color(0xEB0C0D10),
                     ],
-                    stops: const [0.35, 0.68, 1.0],
+                    stops: [0.35, 0.68, 1.0],
                   ),
                 ),
               ),
@@ -1125,7 +1262,7 @@ class _IptvChannelBrowserSheetState
               right: 2,
               child: _BookmarkHeartButton(
                 isBookmarked: isBookmarked,
-                onTap: () => _handleBookmarkTap(ch, activePlaylist, isBookmarked),
+                onTap: () => onBookmarkTap(ch, isBookmarked),
               ),
             ),
             Positioned(
@@ -1156,7 +1293,7 @@ class _IptvChannelBrowserSheetState
                       fontFamily: GoPlayType.family,
                       fontSize: 10.5,
                       color: liveProg != null
-                          ? const Color(0xFFA8C7FA)
+                          ? accentColor.color
                           : const Color(0xFFAEAEBA),
                     ),
                   ),
@@ -1170,39 +1307,30 @@ class _IptvChannelBrowserSheetState
   }
 
   Widget _buildSquareCard({
+    required BuildContext context,
     required Channel ch,
     required List<Channel> scope,
-    required IptvPlaylist activePlaylist,
     required bool isBookmarked,
-    required Map<String, List<IptvEpgProgramme>>? epgMap,
+    required IptvEpgIndex epgIndex,
     required DateTime now,
+    required AppThemeMode themeMode,
+    required AppAccentColor accentColor,
   }) {
-    final progs = _programmesFor(ch, epgMap);
-    final liveProg = _liveProgramme(progs, now);
+    final liveProg = epgIndex.liveProgrammeAt(ch, now);
     final groupLabel = _groupLabel(ch);
 
     return TvFocusable(
       excludeChildFocus: true,
       borderRadius: BorderRadius.circular(10),
-      onTap: () => launchIptvChannelPlayback(
-        context,
-        ref,
-        channel: ch,
-        scopeChannels: scope,
-      ),
+      onTap: () => onTapChannel(ch, scope),
       onLongPress: () => IptvEpgInfoBottomSheet.show(
         context,
         channel: ch,
-        programmes: progs,
-        onPlay: () => launchIptvChannelPlayback(
-          context,
-          ref,
-          channel: ch,
-          scopeChannels: scope,
-        ),
+        programmes: epgIndex.programmesFor(ch),
+        onPlay: () => onTapChannel(ch, scope),
       ),
       child: Material(
-        color: const Color(0xFF141519),
+        color: themeMode.cardColor,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
         ),
@@ -1221,8 +1349,7 @@ class _IptvChannelBrowserSheetState
                     right: 2,
                     child: _BookmarkHeartButton(
                       isBookmarked: isBookmarked,
-                      onTap: () =>
-                          _handleBookmarkTap(ch, activePlaylist, isBookmarked),
+                      onTap: () => onBookmarkTap(ch, isBookmarked),
                     ),
                   ),
                 ],
@@ -1239,11 +1366,11 @@ class _IptvChannelBrowserSheetState
                       ch.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontFamily: GoPlayType.family,
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: Colors.white,
+                        color: themeMode.onSurfaceColor,
                       ),
                     ),
                     const SizedBox(height: 1),
@@ -1255,100 +1382,14 @@ class _IptvChannelBrowserSheetState
                         fontFamily: GoPlayType.family,
                         fontSize: 10.5,
                         color: liveProg != null
-                            ? const Color(0xFFA8C7FA)
-                            : const Color(0xFF9EA2B0),
+                            ? accentColor.color
+                            : themeMode.onSurfaceMutedColor,
                       ),
                     ),
                   ],
                 ),
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLoadingState(
-    Color accentColor,
-    Color onSurfaceColor,
-    Color onSurfaceMutedColor,
-  ) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CircularProgressIndicator(color: accentColor),
-            const SizedBox(height: 16),
-            Text(
-              'Syncing playlist channels...',
-              style: TextStyle(
-                fontFamily: GoPlayType.family,
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: onSurfaceColor,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Fetching and parsing channels from source',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontFamily: GoPlayType.family,
-                fontSize: 12.5,
-                color: onSurfaceMutedColor,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildEmptyState({required bool hasSearch}) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              hasSearch ? Icons.search_off_rounded : Icons.live_tv_rounded,
-              size: 46,
-              color: const Color(0xFF5A5D68),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              hasSearch ? 'No matching channels' : 'No channels in this playlist',
-              style: const TextStyle(
-                fontFamily: GoPlayType.family,
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: Colors.white,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              hasSearch
-                  ? 'Try clearing or shortening your title filter.'
-                  : 'Tap Re-sync Now or pull down to fetch channels from source.',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontFamily: GoPlayType.family,
-                fontSize: 12.5,
-                color: Color(0xFF8E9099),
-              ),
-            ),
-            if (!hasSearch && widget.playlist.url.trim().isNotEmpty) ...[
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: _isRefreshing ? null : () => _refreshPlaylist(),
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('Re-sync Now'),
-              ),
-            ],
           ],
         ),
       ),
@@ -1415,6 +1456,8 @@ class _ChannelLogoView extends ConsumerWidget {
       child: CachedNetworkImage(
         imageUrl: logoUrl,
         fit: fit,
+        memCacheWidth: 160,
+        memCacheHeight: 160,
         placeholder: (_, _) => _FallbackLogo(name: channel.name),
         errorWidget: (_, _, _) => _FallbackLogo(name: channel.name),
       ),
@@ -1434,7 +1477,7 @@ class _FallbackLogo extends ConsumerWidget {
     final initials = clean.isEmpty
         ? 'TV'
         : clean
-            .split(RegExp(r'\s+'))
+            .split(_kLogoSplitRegex)
             .where((w) => w.isNotEmpty)
             .take(2)
             .map((w) => w[0].toUpperCase())

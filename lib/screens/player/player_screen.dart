@@ -10,7 +10,7 @@ import '../../core/navigation_coordinator.dart';
 import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../providers/app_providers.dart';
-import '../../providers/iptv_providers.dart';
+import '../../providers/playback_providers.dart';
 import '../../providers/tv_provider.dart';
 import '../../models/channel.dart';
 import '../../models/category.dart';
@@ -247,6 +247,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
 
   final bool forceFullscreen;
   final int initialServerIndex;
+  final bool isIptvSession;
   final PlayerVideoSurfaceBuilder? videoSurfaceBuilder;
 
   const PlayerScreen({
@@ -257,6 +258,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.sportEvent,
     this.forceFullscreen = false,
     this.initialServerIndex = 0,
+    this.isIptvSession = false,
     this.videoSurfaceBuilder,
   });
 
@@ -265,11 +267,10 @@ class PlayerScreen extends ConsumerStatefulWidget {
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen> {
-  static const PlaybackSessionCoordinator _sessionCoordinator =
-      PlaybackSessionCoordinator();
   static const _pipChannel = MethodChannel('com.goplay/pip');
   static const _videoSurfaceKey = ValueKey<String>('player_video_surface');
 
+  late final PlaybackSessionCoordinator _sessionCoordinator;
   late PlaybackSessionState _session;
   late final bool _isSelfContained;
   late final AnalyticsService _analytics;
@@ -346,17 +347,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   List<Channel> _getRelatedChannels(List<Channel> allChannels, String? category) {
+    final activeScope = _session.activeEventChannels ?? widget.eventChannels;
     if (identical(allChannels, _memoRelatedMergedSource) &&
-        identical(widget.eventChannels, _memoRelatedEventScope) &&
+        identical(activeScope, _memoRelatedEventScope) &&
         category == _memoRelatedCategory) {
       return _memoRelatedChannels;
     }
     _memoRelatedMergedSource = allChannels;
-    _memoRelatedEventScope = widget.eventChannels;
+    _memoRelatedEventScope = activeScope;
     _memoRelatedCategory = category;
     _memoRelatedChannels = PlaybackSessionCoordinator.resolveRelatedFromMerged(
       mergedChannels: allChannels,
-      eventChannels: widget.eventChannels,
+      eventChannels: activeScope,
       category: category,
     );
     return _memoRelatedChannels;
@@ -394,7 +396,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     );
     if (candidate != null &&
         PlaybackSessionCoordinator.expandPlayableServers(candidate).isEmpty &&
-        PlaybackSessionCoordinator.isEncryptedManifestUrl(candidate.streamUrl) &&
+        (PlaybackSessionCoordinator.needsIptvResolution(candidate) ||
+            PlaybackSessionCoordinator.isEncryptedManifestUrl(
+              candidate.streamUrl,
+            )) &&
         mounted) {
       setState(() => _session = _session.copyWith(isResolving: true));
     }
@@ -411,6 +416,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   DateTime? _lastSourceRefreshAt;
 
   Future<Channel?> _refreshFailedIptvChannel(Channel failedChannel) async {
+    if (!widget.isIptvSession) return null;
+
     final now = DateTime.now();
     // Avoid tight refresh loops when a stream server is genuinely down, while
     // allowing fresh pulls whenever a token/playlist rotated after >10s.
@@ -420,34 +427,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     }
     _lastSourceRefreshAt = now;
 
-    final fresh = await ref
-        .read(iptvPlaylistsProvider.notifier)
-        .refreshChannelFromSource(failedChannel);
-    if (!mounted || fresh == null) return null;
-
-    final playlists = ref.read(iptvPlaylistsProvider).value ?? const [];
-    final owner = findOwnerPlaylist(fresh, playlists);
-    final updatedResolved = <Channel>[
-      fresh,
-      if (owner != null) ...owner.channels.where((c) => c.id != fresh.id),
-      ..._resolvedDynamicChannels.where(
-        (c) =>
-            c.id != fresh.id &&
-            c.id != failedChannel.id &&
-            (owner == null || !owner.channels.any((oc) => oc.id == c.id)),
-      ),
-    ];
+    final recover = ref.read(iptvChannelRecoveryProvider);
+    final recovered = await recover(failedChannel);
+    if (!mounted || recovered == null) return null;
 
     setState(() {
-      _session = _session.copyWith(
-        currentChannelId:
-            _currentChannelId == failedChannel.id ? fresh.id : null,
-        resolvedDynamicChannels: updatedResolved,
-        servers: const <Channel>[],
-        activeServerIndex: 0,
+      _session = PlaybackSessionCoordinator.applyRefreshedIptvChannel(
+        _session,
+        failedChannel: failedChannel,
+        freshChannel: recovered.channel,
+        ownerScope: recovered.updatedScope,
+        fallbackEventChannels: widget.eventChannels,
       );
     });
-    return fresh;
+    return recovered.channel;
   }
 
   Future<void> _resolveSportEvent(SportEvent event) async {
@@ -486,6 +479,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   @override
   void initState() {
     super.initState();
+    _sessionCoordinator = ref.read(playbackSessionCoordinatorProvider);
     final launchArgs = PlaybackLaunchArgs(
       channelId: widget.channelId,
       eventChannels: widget.eventChannels,
@@ -493,6 +487,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       sportEvent: widget.sportEvent,
       forceFullscreen: widget.forceFullscreen,
       initialServerIndex: widget.initialServerIndex,
+      isIptvSession: widget.isIptvSession,
     );
     _isSelfContained = PlaybackSessionCoordinator.isSelfContained(launchArgs);
     _session = _sessionCoordinator.createInitialState(launchArgs);
@@ -622,7 +617,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       _lastHistoryChannelId = channel.id;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          ref.read(watchHistoryProvider.notifier).addChannel(channel);
+          // ADR-0001 isolation: external IPTV Playback Sessions never write
+          // into curated Home watch history.
+          if (!widget.isIptvSession) {
+            ref.read(watchHistoryProvider.notifier).addChannel(channel);
+          }
           final ev = widget.sportEvent;
           final eventTitle = ev != null
               ? '${ev.homeTeam.name} vs ${ev.awayTeam.name}'
@@ -927,7 +926,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               playPauseFocusNode: _playPauseFocusNode,
               onUnlock: () => _overlay.unlock(isTv: _isTvDevice),
               onLockChanged: (locked) => _overlay.setLocked(locked, isTv: _isTvDevice),
-              onRefreshChannel: _refreshFailedIptvChannel,
+              onRefreshChannel:
+                  widget.isIptvSession ? _refreshFailedIptvChannel : null,
             ),
           ),
 

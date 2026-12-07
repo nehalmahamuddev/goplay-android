@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../../models/channel.dart';
 import '../../models/event.dart';
-import '../iptv_service.dart';
+import '../iptv/iptv_catalog_index.dart';
 import 'stream_resolver.dart';
 
 /// Typed navigation payload passed into `PlayerScreen` via GoRouter `extra`.
@@ -14,6 +14,11 @@ class PlaybackLaunchArgs {
   final bool forceFullscreen;
   final int initialServerIndex;
 
+  /// True when launched from `/iptv` so `PlayerScreen` enforces ADR-0001
+  /// isolation (never writes curated Home history and enables IPTV stream
+  /// recovery only for IPTV Playback Sessions).
+  final bool isIptvSession;
+
   const PlaybackLaunchArgs({
     required this.channelId,
     this.eventChannels,
@@ -21,6 +26,7 @@ class PlaybackLaunchArgs {
     this.sportEvent,
     this.forceFullscreen = false,
     this.initialServerIndex = 0,
+    this.isIptvSession = false,
   });
 
   String get routeLocation => '/player/${Uri.encodeComponent(channelId)}';
@@ -31,6 +37,7 @@ class PlaybackLaunchArgs {
         if (sportEvent != null) 'sportEvent': sportEvent,
         'forceFullscreen': forceFullscreen,
         if (initialServerIndex > 0) 'initialServerIndex': initialServerIndex,
+        if (isIptvSession) 'isIptvSession': true,
       };
 
   factory PlaybackLaunchArgs.fromExtra(Object? extra, String channelId) {
@@ -43,6 +50,7 @@ class PlaybackLaunchArgs {
         sportEvent: extra['sportEvent'] as SportEvent?,
         forceFullscreen: extra['forceFullscreen'] as bool? ?? false,
         initialServerIndex: extra['initialServerIndex'] as int? ?? 0,
+        isIptvSession: extra['isIptvSession'] as bool? ?? false,
       );
     }
     return PlaybackLaunchArgs(channelId: channelId);
@@ -56,6 +64,7 @@ class PlaybackSessionState {
   final List<Channel> servers;
   final int activeServerIndex;
   final List<Channel> resolvedDynamicChannels;
+  final List<String>? activeEventChannels;
   final bool isResolving;
   final bool resolutionFailed;
 
@@ -64,6 +73,7 @@ class PlaybackSessionState {
     this.servers = const <Channel>[],
     this.activeServerIndex = 0,
     this.resolvedDynamicChannels = const <Channel>[],
+    this.activeEventChannels,
     this.isResolving = false,
     this.resolutionFailed = false,
   });
@@ -73,6 +83,7 @@ class PlaybackSessionState {
     List<Channel>? servers,
     int? activeServerIndex,
     List<Channel>? resolvedDynamicChannels,
+    List<String>? activeEventChannels,
     bool? isResolving,
     bool? resolutionFailed,
   }) {
@@ -82,6 +93,7 @@ class PlaybackSessionState {
       activeServerIndex: activeServerIndex ?? this.activeServerIndex,
       resolvedDynamicChannels:
           resolvedDynamicChannels ?? this.resolvedDynamicChannels,
+      activeEventChannels: activeEventChannels ?? this.activeEventChannels,
       isResolving: isResolving ?? this.isResolving,
       resolutionFailed: resolutionFailed ?? this.resolutionFailed,
     );
@@ -325,18 +337,28 @@ class PlaybackSessionCoordinator {
     return null;
   }
 
-  /// Resolves lazy IPTV Stalker/ClearKey endpoints and returns typed launch args.
+  /// Resolves lazy IPTV Stalker/ClearKey endpoints, bounds adjacent channel
+  /// scope for large playlists, and returns typed launch args marked with
+  /// `isIptvSession: true`.
   Future<PlaybackLaunchArgs> prepareIptvLaunch(
     Channel channel, {
     required List<Channel> scopeChannels,
-    IptvService? iptvService,
+    int maxScope = 300,
+    int halfWindow = 150,
   }) async {
+    final bounded = IptvChannelCatalogIndex.boundedPlaybackScope(
+      scopeChannels,
+      channel,
+      maxScope: maxScope,
+      halfWindow: halfWindow,
+    );
+
     final resolved = needsIptvResolution(channel)
-        ? await resolver.resolveIptvChannel(channel, iptvService: iptvService)
+        ? await resolver.resolveIptvChannel(channel)
         : channel;
 
-    final updatedScope = [
-      for (final c in scopeChannels) (c.id == resolved.id) ? resolved : c,
+    final updatedScope = <Channel>[
+      for (final c in bounded) (c.id == resolved.id) ? resolved : c,
     ];
     if (!updatedScope.any((c) => c.id == resolved.id)) {
       updatedScope.insert(0, resolved);
@@ -347,6 +369,7 @@ class PlaybackSessionCoordinator {
       eventChannels: updatedScope.map((c) => c.id).toList(growable: false),
       dynamicChannels: updatedScope,
       forceFullscreen: true,
+      isIptvSession: true,
     );
   }
 
@@ -364,6 +387,7 @@ class PlaybackSessionCoordinator {
         currentChannelId: dynamicList[safeIdx].id,
         servers: List<Channel>.from(dynamicList),
         activeServerIndex: safeIdx,
+        activeEventChannels: args.eventChannels,
       );
     }
 
@@ -371,14 +395,19 @@ class PlaybackSessionCoordinator {
       return PlaybackSessionState(
         currentChannelId: args.channelId,
         activeServerIndex: args.initialServerIndex,
+        activeEventChannels: args.eventChannels,
         isResolving: true,
       );
     }
 
-    return PlaybackSessionState(currentChannelId: args.channelId);
+    return PlaybackSessionState(
+      currentChannelId: args.channelId,
+      activeEventChannels: args.eventChannels,
+    );
   }
 
-  /// Resolves channel selection, server expansion, and lazy encrypted streams.
+  /// Resolves channel selection, server expansion, lazy IPTV Stalker/ClearKey
+  /// channels, and lazy encrypted PlayZ streams.
   Future<PlaybackSessionState> selectChannel(
     PlaybackSessionState current,
     String id,
@@ -404,6 +433,33 @@ class PlaybackSessionCoordinator {
         );
       }
 
+      if (needsIptvResolution(candidate)) {
+        try {
+          final resolved = await resolver.resolveIptvChannel(candidate);
+          final updatedDynamic = <Channel>[
+            resolved,
+            for (final c in current.resolvedDynamicChannels)
+              if (c.id != resolved.id) c,
+          ];
+          return current.copyWith(
+            currentChannelId: resolved.id,
+            servers: const <Channel>[],
+            activeServerIndex: 0,
+            resolvedDynamicChannels: updatedDynamic,
+            isResolving: false,
+            resolutionFailed: false,
+          );
+        } catch (_) {
+          return current.copyWith(
+            currentChannelId: id,
+            servers: const <Channel>[],
+            activeServerIndex: 0,
+            isResolving: false,
+            resolutionFailed: true,
+          );
+        }
+      }
+
       if (isEncryptedManifestUrl(candidate.streamUrl)) {
         try {
           final streams = await resolver.resolveEncryptedChannel(candidate);
@@ -413,7 +469,7 @@ class PlaybackSessionCoordinator {
               ...current.resolvedDynamicChannels.where((c) => !c.id.startsWith(prefix)),
               ...streams,
             ];
-            return PlaybackSessionState(
+            return current.copyWith(
               currentChannelId: candidate.id,
               servers: streams,
               activeServerIndex: 0,
@@ -434,6 +490,63 @@ class PlaybackSessionCoordinator {
 
     return current.copyWith(
       currentChannelId: id,
+      servers: const <Channel>[],
+      activeServerIndex: 0,
+      isResolving: false,
+      resolutionFailed: false,
+    );
+  }
+
+  /// Merges a freshly recovered IPTV [freshChannel] and its bounded
+  /// [ownerScope] into [current] in `O(N)` time, updating `activeEventChannels`
+  /// when an M3U index-based channel ID shifted across syncs.
+  static PlaybackSessionState applyRefreshedIptvChannel(
+    PlaybackSessionState current, {
+    required Channel failedChannel,
+    required Channel freshChannel,
+    required List<Channel> ownerScope,
+    List<String>? fallbackEventChannels,
+  }) {
+    final ownerIds = <String>{
+      freshChannel.id,
+      failedChannel.id,
+      for (final c in ownerScope) c.id,
+    };
+
+    final updatedResolved = <Channel>[
+      freshChannel,
+      for (final c in ownerScope)
+        if (c.id != freshChannel.id) c,
+      for (final c in current.resolvedDynamicChannels)
+        if (!ownerIds.contains(c.id)) c,
+    ];
+
+    final existingScopeIds = current.activeEventChannels ?? fallbackEventChannels;
+    List<String>? nextEventChannels = existingScopeIds;
+    if (existingScopeIds != null) {
+      if (failedChannel.id != freshChannel.id) {
+        final mapped = <String>[];
+        final seen = <String>{};
+        var replaced = false;
+        for (final id in existingScopeIds) {
+          final nextId = id == failedChannel.id ? freshChannel.id : id;
+          if (id == failedChannel.id) replaced = true;
+          if (seen.add(nextId)) mapped.add(nextId);
+        }
+        if (!replaced && seen.add(freshChannel.id)) {
+          mapped.insert(0, freshChannel.id);
+        }
+        nextEventChannels = mapped;
+      } else if (!existingScopeIds.contains(freshChannel.id)) {
+        nextEventChannels = [freshChannel.id, ...existingScopeIds];
+      }
+    }
+
+    return current.copyWith(
+      currentChannelId:
+          current.currentChannelId == failedChannel.id ? freshChannel.id : null,
+      resolvedDynamicChannels: updatedResolved,
+      activeEventChannels: nextEventChannels,
       servers: const <Channel>[],
       activeServerIndex: 0,
       isResolving: false,

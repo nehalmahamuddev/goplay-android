@@ -1,49 +1,157 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show compute, debugPrint;
 import 'package:hive_flutter/hive_flutter.dart';
 
 import '../../core/constants.dart';
+import '../../models/channel.dart';
 import '../../models/iptv_playlist.dart';
 
-/// Persistence seam separating IPTV playlists, bookmarks, view configs,
-/// global settings, and EPG sources from Hive and in-memory test stores.
+const int _kIsolateDecodeCharThreshold = 12 * 1024;
+const int _kIsolateEncodeChannelThreshold = 120;
+
+List<Channel> _decodeChannelsJson(String rawJson) {
+  final decoded = jsonDecode(rawJson);
+  if (decoded is! List) return const <Channel>[];
+  final out = <Channel>[];
+  for (final item in decoded) {
+    if (item is Map) {
+      try {
+        out.add(Channel.fromJson(Map<String, dynamic>.from(item)));
+      } catch (_) {}
+    }
+  }
+  return out;
+}
+
+String _encodeChannelsJson(List<Channel> channels) {
+  return jsonEncode([for (final ch in channels) ch.toJson()]);
+}
+
+/// Persistence seam separating lightweight IPTV Playlist metadata, persisted
+/// custom order, lazy per-playlist Channel storage, and IPTV-scoped settings,
+/// view configs, IPTV Bookmarks, and EPG Sources across Hive and in-memory
+/// adapters.
 abstract interface class IptvStorageAdapter {
-  Future<List<IptvPlaylist>> getSavedPlaylists();
-  Future<void> savePlaylist(IptvPlaylist playlist);
-  Future<void> saveAllPlaylists(List<IptvPlaylist> playlists);
+  bool get isInitialized;
+
+  Future<void> ensureInitialized();
+
+  /// Loads lightweight [IptvPlaylist] metadata (without embedded [Channel]s)
+  /// in exact persisted custom order.
+  Future<List<IptvPlaylist>> loadPlaylistMetadatas();
+
+  /// Lazily loads and decodes all [Channel] rows for a single [playlistId].
+  Future<List<Channel>> loadPlaylistChannels(String playlistId);
+
+  /// Saves lightweight metadata for [metadata] without touching [Channel] rows.
+  /// When [prependIfNew] is true and [metadata.id] is not yet in the order list,
+  /// inserts it at index 0.
+  Future<void> savePlaylistMetadata(
+    IptvPlaylist metadata, {
+    bool prependIfNew = false,
+  });
+
+  /// Replaces the lazily stored [Channel] list for [playlistId].
+  Future<void> savePlaylistChannels(String playlistId, List<Channel> channels);
+
+  /// Persists the exact custom display order of playlist IDs without touching
+  /// any [Channel] payloads.
+  Future<void> savePlaylistOrder(List<String> orderedIds);
+
+  /// Deletes metadata, order entry, and lazy [Channel] rows for [id].
   Future<void> deletePlaylist(String id);
 
-  IptvGlobalSettings loadGlobalSettings();
+  /// Clears all persisted playlists, order, and lazy [Channel] rows.
+  Future<void> clearAllPlaylists();
+
+  IptvGlobalSettings loadGlobalSettingsSync();
+  Future<IptvGlobalSettings> loadGlobalSettings();
   Future<void> saveGlobalSettings(IptvGlobalSettings settings);
 
-  Map<String, IptvViewConfig> loadViewConfigs();
+  Map<String, IptvViewConfig> loadViewConfigsSync();
+  Future<Map<String, IptvViewConfig>> loadViewConfigs();
   Future<void> saveViewConfigs(Map<String, IptvViewConfig> configs);
 
-  Map<String, IptvBookmarkItem> loadBookmarks();
+  Map<String, IptvBookmarkItem> loadBookmarksSync();
+  Future<Map<String, IptvBookmarkItem>> loadBookmarks();
   Future<void> saveBookmarks(Map<String, IptvBookmarkItem> bookmarks);
 
-  List<IptvEpgSource> loadSavedEpgSources();
+  List<IptvEpgSource> loadSavedEpgSourcesSync();
+  Future<List<IptvEpgSource>> loadSavedEpgSources();
   Future<void> saveEpgSources(List<IptvEpgSource> sources);
 }
 
-/// Production Hive-backed [IptvStorageAdapter].
+/// Production Hive-backed [IptvStorageAdapter] implementing ADR-0001's split
+/// storage design:
+/// - Eager box (`iptv_playlists`): lightweight metadata, persisted custom order,
+///   IPTV settings, view configs, IPTV Bookmarks, and EPG Sources.
+/// - Lazy box (`iptv_playlist_channels`): per-playlist Channel JSON arrays
+///   decoded/encoded on a background isolate on demand.
 class HiveIptvStorageAdapter implements IptvStorageAdapter {
-  static const String _boxName = 'iptv_playlists';
-  static const String _globalSettingsKey = 'iptv_global_settings_v1';
-  static const String _bookmarksKey = 'iptv_bookmarks_map_v1';
-  static const String _viewConfigsKey = 'iptv_view_configs_map_v1';
-  static const String _epgSourcesKey = 'iptv_epg_sources_v1';
+  HiveIptvStorageAdapter({
+    String metadataBoxName = 'iptv_playlists',
+    String channelsBoxName = 'iptv_playlist_channels',
+  })  : _metadataBoxName = metadataBoxName,
+        _channelsBoxName = channelsBoxName;
 
-  Box? _box;
+  final String _metadataBoxName;
+  final String _channelsBoxName;
 
-  Future<Box> _getBox() async {
-    if (_box != null && _box!.isOpen) return _box!;
-    _box = await Hive.openBox(_boxName);
-    return _box!;
+  static const String _metaPrefix = 'meta:';
+  static const String _schemaVersionKey = '__schema_v2__';
+  static const String _orderKey = '__playlist_order_v2__';
+  static const String _settingsKey = '__settings_v2__';
+  static const String _viewConfigsKey = '__view_configs_v2__';
+  static const String _bookmarksKey = '__bookmarks_v2__';
+  static const String _epgSourcesKey = '__epg_sources_v2__';
+
+  // Legacy v1 keys previously stored in shared `AppConstants.settingsBox`.
+  static const String _legacyGlobalSettingsKey = 'iptv_global_settings_v1';
+  static const String _legacyBookmarksKey = 'iptv_bookmarks_map_v1';
+  static const String _legacyViewConfigsKey = 'iptv_view_configs_map_v1';
+  static const String _legacyEpgSourcesKey = 'iptv_epg_sources_v1';
+
+  Box? _metaBox;
+  LazyBox? _channelsBox;
+  Future<void>? _initFuture;
+  bool _initialized = false;
+
+  @override
+  bool get isInitialized => _initialized && (_metaBox?.isOpen ?? false);
+
+  @override
+  Future<void> ensureInitialized() {
+    if (isInitialized && (_channelsBox?.isOpen ?? false)) {
+      return Future<void>.value();
+    }
+    return _initFuture ??= _openAndMigrate().whenComplete(() {
+      _initFuture = null;
+    });
   }
 
-  Box? _settingsBoxOrNull() {
+  Future<void> _openAndMigrate() async {
+    _metaBox = Hive.isBoxOpen(_metadataBoxName)
+        ? Hive.box(_metadataBoxName)
+        : await Hive.openBox(_metadataBoxName);
+    _channelsBox = Hive.isBoxOpen(_channelsBoxName)
+        ? Hive.lazyBox(_channelsBoxName)
+        : await Hive.openLazyBox(_channelsBoxName);
+
+    await _migrateV1IfNeeded(_metaBox!, _channelsBox!);
+    _initialized = true;
+  }
+
+  Box? _openMetaBoxSyncOrNull() {
+    if (_metaBox != null && _metaBox!.isOpen) return _metaBox;
+    if (Hive.isBoxOpen(_metadataBoxName)) {
+      _metaBox = Hive.box(_metadataBoxName);
+      return _metaBox;
+    }
+    return null;
+  }
+
+  Box? _legacySettingsBoxOrNull() {
     try {
       if (!Hive.isBoxOpen(AppConstants.settingsBox)) return null;
       return Hive.box(AppConstants.settingsBox);
@@ -52,229 +160,564 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
     }
   }
 
-  @override
-  Future<List<IptvPlaylist>> getSavedPlaylists() async {
-    try {
-      final box = await _getBox();
-      final playlists = <IptvPlaylist>[];
-      for (final key in box.keys) {
-        final raw = box.get(key);
-        if (raw is String) {
-          final decoded = jsonDecode(raw) as Map<String, dynamic>;
-          playlists.add(IptvPlaylist.fromJson(decoded));
-        } else if (raw is Map) {
-          playlists.add(IptvPlaylist.fromJson(Map<String, dynamic>.from(raw)));
+  Future<void> _migrateV1IfNeeded(Box metaBox, LazyBox channelsBox) async {
+    final alreadyMigrated = metaBox.get(_schemaVersionKey) == true;
+
+    // 1. Migrate any legacy monolithic playlist entries in `iptv_playlists`.
+    final legacyPlaylistKeys = <dynamic>[];
+    for (final key in metaBox.keys) {
+      final k = key.toString();
+      if (k.startsWith('__') || k.startsWith(_metaPrefix)) continue;
+      legacyPlaylistKeys.add(key);
+    }
+
+    if (legacyPlaylistKeys.isNotEmpty) {
+      final migratedOrder = _readOrderList(metaBox);
+      for (final key in legacyPlaylistKeys) {
+        try {
+          final raw = metaBox.get(key);
+          Map<String, dynamic>? decoded;
+          if (raw is String && raw.isNotEmpty) {
+            final parsed = jsonDecode(raw);
+            if (parsed is Map) decoded = Map<String, dynamic>.from(parsed);
+          } else if (raw is Map) {
+            decoded = Map<String, dynamic>.from(raw);
+          }
+          if (decoded != null && decoded['id'] is String) {
+            final playlist = IptvPlaylist.fromJson(decoded);
+            final meta = playlist.withoutChannels();
+            await metaBox.put(
+              '$_metaPrefix${meta.id}',
+              jsonEncode(meta.toMetadataJson()),
+            );
+            if (playlist.channels.isNotEmpty &&
+                !channelsBox.containsKey(meta.id)) {
+              await _writeChannelsBox(channelsBox, meta.id, playlist.channels);
+            }
+            if (!migratedOrder.contains(meta.id)) {
+              migratedOrder.add(meta.id);
+            }
+          }
+          await metaBox.delete(key);
+        } catch (e) {
+          debugPrint('[IptvStorage] v1 playlist migration skipped key $key: $e');
         }
       }
-      return playlists;
-    } catch (e) {
-      debugPrint('[IptvStorage] Error loading playlists: $e');
-      return [];
+      await metaBox.put(_orderKey, jsonEncode(migratedOrder));
+    }
+
+    // 2. Migrate legacy IPTV prefs/bookmarks/viewConfigs/EPG out of curated settingsBox.
+    if (!alreadyMigrated) {
+      final legacyBox = _legacySettingsBoxOrNull();
+      if (legacyBox != null) {
+        await _migrateKeyFromLegacySettings(
+          legacyBox: legacyBox,
+          metaBox: metaBox,
+          legacyKey: _legacyGlobalSettingsKey,
+          targetKey: _settingsKey,
+        );
+        await _migrateKeyFromLegacySettings(
+          legacyBox: legacyBox,
+          metaBox: metaBox,
+          legacyKey: _legacyViewConfigsKey,
+          targetKey: _viewConfigsKey,
+        );
+        await _migrateKeyFromLegacySettings(
+          legacyBox: legacyBox,
+          metaBox: metaBox,
+          legacyKey: _legacyBookmarksKey,
+          targetKey: _bookmarksKey,
+        );
+        await _migrateKeyFromLegacySettings(
+          legacyBox: legacyBox,
+          metaBox: metaBox,
+          legacyKey: _legacyEpgSourcesKey,
+          targetKey: _epgSourcesKey,
+        );
+      }
+      await metaBox.put(_schemaVersionKey, true);
     }
   }
 
-  @override
-  Future<void> savePlaylist(IptvPlaylist playlist) async {
+  Future<void> _migrateKeyFromLegacySettings({
+    required Box legacyBox,
+    required Box metaBox,
+    required String legacyKey,
+    required String targetKey,
+  }) async {
     try {
-      final box = await _getBox();
-      await box.put(playlist.id, jsonEncode(playlist.toJson()));
-    } catch (e) {
-      debugPrint('[IptvStorage] Error saving playlist: $e');
-    }
-  }
-
-  @override
-  Future<void> saveAllPlaylists(List<IptvPlaylist> playlists) async {
-    try {
-      final box = await _getBox();
-      await box.clear();
-      for (final p in playlists) {
-        await box.put(p.id, jsonEncode(p.toJson()));
+      final legacyRaw = legacyBox.get(legacyKey);
+      if (legacyRaw != null && !metaBox.containsKey(targetKey)) {
+        final normalized = legacyRaw is String
+            ? legacyRaw
+            : jsonEncode(legacyRaw);
+        await metaBox.put(targetKey, normalized);
+      }
+      if (legacyRaw != null) {
+        await legacyBox.delete(legacyKey);
       }
     } catch (e) {
-      debugPrint('[IptvStorage] Error saving all playlists: $e');
+      debugPrint('[IptvStorage] Legacy settings key $legacyKey migration error: $e');
     }
+  }
+
+  List<String> _readOrderList(Box metaBox) {
+    final raw = metaBox.get(_orderKey);
+    if (raw is String && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          return decoded.map((e) => e.toString()).toList();
+        }
+      } catch (_) {}
+    } else if (raw is List) {
+      return raw.map((e) => e.toString()).toList();
+    }
+    return <String>[];
+  }
+
+  Future<void> _writeChannelsBox(
+    LazyBox box,
+    String playlistId,
+    List<Channel> channels,
+  ) async {
+    final encoded = channels.length >= _kIsolateEncodeChannelThreshold
+        ? await compute(_encodeChannelsJson, channels)
+        : _encodeChannelsJson(channels);
+    await box.put(playlistId, encoded);
+  }
+
+  @override
+  Future<List<IptvPlaylist>> loadPlaylistMetadatas() async {
+    try {
+      await ensureInitialized();
+      final metaBox = _metaBox!;
+      final byId = <String, IptvPlaylist>{};
+
+      for (final key in metaBox.keys) {
+        final k = key.toString();
+        if (!k.startsWith(_metaPrefix)) continue;
+        final raw = metaBox.get(key);
+        try {
+          Map<String, dynamic>? decoded;
+          if (raw is String && raw.isNotEmpty) {
+            final parsed = jsonDecode(raw);
+            if (parsed is Map) decoded = Map<String, dynamic>.from(parsed);
+          } else if (raw is Map) {
+            decoded = Map<String, dynamic>.from(raw);
+          }
+          if (decoded != null && decoded['id'] is String) {
+            final pl = IptvPlaylist.fromJson(decoded).withoutChannels();
+            byId[pl.id] = pl;
+          }
+        } catch (e) {
+          debugPrint('[IptvStorage] Skipping malformed metadata $k: $e');
+        }
+      }
+
+      if (byId.isEmpty) return const <IptvPlaylist>[];
+
+      final savedOrder = _readOrderList(metaBox);
+      final ordered = <IptvPlaylist>[];
+      final seen = <String>{};
+
+      for (final id in savedOrder) {
+        final item = byId[id];
+        if (item != null && seen.add(id)) {
+          ordered.add(item);
+        }
+      }
+
+      final remaining = byId.values
+          .where((p) => !seen.contains(p.id))
+          .toList()
+        ..sort((a, b) => b.addedAt.compareTo(a.addedAt));
+      ordered.addAll(remaining);
+
+      // Heal order list if entries were missing or stale.
+      final canonicalIds = [for (final p in ordered) p.id];
+      if (canonicalIds.length != savedOrder.length ||
+          !_listEquals(canonicalIds, savedOrder)) {
+        await metaBox.put(_orderKey, jsonEncode(canonicalIds));
+      }
+
+      return ordered;
+    } catch (e) {
+      debugPrint('[IptvStorage] loadPlaylistMetadatas error: $e');
+      return const <IptvPlaylist>[];
+    }
+  }
+
+  @override
+  Future<List<Channel>> loadPlaylistChannels(String playlistId) async {
+    try {
+      await ensureInitialized();
+      final raw = await _channelsBox!.get(playlistId);
+      if (raw is String && raw.isNotEmpty) {
+        if (raw.length >= _kIsolateDecodeCharThreshold) {
+          return await compute(_decodeChannelsJson, raw);
+        }
+        return _decodeChannelsJson(raw);
+      }
+      if (raw is List) {
+        return raw
+            .whereType<Map>()
+            .map((m) => Channel.fromJson(Map<String, dynamic>.from(m)))
+            .toList();
+      }
+      return const <Channel>[];
+    } catch (e) {
+      debugPrint('[IptvStorage] loadPlaylistChannels($playlistId) error: $e');
+      return const <Channel>[];
+    }
+  }
+
+  @override
+  Future<void> savePlaylistMetadata(
+    IptvPlaylist metadata, {
+    bool prependIfNew = false,
+  }) async {
+    await ensureInitialized();
+    final metaBox = _metaBox!;
+    final cleanMeta = metadata.withoutChannels();
+    await metaBox.put(
+      '$_metaPrefix${cleanMeta.id}',
+      jsonEncode(cleanMeta.toMetadataJson()),
+    );
+
+    final order = _readOrderList(metaBox);
+    if (!order.contains(cleanMeta.id)) {
+      if (prependIfNew) {
+        order.insert(0, cleanMeta.id);
+      } else {
+        order.add(cleanMeta.id);
+      }
+      await metaBox.put(_orderKey, jsonEncode(order));
+    }
+  }
+
+  @override
+  Future<void> savePlaylistChannels(
+    String playlistId,
+    List<Channel> channels,
+  ) async {
+    await ensureInitialized();
+    await _writeChannelsBox(_channelsBox!, playlistId, channels);
+  }
+
+  @override
+  Future<void> savePlaylistOrder(List<String> orderedIds) async {
+    await ensureInitialized();
+    await _metaBox!.put(_orderKey, jsonEncode(orderedIds));
   }
 
   @override
   Future<void> deletePlaylist(String id) async {
-    try {
-      final box = await _getBox();
-      await box.delete(id);
-    } catch (e) {
-      debugPrint('[IptvStorage] Error deleting playlist: $e');
-    }
+    await ensureInitialized();
+    final metaBox = _metaBox!;
+    await metaBox.delete('$_metaPrefix$id');
+    await metaBox.delete(id); // Clean any stray legacy key if present.
+    await _channelsBox!.delete(id);
+
+    final order = _readOrderList(metaBox)..removeWhere((e) => e == id);
+    await metaBox.put(_orderKey, jsonEncode(order));
   }
 
   @override
-  IptvGlobalSettings loadGlobalSettings() {
-    try {
-      final box = _settingsBoxOrNull();
-      final raw = box?.get(_globalSettingsKey);
-      if (raw is String && raw.isNotEmpty) {
-        return IptvGlobalSettings.fromJson(
-          Map<String, dynamic>.from(jsonDecode(raw) as Map),
-        );
-      } else if (raw is Map) {
-        return IptvGlobalSettings.fromJson(Map<String, dynamic>.from(raw));
-      }
-    } catch (e) {
-      debugPrint('[IptvStorage] loadGlobalSettings error: $e');
+  Future<void> clearAllPlaylists() async {
+    await ensureInitialized();
+    final metaBox = _metaBox!;
+    final keysToDelete = <dynamic>[
+      for (final key in metaBox.keys)
+        if (key.toString().startsWith(_metaPrefix) ||
+            !key.toString().startsWith('__'))
+          key,
+    ];
+    if (keysToDelete.isNotEmpty) {
+      await metaBox.deleteAll(keysToDelete);
+    }
+    await metaBox.put(_orderKey, jsonEncode(const <String>[]));
+    await _channelsBox!.clear();
+  }
+
+  IptvGlobalSettings _parseGlobalSettings(dynamic raw) {
+    if (raw is String && raw.isNotEmpty) {
+      return IptvGlobalSettings.fromJson(
+        Map<String, dynamic>.from(jsonDecode(raw) as Map),
+      );
+    }
+    if (raw is Map) {
+      return IptvGlobalSettings.fromJson(Map<String, dynamic>.from(raw));
     }
     return const IptvGlobalSettings();
   }
 
   @override
-  Future<void> saveGlobalSettings(IptvGlobalSettings settings) async {
+  IptvGlobalSettings loadGlobalSettingsSync() {
     try {
-      final box = _settingsBoxOrNull();
-      if (box == null) return;
-      await box.put(_globalSettingsKey, jsonEncode(settings.toJson()));
+      final metaBox = _openMetaBoxSyncOrNull();
+      final v2 = metaBox?.get(_settingsKey);
+      if (v2 != null) return _parseGlobalSettings(v2);
+      final legacy = _legacySettingsBoxOrNull()?.get(_legacyGlobalSettingsKey);
+      if (legacy != null) return _parseGlobalSettings(legacy);
     } catch (e) {
-      debugPrint('[IptvStorage] saveGlobalSettings error: $e');
+      debugPrint('[IptvStorage] loadGlobalSettingsSync error: $e');
     }
+    return const IptvGlobalSettings();
   }
 
   @override
-  Map<String, IptvViewConfig> loadViewConfigs() {
+  Future<IptvGlobalSettings> loadGlobalSettings() async {
+    await ensureInitialized();
+    return loadGlobalSettingsSync();
+  }
+
+  @override
+  Future<void> saveGlobalSettings(IptvGlobalSettings settings) async {
+    await ensureInitialized();
+    await _metaBox!.put(_settingsKey, jsonEncode(settings.toJson()));
+  }
+
+  Map<String, IptvViewConfig> _parseViewConfigs(dynamic raw) {
+    Map? map;
+    if (raw is String && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) map = decoded;
+    } else if (raw is Map) {
+      map = raw;
+    }
+    if (map == null) return const {};
+    return map.map(
+      (k, v) => MapEntry(
+        k.toString(),
+        IptvViewConfig.fromJson(Map<String, dynamic>.from(v as Map)),
+      ),
+    );
+  }
+
+  @override
+  Map<String, IptvViewConfig> loadViewConfigsSync() {
     try {
-      final box = _settingsBoxOrNull();
-      final raw = box?.get(_viewConfigsKey);
-      if (raw is String && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw) as Map;
-        return decoded.map(
-          (k, v) => MapEntry(
-            k.toString(),
-            IptvViewConfig.fromJson(Map<String, dynamic>.from(v as Map)),
-          ),
-        );
-      } else if (raw is Map) {
-        return raw.map(
-          (k, v) => MapEntry(
-            k.toString(),
-            IptvViewConfig.fromJson(Map<String, dynamic>.from(v as Map)),
-          ),
-        );
-      }
+      final metaBox = _openMetaBoxSyncOrNull();
+      final v2 = metaBox?.get(_viewConfigsKey);
+      if (v2 != null) return _parseViewConfigs(v2);
+      final legacy = _legacySettingsBoxOrNull()?.get(_legacyViewConfigsKey);
+      if (legacy != null) return _parseViewConfigs(legacy);
     } catch (e) {
-      debugPrint('[IptvStorage] loadViewConfigs error: $e');
+      debugPrint('[IptvStorage] loadViewConfigsSync error: $e');
     }
     return const {};
+  }
+
+  @override
+  Future<Map<String, IptvViewConfig>> loadViewConfigs() async {
+    await ensureInitialized();
+    return loadViewConfigsSync();
   }
 
   @override
   Future<void> saveViewConfigs(Map<String, IptvViewConfig> configs) async {
-    try {
-      final box = _settingsBoxOrNull();
-      if (box == null) return;
-      final encoded = configs.map((k, v) => MapEntry(k, v.toJson()));
-      await box.put(_viewConfigsKey, jsonEncode(encoded));
-    } catch (e) {
-      debugPrint('[IptvStorage] saveViewConfigs error: $e');
+    await ensureInitialized();
+    final encoded = configs.map((k, v) => MapEntry(k, v.toJson()));
+    await _metaBox!.put(_viewConfigsKey, jsonEncode(encoded));
+  }
+
+  Map<String, IptvBookmarkItem> _parseBookmarks(dynamic raw) {
+    Map? map;
+    if (raw is String && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) map = decoded;
+    } else if (raw is Map) {
+      map = raw;
     }
+    if (map == null) return const {};
+    final out = <String, IptvBookmarkItem>{};
+    for (final entry in map.entries) {
+      if (entry.value is Map) {
+        try {
+          out[entry.key.toString()] = IptvBookmarkItem.fromJson(
+            Map<String, dynamic>.from(entry.value as Map),
+          );
+        } catch (_) {}
+      }
+    }
+    return out;
   }
 
   @override
-  Map<String, IptvBookmarkItem> loadBookmarks() {
+  Map<String, IptvBookmarkItem> loadBookmarksSync() {
     try {
-      final box = _settingsBoxOrNull();
-      final raw = box?.get(_bookmarksKey);
-      if (raw is String && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw) as Map;
-        final out = <String, IptvBookmarkItem>{};
-        for (final entry in decoded.entries) {
-          if (entry.value is Map) {
-            try {
-              out[entry.key.toString()] = IptvBookmarkItem.fromJson(
-                Map<String, dynamic>.from(entry.value as Map),
-              );
-            } catch (_) {}
-          }
-        }
-        return out;
-      }
+      final metaBox = _openMetaBoxSyncOrNull();
+      final v2 = metaBox?.get(_bookmarksKey);
+      if (v2 != null) return _parseBookmarks(v2);
+      final legacy = _legacySettingsBoxOrNull()?.get(_legacyBookmarksKey);
+      if (legacy != null) return _parseBookmarks(legacy);
     } catch (e) {
-      debugPrint('[IptvStorage] loadBookmarks error: $e');
+      debugPrint('[IptvStorage] loadBookmarksSync error: $e');
     }
     return const {};
   }
 
   @override
-  Future<void> saveBookmarks(Map<String, IptvBookmarkItem> bookmarks) async {
-    try {
-      final box = _settingsBoxOrNull();
-      if (box == null) return;
-      final encoded = bookmarks.map((k, v) => MapEntry(k, v.toJson()));
-      await box.put(_bookmarksKey, jsonEncode(encoded));
-    } catch (e) {
-      debugPrint('[IptvStorage] saveBookmarks error: $e');
-    }
+  Future<Map<String, IptvBookmarkItem>> loadBookmarks() async {
+    await ensureInitialized();
+    return loadBookmarksSync();
   }
 
   @override
-  List<IptvEpgSource> loadSavedEpgSources() {
+  Future<void> saveBookmarks(Map<String, IptvBookmarkItem> bookmarks) async {
+    await ensureInitialized();
+    final encoded = bookmarks.map((k, v) => MapEntry(k, v.toJson()));
+    await _metaBox!.put(_bookmarksKey, jsonEncode(encoded));
+  }
+
+  List<IptvEpgSource> _parseEpgSources(dynamic raw) {
+    List? list;
+    if (raw is String && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) list = decoded;
+    } else if (raw is List) {
+      list = raw;
+    }
+    if (list == null) return const [];
+    return list
+        .whereType<Map>()
+        .map((m) => IptvEpgSource.fromJson(Map<String, dynamic>.from(m)))
+        .where((s) => s.url.trim().isNotEmpty)
+        .toList();
+  }
+
+  @override
+  List<IptvEpgSource> loadSavedEpgSourcesSync() {
     try {
-      final box = _settingsBoxOrNull();
-      final raw = box?.get(_epgSourcesKey);
-      if (raw is String && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw) as List;
-        return decoded
-            .whereType<Map>()
-            .map((m) => IptvEpgSource.fromJson(Map<String, dynamic>.from(m)))
-            .where((s) => s.url.trim().isNotEmpty)
-            .toList();
-      }
+      final metaBox = _openMetaBoxSyncOrNull();
+      final v2 = metaBox?.get(_epgSourcesKey);
+      if (v2 != null) return _parseEpgSources(v2);
+      final legacy = _legacySettingsBoxOrNull()?.get(_legacyEpgSourcesKey);
+      if (legacy != null) return _parseEpgSources(legacy);
     } catch (e) {
-      debugPrint('[IptvStorage] loadSavedEpgSources error: $e');
+      debugPrint('[IptvStorage] loadSavedEpgSourcesSync error: $e');
     }
     return const [];
   }
 
   @override
+  Future<List<IptvEpgSource>> loadSavedEpgSources() async {
+    await ensureInitialized();
+    return loadSavedEpgSourcesSync();
+  }
+
+  @override
   Future<void> saveEpgSources(List<IptvEpgSource> sources) async {
-    try {
-      final box = _settingsBoxOrNull();
-      if (box == null) return;
-      final encoded = sources.map((s) => s.toJson()).toList();
-      await box.put(_epgSourcesKey, jsonEncode(encoded));
-    } catch (e) {
-      debugPrint('[IptvStorage] saveEpgSources error: $e');
+    await ensureInitialized();
+    final encoded = sources.map((s) => s.toJson()).toList();
+    await _metaBox!.put(_epgSourcesKey, jsonEncode(encoded));
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
     }
+    return true;
   }
 }
 
-/// Pure in-memory [IptvStorageAdapter] for widget and unit tests without Hive.
+/// Pure in-memory [IptvStorageAdapter] mirroring the split metadata / lazy
+/// Channel storage contract for deterministic interface tests without Hive.
 class InMemoryIptvStorageAdapter implements IptvStorageAdapter {
-  InMemoryIptvStorageAdapter([List<IptvPlaylist>? initialPlaylists])
-      : _playlists = List<IptvPlaylist>.from(initialPlaylists ?? const []);
+  InMemoryIptvStorageAdapter([List<IptvPlaylist>? initialPlaylists]) {
+    if (initialPlaylists != null) {
+      for (final p in initialPlaylists) {
+        _order.add(p.id);
+        _metadatas[p.id] = p.withoutChannels();
+        if (p.channels.isNotEmpty) {
+          _channels[p.id] = List<Channel>.unmodifiable(p.channels);
+        }
+      }
+    }
+  }
 
-  List<IptvPlaylist> _playlists;
+  final List<String> _order = [];
+  final Map<String, IptvPlaylist> _metadatas = {};
+  final Map<String, List<Channel>> _channels = {};
   IptvGlobalSettings _settings = const IptvGlobalSettings();
   Map<String, IptvViewConfig> _viewConfigs = {};
   Map<String, IptvBookmarkItem> _bookmarks = {};
   List<IptvEpgSource> _epgSources = [];
 
-  @override
-  Future<List<IptvPlaylist>> getSavedPlaylists() async =>
-      List<IptvPlaylist>.unmodifiable(_playlists);
+  int channelLoadCount = 0;
 
   @override
-  Future<void> savePlaylist(IptvPlaylist playlist) async {
-    _playlists = [playlist, ..._playlists.where((p) => p.id != playlist.id)];
+  bool get isInitialized => true;
+
+  @override
+  Future<void> ensureInitialized() async {}
+
+  @override
+  Future<List<IptvPlaylist>> loadPlaylistMetadatas() async {
+    return [
+      for (final id in _order)
+        if (_metadatas.containsKey(id)) _metadatas[id]!,
+    ];
   }
 
   @override
-  Future<void> saveAllPlaylists(List<IptvPlaylist> playlists) async {
-    _playlists = List<IptvPlaylist>.from(playlists);
+  Future<List<Channel>> loadPlaylistChannels(String playlistId) async {
+    channelLoadCount++;
+    return List<Channel>.unmodifiable(_channels[playlistId] ?? const []);
+  }
+
+  @override
+  Future<void> savePlaylistMetadata(
+    IptvPlaylist metadata, {
+    bool prependIfNew = false,
+  }) async {
+    final clean = metadata.withoutChannels();
+    _metadatas[clean.id] = clean;
+    if (!_order.contains(clean.id)) {
+      if (prependIfNew) {
+        _order.insert(0, clean.id);
+      } else {
+        _order.add(clean.id);
+      }
+    }
+  }
+
+  @override
+  Future<void> savePlaylistChannels(
+    String playlistId,
+    List<Channel> channels,
+  ) async {
+    _channels[playlistId] = List<Channel>.unmodifiable(channels);
+  }
+
+  @override
+  Future<void> savePlaylistOrder(List<String> orderedIds) async {
+    _order
+      ..clear()
+      ..addAll(orderedIds.where(_metadatas.containsKey));
   }
 
   @override
   Future<void> deletePlaylist(String id) async {
-    _playlists = _playlists.where((p) => p.id != id).toList();
+    _metadatas.remove(id);
+    _channels.remove(id);
+    _order.remove(id);
   }
 
   @override
-  IptvGlobalSettings loadGlobalSettings() => _settings;
+  Future<void> clearAllPlaylists() async {
+    _metadatas.clear();
+    _channels.clear();
+    _order.clear();
+  }
+
+  @override
+  IptvGlobalSettings loadGlobalSettingsSync() => _settings;
+
+  @override
+  Future<IptvGlobalSettings> loadGlobalSettings() async => _settings;
 
   @override
   Future<void> saveGlobalSettings(IptvGlobalSettings settings) async {
@@ -282,7 +725,12 @@ class InMemoryIptvStorageAdapter implements IptvStorageAdapter {
   }
 
   @override
-  Map<String, IptvViewConfig> loadViewConfigs() => _viewConfigs;
+  Map<String, IptvViewConfig> loadViewConfigsSync() =>
+      Map<String, IptvViewConfig>.unmodifiable(_viewConfigs);
+
+  @override
+  Future<Map<String, IptvViewConfig>> loadViewConfigs() async =>
+      loadViewConfigsSync();
 
   @override
   Future<void> saveViewConfigs(Map<String, IptvViewConfig> configs) async {
@@ -290,7 +738,12 @@ class InMemoryIptvStorageAdapter implements IptvStorageAdapter {
   }
 
   @override
-  Map<String, IptvBookmarkItem> loadBookmarks() => _bookmarks;
+  Map<String, IptvBookmarkItem> loadBookmarksSync() =>
+      Map<String, IptvBookmarkItem>.unmodifiable(_bookmarks);
+
+  @override
+  Future<Map<String, IptvBookmarkItem>> loadBookmarks() async =>
+      loadBookmarksSync();
 
   @override
   Future<void> saveBookmarks(Map<String, IptvBookmarkItem> bookmarks) async {
@@ -298,7 +751,12 @@ class InMemoryIptvStorageAdapter implements IptvStorageAdapter {
   }
 
   @override
-  List<IptvEpgSource> loadSavedEpgSources() => _epgSources;
+  List<IptvEpgSource> loadSavedEpgSourcesSync() =>
+      List<IptvEpgSource>.unmodifiable(_epgSources);
+
+  @override
+  Future<List<IptvEpgSource>> loadSavedEpgSources() async =>
+      loadSavedEpgSourcesSync();
 
   @override
   Future<void> saveEpgSources(List<IptvEpgSource> sources) async {

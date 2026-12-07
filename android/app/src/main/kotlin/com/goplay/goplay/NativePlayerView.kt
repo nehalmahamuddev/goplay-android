@@ -472,7 +472,8 @@ class NativePlayerView(
         val drmType = config["drm_type"] as? String
         val drmSessionManager = when (drmType) {
             "clearkey" -> buildClearKeyDrm(config)
-            "widevine" -> buildWidevineDrm(config, httpFactory)
+            "widevine" -> buildLicenseDrm(C.WIDEVINE_UUID, "Widevine", config, httpFactory)
+            "playready" -> buildLicenseDrm(C.PLAYREADY_UUID, "PlayReady", config, httpFactory)
             else -> null
         }
 
@@ -513,15 +514,16 @@ class NativePlayerView(
         }
 
         // Configure DRM on the MediaItem if needed
-        if (drmType == "clearkey" || drmType == "widevine") {
+        if (drmType == "clearkey" || drmType == "widevine" || drmType == "playready") {
             val drmUuid = when (drmType) {
                 "clearkey" -> C.CLEARKEY_UUID
                 "widevine" -> C.WIDEVINE_UUID
+                "playready" -> C.PLAYREADY_UUID
                 else -> null
             }
             if (drmUuid != null) {
                 val drmConfig = MediaItem.DrmConfiguration.Builder(drmUuid)
-                if (drmType == "widevine") {
+                if (drmType == "widevine" || drmType == "playready") {
                     val licenseUrl = config["drm_license_url"] as? String
                     if (licenseUrl != null) {
                         drmConfig.setLicenseUri(licenseUrl)
@@ -935,9 +937,11 @@ class NativePlayerView(
     }
 
     /**
-     * Build Widevine DRM session manager with a remote license server.
+     * Build Widevine or PlayReady DRM session manager with a remote license server.
      */
-    private fun buildWidevineDrm(
+    private fun buildLicenseDrm(
+        uuid: java.util.UUID,
+        label: String,
         config: Map<String, Any?>,
         httpFactory: DefaultHttpDataSource.Factory
     ): DefaultDrmSessionManager? {
@@ -953,14 +957,14 @@ class NativePlayerView(
             }
 
             DefaultDrmSessionManager.Builder()
-                .setUuidAndExoMediaDrmProvider(C.WIDEVINE_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .setUuidAndExoMediaDrmProvider(uuid, FrameworkMediaDrm.DEFAULT_PROVIDER)
                 .build(callback)
                 .also {
                     val host = Uri.parse(licenseUrl).host ?: "unknown"
-                    Log.d(TAG, "Widevine DRM configured (host=$host)")
+                    Log.d(TAG, "$label DRM configured (host=$host)")
                 }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to build Widevine DRM", e)
+            Log.e(TAG, "Failed to build $label DRM", e)
             null
         }
     }

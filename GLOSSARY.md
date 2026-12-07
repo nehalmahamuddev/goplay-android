@@ -24,6 +24,14 @@ _Avoid_: Direct category, remote group
 A user-imported M3U, Xtream Codes, Stalker portal, or direct network stream playlist stored locally on the device.
 _Avoid_: Local list, user source
 
+**IPTV Bookmark**:
+A viewer's locally saved shortcut to a Channel inside `/iptv`, persisted separately from curated Catalog favorites and watch history.
+_Avoid_: IPTV favorite, starred feed
+
+**EPG Source**:
+An XMLTV program guide feed—either attached to an IPTV Playlist or saved globally—matched to Channels to display live and upcoming broadcasts.
+_Avoid_: TV guide link, schedule cache
+
 **Catalog**:
 The synchronized application snapshot combining database Channels, Category Playlists, Live Events, Announcements, hero banners, and remote UI configuration—persisted separately from local user preferences (favorites, tab layout).
 _Avoid_: Sync cache, mixed app cache

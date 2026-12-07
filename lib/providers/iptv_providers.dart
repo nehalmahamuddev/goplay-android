@@ -1,16 +1,39 @@
-import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../models/channel.dart';
 import '../models/drm_config.dart';
 import '../models/iptv_playlist.dart';
-import '../services/iptv_service.dart';
-import '../services/playback/playback_session.dart';
-import 'app_providers.dart';
+import '../services/iptv/iptv_catalog_index.dart';
+import '../services/iptv/iptv_epg_index.dart';
+import '../services/iptv/iptv_file_picker_adapter.dart';
+import '../services/iptv/iptv_repository.dart';
+import '../services/iptv/iptv_source_engine.dart';
+import '../services/iptv/iptv_storage_adapter.dart';
 
-/// Singleton service provider
-final iptvServiceProvider = Provider<IptvService>((ref) => IptvService());
+// ─── Core Seam Providers (overridable in tests) ────────────────────
 
-/// Playlist Home sort mode: `'default'`, `'newest'`, `'oldest'`, `'asc'`, `'desc'`, `'count'`
+final iptvStorageAdapterProvider = Provider<IptvStorageAdapter>(
+  (ref) => HiveIptvStorageAdapter(),
+);
+
+final iptvSourceEngineProvider = Provider<IptvSourceEngine>(
+  (ref) => IptvSourceEngine(),
+);
+
+final iptvFilePickerProvider = Provider<IptvFilePickerAdapter>(
+  (ref) => const PlatformIptvFilePickerAdapter(),
+);
+
+final iptvRepositoryProvider = Provider<IptvRepository>((ref) {
+  return IptvRepository(
+    storage: ref.watch(iptvStorageAdapterProvider),
+    source: ref.watch(iptvSourceEngineProvider),
+  );
+});
+
+// ─── Home Sort Mode ────────────────────────────────────────────────
+
+/// Playlist Home sort mode: `'default'`, `'newest'`, `'oldest'`, `'asc'`, `'desc'`, `'count'`.
 final iptvHomeSortModeProvider =
     NotifierProvider<IptvHomeSortModeNotifier, String>(
   IptvHomeSortModeNotifier.new,
@@ -23,24 +46,42 @@ class IptvHomeSortModeNotifier extends Notifier<String> {
   void setSort(String mode) => state = mode;
 }
 
-/// Kept as an alias so any legacy references to `iptvSortModeProvider` keep compiling cleanly.
-final iptvSortModeProvider = iptvHomeSortModeProvider;
+// ─── Global IPTV Settings (isolated in dedicated IPTV Hive box) ────
 
-/// Global IPTV preferences persisted in Hive (`enableSortPlaylist`, `hideAllCategory`, `cacheEnabled`, `rememberChoice`, etc.)
 final iptvSettingsProvider =
     NotifierProvider<IptvSettingsNotifier, IptvGlobalSettings>(
   IptvSettingsNotifier.new,
 );
 
 class IptvSettingsNotifier extends Notifier<IptvGlobalSettings> {
+  bool _dirty = false;
+
   @override
   IptvGlobalSettings build() {
-    return ref.read(iptvServiceProvider).loadGlobalSettings();
+    _dirty = false;
+    final repo = ref.watch(iptvRepositoryProvider);
+    final initial = repo.loadGlobalSettingsSync();
+    if (!repo.isStorageInitialized) {
+      Future<void>.microtask(() async {
+        final loaded = await repo.loadGlobalSettings();
+        if (!_dirty && ref.mounted) {
+          state = loaded;
+        }
+      });
+    }
+    return initial;
+  }
+
+  Future<void> reloadFromStorage() async {
+    _dirty = false;
+    final loaded = await ref.read(iptvRepositoryProvider).loadGlobalSettings();
+    if (ref.mounted) state = loaded;
   }
 
   Future<void> updateSettings(IptvGlobalSettings next) async {
+    _dirty = true;
     state = next;
-    await ref.read(iptvServiceProvider).saveGlobalSettings(next);
+    await ref.read(iptvRepositoryProvider).saveGlobalSettings(next);
   }
 
   Future<void> toggleSortCategoriesByCount([bool? value]) async {
@@ -108,16 +149,36 @@ class IptvSettingsNotifier extends Notifier<IptvGlobalSettings> {
   }
 }
 
-/// Per-playlist view settings map (`playlistId -> IptvViewConfig`) matching `context.md` §6.2.
+// ─── Per-Playlist View Configs ─────────────────────────────────────
+
 final iptvViewConfigsProvider =
     NotifierProvider<IptvViewConfigsNotifier, Map<String, IptvViewConfig>>(
   IptvViewConfigsNotifier.new,
 );
 
 class IptvViewConfigsNotifier extends Notifier<Map<String, IptvViewConfig>> {
+  bool _dirty = false;
+
   @override
   Map<String, IptvViewConfig> build() {
-    return ref.read(iptvServiceProvider).loadViewConfigs();
+    _dirty = false;
+    final repo = ref.watch(iptvRepositoryProvider);
+    final initial = repo.loadViewConfigsSync();
+    if (!repo.isStorageInitialized) {
+      Future<void>.microtask(() async {
+        final loaded = await repo.loadViewConfigs();
+        if (!_dirty && ref.mounted) {
+          state = loaded;
+        }
+      });
+    }
+    return initial;
+  }
+
+  Future<void> reloadFromStorage() async {
+    _dirty = false;
+    final loaded = await ref.read(iptvRepositoryProvider).loadViewConfigs();
+    if (ref.mounted) state = loaded;
   }
 
   IptvViewConfig configFor(String playlistId) {
@@ -125,34 +186,68 @@ class IptvViewConfigsNotifier extends Notifier<Map<String, IptvViewConfig>> {
   }
 
   Future<void> setConfig(String playlistId, IptvViewConfig config) async {
+    _dirty = true;
     final next = Map<String, IptvViewConfig>.from(state);
     next[playlistId] = config;
     state = next;
-    await ref.read(iptvServiceProvider).saveViewConfigs(next);
+    await ref.read(iptvRepositoryProvider).saveViewConfigs(next);
   }
 
   Future<void> resetPlaylist(String playlistId) async {
+    _dirty = true;
     final next = Map<String, IptvViewConfig>.from(state)..remove(playlistId);
     state = next;
-    await ref.read(iptvServiceProvider).saveViewConfigs(next);
+    await ref.read(iptvRepositoryProvider).saveViewConfigs(next);
+  }
+
+  Future<void> removePlaylists(Iterable<String> ids) async {
+    final next = Map<String, IptvViewConfig>.from(state);
+    var changed = false;
+    for (final id in ids) {
+      if (next.remove(id) != null) changed = true;
+    }
+    if (!changed) return;
+    _dirty = true;
+    state = next;
   }
 
   Future<void> resetAll() async {
+    _dirty = true;
     state = const {};
-    await ref.read(iptvServiceProvider).saveViewConfigs(const {});
+    await ref.read(iptvRepositoryProvider).saveViewConfigs(const {});
   }
 }
 
-/// Persisted IPTV Bookmarks (`channelId -> IptvBookmarkItem`) synced with `favoriteChannelIdsProvider`.
+// ─── Isolated IPTV Bookmarks (ADR-0001: never mutates favoritesBox) ─
+
 final iptvBookmarksProvider =
     NotifierProvider<IptvBookmarksNotifier, Map<String, IptvBookmarkItem>>(
   IptvBookmarksNotifier.new,
 );
 
 class IptvBookmarksNotifier extends Notifier<Map<String, IptvBookmarkItem>> {
+  bool _dirty = false;
+
   @override
   Map<String, IptvBookmarkItem> build() {
-    return ref.read(iptvServiceProvider).loadBookmarks();
+    _dirty = false;
+    final repo = ref.watch(iptvRepositoryProvider);
+    final initial = repo.loadBookmarksSync();
+    if (!repo.isStorageInitialized) {
+      Future<void>.microtask(() async {
+        final loaded = await repo.loadBookmarks();
+        if (!_dirty && ref.mounted) {
+          state = loaded;
+        }
+      });
+    }
+    return initial;
+  }
+
+  Future<void> reloadFromStorage() async {
+    _dirty = false;
+    final loaded = await ref.read(iptvRepositoryProvider).loadBookmarks();
+    if (ref.mounted) state = loaded;
   }
 
   bool isBookmarked(String channelId) => state.containsKey(channelId);
@@ -163,6 +258,7 @@ class IptvBookmarksNotifier extends Notifier<Map<String, IptvBookmarkItem>> {
     required String playlistName,
     List<String> categories = const ['All'],
   }) async {
+    _dirty = true;
     final cleanCats = categories.where((c) => c.trim().isNotEmpty).toList();
     if (!cleanCats.any((c) => c.toLowerCase() == 'all')) {
       cleanCats.add('All');
@@ -177,37 +273,29 @@ class IptvBookmarksNotifier extends Notifier<Map<String, IptvBookmarkItem>> {
       savedAt: DateTime.now(),
     );
     state = next;
-
-    final favs = ref.read(favoriteChannelIdsProvider);
-    if (!favs.contains(channel.id)) {
-      ref.read(favoriteChannelIdsProvider.notifier).toggle(channel.id);
-    }
-
-    await ref.read(iptvServiceProvider).saveBookmarks(next);
+    await ref.read(iptvRepositoryProvider).saveBookmarks(next);
   }
 
   Future<void> removeBookmark(String channelId) async {
     if (!state.containsKey(channelId)) return;
+    _dirty = true;
     final next = Map<String, IptvBookmarkItem>.from(state)..remove(channelId);
     state = next;
-
-    final favs = ref.read(favoriteChannelIdsProvider);
-    if (favs.contains(channelId)) {
-      ref.read(favoriteChannelIdsProvider.notifier).toggle(channelId);
-    }
-
-    await ref.read(iptvServiceProvider).saveBookmarks(next);
+    await ref.read(iptvRepositoryProvider).saveBookmarks(next);
   }
 }
 
-/// Active XMLTV EPG maps keyed by source (`epgUrl` or `playlistId`).
-final iptvEpgProvider =
-    NotifierProvider<IptvEpgNotifier, Map<String, Map<String, List<IptvEpgProgramme>>>>(
+// ─── Unified EPG Store (canonical URL-keyed, zero duplicate maps) ──
+
+final iptvEpgProvider = NotifierProvider<IptvEpgNotifier,
+    Map<String, Map<String, List<IptvEpgProgramme>>>>(
   IptvEpgNotifier.new,
 );
 
 class IptvEpgNotifier
     extends Notifier<Map<String, Map<String, List<IptvEpgProgramme>>>> {
+  final Map<String, Future<int>> _inFlightEpg = {};
+
   @override
   Map<String, Map<String, List<IptvEpgProgramme>>> build() => const {};
 
@@ -217,51 +305,69 @@ class IptvEpgNotifier
   }) async {
     final epgUrl = playlist.epgUrl?.trim();
     if (epgUrl == null || epgUrl.isEmpty) return;
-    if (!forceRefresh && state.containsKey(playlist.id)) return;
 
-    final service = ref.read(iptvServiceProvider);
     final headers = <String, String>{
       ...playlist.headers,
       if (playlist.userAgent != null && playlist.userAgent!.isNotEmpty)
         'User-Agent': playlist.userAgent!,
     };
-    final parsed = await service.fetchAndParseEpg(
+    await loadEpgUrl(
       epgUrl,
+      key: epgUrl,
       headers: headers.isNotEmpty ? headers : null,
+      forceRefresh: forceRefresh,
     );
-    if (parsed.isNotEmpty) {
-      state = {...state, playlist.id: parsed};
-    }
+  }
+
+  /// Lazily loads any saved global EPG sources not yet cached in memory.
+  Future<void> ensureGlobalSourcesLoaded() async {
+    final saved = ref.read(iptvSavedEpgSourcesProvider);
+    if (saved.isEmpty) return;
+    final missing = saved
+        .where((s) => s.url.trim().isNotEmpty && !state.containsKey(s.url.trim()))
+        .toList();
+    if (missing.isEmpty) return;
+    await Future.wait([
+      for (final s in missing) loadEpgUrl(s.url, key: s.url.trim()),
+    ]);
   }
 
   void setEpgForTesting(
-    String playlistId,
+    String key,
     Map<String, List<IptvEpgProgramme>> map,
   ) {
-    state = {...state, playlistId: map};
+    state = {...state, key: map};
   }
 
-  /// Fetch and cache an arbitrary XMLTV EPG feed keyed by [key] (defaults to [epgUrl]).
   Future<int> loadEpgUrl(
     String epgUrl, {
     String? key,
     Map<String, String>? headers,
     bool forceRefresh = false,
-  }) async {
+  }) {
     final trimmed = epgUrl.trim();
-    if (trimmed.isEmpty) return 0;
+    if (trimmed.isEmpty) return Future<int>.value(0);
     final storeKey = key ?? trimmed;
     if (!forceRefresh && state[storeKey] != null) {
-      return state[storeKey]!.length;
+      return Future<int>.value(state[storeKey]!.length);
     }
 
-    final parsed = await ref
-        .read(iptvServiceProvider)
-        .fetchAndParseEpg(trimmed, headers: headers);
-    if (parsed.isNotEmpty) {
-      state = {...state, storeKey: parsed};
-    }
-    return parsed.length;
+    final existing = _inFlightEpg[storeKey];
+    if (existing != null && !forceRefresh) return existing;
+
+    final future = () async {
+      final parsed = await ref
+          .read(iptvRepositoryProvider)
+          .fetchEpg(trimmed, headers: headers);
+      if (parsed.isNotEmpty && ref.mounted) {
+        state = {...state, storeKey: parsed};
+      }
+      return parsed.length;
+    }()
+        .whenComplete(() => _inFlightEpg.remove(storeKey));
+
+    _inFlightEpg[storeKey] = future;
+    return future;
   }
 
   void removeKey(String key) {
@@ -271,27 +377,72 @@ class IptvEpgNotifier
     state = next;
   }
 
+  void pruneUnreferencedKeys({
+    required Iterable<IptvPlaylist> playlists,
+    required Iterable<IptvEpgSource> globalSources,
+  }) {
+    if (state.isEmpty) return;
+    final keep = <String>{
+      for (final p in playlists) ...[
+        p.id,
+        if (p.epgUrl != null && p.epgUrl!.trim().isNotEmpty) p.epgUrl!.trim(),
+      ],
+      for (final s in globalSources)
+        if (s.url.trim().isNotEmpty) s.url.trim(),
+    };
+    final next = <String, Map<String, List<IptvEpgProgramme>>>{};
+    var removed = false;
+    for (final entry in state.entries) {
+      if (keep.contains(entry.key)) {
+        next[entry.key] = entry.value;
+      } else {
+        removed = true;
+      }
+    }
+    if (removed) state = next;
+  }
+
   void clearAll() {
     state = const {};
   }
 }
 
-/// Global user-saved XMLTV EPG feeds managed by `IptvManageEpgSheet` (`ManageEpgActivity`).
+/// Global user-saved XMLTV EPG feeds managed in "Manage TV Guide".
 final iptvSavedEpgSourcesProvider =
     NotifierProvider<IptvSavedEpgSourcesNotifier, List<IptvEpgSource>>(
   IptvSavedEpgSourcesNotifier.new,
 );
 
 class IptvSavedEpgSourcesNotifier extends Notifier<List<IptvEpgSource>> {
+  bool _dirty = false;
+
   @override
   List<IptvEpgSource> build() {
-    return ref.read(iptvServiceProvider).loadSavedEpgSources();
+    _dirty = false;
+    final repo = ref.watch(iptvRepositoryProvider);
+    final initial = repo.loadSavedEpgSourcesSync();
+    if (!repo.isStorageInitialized) {
+      Future<void>.microtask(() async {
+        final loaded = await repo.loadSavedEpgSources();
+        if (!_dirty && ref.mounted) {
+          state = loaded;
+        }
+      });
+    }
+    return initial;
+  }
+
+  Future<void> reloadFromStorage() async {
+    _dirty = false;
+    final loaded = await ref.read(iptvRepositoryProvider).loadSavedEpgSources();
+    if (ref.mounted) state = loaded;
   }
 
   Future<IptvEpgSource> addOrUpdateSource({
     required String name,
     required String url,
   }) async {
+    _dirty = true;
     final trimmedUrl = url.trim();
     final effectiveName =
         name.trim().isNotEmpty ? name.trim() : 'TV Guide (XMLTV)';
@@ -322,13 +473,14 @@ class IptvSavedEpgSourcesNotifier extends Notifier<List<IptvEpgSource>> {
         : [source, ...state];
 
     state = next;
-    await ref.read(iptvServiceProvider).saveEpgSources(next);
+    await ref.read(iptvRepositoryProvider).saveEpgSources(next);
     return source;
   }
 
   Future<int> syncSource(String id) async {
     final idx = state.indexWhere((s) => s.id == id);
     if (idx < 0) return 0;
+    _dirty = true;
     final target = state[idx];
     final count = await ref
         .read(iptvEpgProvider.notifier)
@@ -339,12 +491,13 @@ class IptvSavedEpgSourcesNotifier extends Notifier<List<IptvEpgSource>> {
     );
     final next = List<IptvEpgSource>.from(state)..[idx] = updated;
     state = next;
-    await ref.read(iptvServiceProvider).saveEpgSources(next);
+    await ref.read(iptvRepositoryProvider).saveEpgSources(next);
     return count;
   }
 
   Future<int> syncAllSources() async {
-    int totalSynced = 0;
+    _dirty = true;
+    var totalSynced = 0;
     final next = <IptvEpgSource>[];
     for (final s in state) {
       final count = await ref
@@ -354,39 +507,75 @@ class IptvSavedEpgSourcesNotifier extends Notifier<List<IptvEpgSource>> {
       next.add(s.copyWith(lastSynced: DateTime.now(), channelCount: count));
     }
     state = next;
-    await ref.read(iptvServiceProvider).saveEpgSources(next);
+    await ref.read(iptvRepositoryProvider).saveEpgSources(next);
     return totalSynced;
   }
 
   Future<void> removeSource(String id) async {
+    _dirty = true;
     final target = state.where((s) => s.id == id).firstOrNull;
     if (target != null) {
       ref.read(iptvEpgProvider.notifier).removeKey(target.url);
     }
     final next = state.where((s) => s.id != id).toList();
     state = next;
-    await ref.read(iptvServiceProvider).saveEpgSources(next);
+    await ref.read(iptvRepositoryProvider).saveEpgSources(next);
   }
 
   Future<void> clearAllSources() async {
+    _dirty = true;
     for (final s in state) {
       ref.read(iptvEpgProvider.notifier).removeKey(s.url);
     }
     state = const [];
-    await ref.read(iptvServiceProvider).saveEpgSources(const []);
+    await ref.read(iptvRepositoryProvider).saveEpgSources(const []);
   }
 }
 
-/// Periodic minute ticker for updating live EPG progress bars smoothly.
-final iptvEpgClockProvider = StreamProvider<DateTime>((ref) {
+/// Auto-disposed minute ticker watched ONLY inside EPG-bearing subtrees when
+/// the opened playlist actually has matched EPG programmes.
+final iptvEpgClockProvider = StreamProvider.autoDispose<DateTime>((ref) {
   return Stream<DateTime>.periodic(
     const Duration(seconds: 60),
     (_) => DateTime.now(),
   );
 });
 
-/// ID of the currently opened playlist; [selectedIptvPlaylistProvider] derives
-/// the live [IptvPlaylist] from [iptvPlaylistsProvider] without manual mirroring.
+/// Unified [IptvEpgIndex] merging a playlist's attached EPG (highest priority)
+/// with saved global EPG sources by reference (zero map duplication).
+final iptvEpgIndexProvider =
+    Provider.autoDispose.family<IptvEpgIndex, String>((ref, playlistId) {
+  final epgMaps = ref.watch(iptvEpgProvider);
+  if (epgMaps.isEmpty) return IptvEpgIndex.empty;
+
+  final playlists = ref.watch(iptvPlaylistsProvider).value ?? const [];
+  final playlist = playlists.where((p) => p.id == playlistId).firstOrNull;
+  final playlistEpgUrl = playlist?.epgUrl?.trim();
+
+  final playlistMap = (playlistEpgUrl != null && playlistEpgUrl.isNotEmpty)
+      ? (epgMaps[playlistEpgUrl] ?? epgMaps[playlistId])
+      : epgMaps[playlistId];
+
+  final globalSources = ref.watch(iptvSavedEpgSourcesProvider);
+  final globalMaps = <Map<String, List<IptvEpgProgramme>>>[];
+  for (final src in globalSources) {
+    final key = src.url.trim();
+    if (key.isEmpty || key == playlistEpgUrl) continue;
+    final map = epgMaps[key];
+    if (map != null && map.isNotEmpty) {
+      globalMaps.add(map);
+    }
+  }
+
+  if ((playlistMap == null || playlistMap.isEmpty) && globalMaps.isEmpty) {
+    return IptvEpgIndex.empty;
+  }
+
+  return IptvEpgIndex(playlistMap: playlistMap, globalMaps: globalMaps);
+});
+
+// ─── Active Selection, Lazy Channel Hydration & Pre-Indexed Catalog ─
+
 final selectedIptvPlaylistIdProvider =
     NotifierProvider<SelectedIptvPlaylistIdNotifier, String?>(
   SelectedIptvPlaylistIdNotifier.new,
@@ -399,7 +588,7 @@ class SelectedIptvPlaylistIdNotifier extends Notifier<String?> {
   void select(String? playlistId) => state = playlistId;
 }
 
-/// Currently opened playlist derived cleanly from [iptvPlaylistsProvider].
+/// Currently opened playlist metadata derived cleanly from [iptvPlaylistsProvider].
 final selectedIptvPlaylistProvider = Provider<IptvPlaylist?>((ref) {
   final selectedId = ref.watch(selectedIptvPlaylistIdProvider);
   if (selectedId == null) return null;
@@ -411,7 +600,69 @@ final selectedIptvPlaylistProvider = Provider<IptvPlaylist?>((ref) {
   return null;
 });
 
-/// Active search query in opened playlist
+/// Per-playlist revision counter incremented whenever channel rows change so
+/// lazy channel providers re-read immediately from the repository LRU cache.
+final iptvPlaylistChannelVersionProvider =
+    NotifierProvider<IptvPlaylistChannelVersionNotifier, Map<String, int>>(
+  IptvPlaylistChannelVersionNotifier.new,
+);
+
+class IptvPlaylistChannelVersionNotifier extends Notifier<Map<String, int>> {
+  @override
+  Map<String, int> build() => const {};
+
+  void bump(String playlistId) {
+    state = {...state, playlistId: (state[playlistId] ?? 0) + 1};
+  }
+
+  void bumpAll(Iterable<String> playlistIds) {
+    final next = Map<String, int>.from(state);
+    for (final id in playlistIds) {
+      next[id] = (next[id] ?? 0) + 1;
+    }
+    state = next;
+  }
+}
+
+/// Lazily loads [Channel] rows for ONE opened playlist on demand.
+final iptvPlaylistChannelsProvider =
+    FutureProvider.autoDispose.family<List<Channel>, String>(
+  (ref, playlistId) async {
+    ref.watch(
+      iptvPlaylistChannelVersionProvider.select((m) => m[playlistId] ?? 0),
+    );
+    final repo = ref.watch(iptvRepositoryProvider);
+    return repo.getChannels(playlistId);
+  },
+);
+
+/// Pre-indexed [IptvChannelCatalogIndex] for one opened playlist, built once
+/// per `(channels, sortCategoriesByCount, hideAllCategory)` change.
+final iptvCatalogIndexProvider = Provider.autoDispose
+    .family<AsyncValue<IptvChannelCatalogIndex>, String>((ref, playlistId) {
+  final channelsAsync = ref.watch(iptvPlaylistChannelsProvider(playlistId));
+  final settings = ref.watch(iptvSettingsProvider);
+  final playlistHideAll = ref.watch(
+    iptvPlaylistsProvider.select((async) {
+      final list = async.value;
+      if (list == null) return false;
+      for (final p in list) {
+        if (p.id == playlistId) return p.hideAllCategory;
+      }
+      return false;
+    }),
+  );
+
+  return channelsAsync.whenData(
+    (channels) => IptvChannelCatalogIndex.build(
+      channels,
+      sortByCountDesc: settings.sortCategoriesByCount,
+      hideAllCategory: playlistHideAll || settings.hideAllCategory,
+    ),
+  );
+});
+
+/// Active search query in opened playlist.
 final iptvSearchQueryProvider =
     NotifierProvider<IptvSearchQueryNotifier, String>(
   IptvSearchQueryNotifier.new,
@@ -424,7 +675,7 @@ class IptvSearchQueryNotifier extends Notifier<String> {
   void setQuery(String q) => state = q;
 }
 
-/// Selected category inside an opened playlist
+/// Selected category inside an opened playlist.
 final iptvSelectedCategoryProvider =
     NotifierProvider<IptvSelectedCategoryNotifier, String>(
   IptvSelectedCategoryNotifier.new,
@@ -437,90 +688,130 @@ class IptvSelectedCategoryNotifier extends Notifier<String> {
   void select(String cat) => state = cat;
 }
 
-/// State notifier managing user-saved IPTV playlists
+// ─── Per-Playlist Sync Status ──────────────────────────────────────
+
+final iptvPlaylistSyncStatesProvider = NotifierProvider<
+    IptvPlaylistSyncStatesNotifier, Map<String, IptvPlaylistSyncState>>(
+  IptvPlaylistSyncStatesNotifier.new,
+);
+
+class IptvPlaylistSyncState {
+  final bool isSyncing;
+  final String? error;
+  const IptvPlaylistSyncState({this.isSyncing = false, this.error});
+}
+
+class IptvPlaylistSyncStatesNotifier
+    extends Notifier<Map<String, IptvPlaylistSyncState>> {
+  @override
+  Map<String, IptvPlaylistSyncState> build() => const {};
+
+  void setLoading(String id) {
+    state = {...state, id: const IptvPlaylistSyncState(isSyncing: true)};
+  }
+
+  void setError(String id, String message) {
+    final cleaned = message
+        .replaceFirst(RegExp(r'^(Bad state|Exception|FormatException):\s*'), '')
+        .trim();
+    state = {...state, id: IptvPlaylistSyncState(isSyncing: false, error: cleaned)};
+  }
+
+  void setDone(String id) {
+    if (!state.containsKey(id)) return;
+    final next = Map<String, IptvPlaylistSyncState>.from(state)..remove(id);
+    state = next;
+  }
+
+  void clearError(String id) => setDone(id);
+
+  bool isSyncing(String id) => state[id]?.isSyncing ?? false;
+  String? errorFor(String id) => state[id]?.error;
+}
+
+// ─── Playlists Metadata List (lightweight — zero Channels in RAM) ──
+
 final iptvPlaylistsProvider =
     AsyncNotifierProvider<IptvPlaylistsNotifier, List<IptvPlaylist>>(
   IptvPlaylistsNotifier.new,
 );
 
 class IptvPlaylistsNotifier extends AsyncNotifier<List<IptvPlaylist>> {
-  final Map<String, Future<IptvPlaylist?>> _inFlightRefreshes = {};
-
   @override
   Future<List<IptvPlaylist>> build() async {
-    final service = ref.read(iptvServiceProvider);
-    return service.getSavedPlaylists();
+    final repo = ref.watch(iptvRepositoryProvider);
+    final playlists = await repo.getPlaylists();
+    return playlists;
   }
 
-  /// Add a new playlist, parse its streams, and persist to Hive
-  Future<IptvPlaylist> addPlaylist(IptvPlaylist playlist) async {
-    final service = ref.read(iptvServiceProvider);
-    final parsed = await service.fetchAndParse(playlist);
-    await service.savePlaylist(parsed);
-
-    final current = state.value ?? [];
-    state = AsyncData([parsed, ...current.where((p) => p.id != parsed.id)]);
-    return parsed;
+  /// Synchronizes provider metadata state with the repository after an
+  /// external recovery or background mutation.
+  Future<void> syncFromRepository() async {
+    final repo = ref.read(iptvRepositoryProvider);
+    final playlists = await repo.getPlaylists();
+    if (ref.mounted) {
+      state = AsyncData(playlists);
+    }
   }
 
-  /// Update an existing playlist metadata (or re-fetch when [resync] is true)
+  Future<IptvPlaylist> addPlaylist(
+    IptvPlaylist playlist, {
+    String? rawLocalContent,
+  }) async {
+    final repo = ref.read(iptvRepositoryProvider);
+    final saved = await repo.addPlaylist(
+      playlist,
+      rawLocalContent: rawLocalContent,
+    );
+    ref.read(iptvPlaylistChannelVersionProvider.notifier).bump(saved.id);
+    state = AsyncData(await repo.getPlaylists());
+    return saved;
+  }
+
   Future<IptvPlaylist> updatePlaylist(
     IptvPlaylist updated, {
     bool resync = false,
+    String? rawLocalContent,
   }) async {
-    final service = ref.read(iptvServiceProvider);
-    final effective = resync ? await service.fetchAndParse(updated) : updated;
-    await service.savePlaylist(effective);
-
-    final current = state.value ?? [];
-    final index = current.indexWhere((p) => p.id == effective.id);
-    if (index != -1) {
-      final list = List<IptvPlaylist>.from(current);
-      list[index] = effective;
-      state = AsyncData(list);
+    final repo = ref.read(iptvRepositoryProvider);
+    final saved = await repo.updatePlaylist(
+      updated,
+      resync: resync,
+      rawLocalContent: rawLocalContent,
+    );
+    if (resync) {
+      ref.read(iptvPlaylistChannelVersionProvider.notifier).bump(saved.id);
+      ref.read(iptvPlaylistSyncStatesProvider.notifier).setDone(saved.id);
     }
-
-    return effective;
+    state = AsyncData(await repo.getPlaylists());
+    return saved;
   }
 
-  /// Refresh / re-sync an existing playlist & return the updated playlist.
-  /// Concurrent calls for the same [id] share the active in-flight request.
-  Future<IptvPlaylist?> refreshPlaylist(String id) {
-    final existing = _inFlightRefreshes[id];
-    if (existing != null) return existing;
-
-    final future = _performRefreshPlaylist(id).whenComplete(() {
-      _inFlightRefreshes.remove(id);
-    });
-    _inFlightRefreshes[id] = future;
-    return future;
-  }
-
-  Future<IptvPlaylist?> _performRefreshPlaylist(String id) async {
-    final current = state.value ?? [];
-    final index = current.indexWhere((p) => p.id == id);
-    if (index == -1) return null;
-
-    final target = current[index];
-    final service = ref.read(iptvServiceProvider);
+  /// Refreshes a single playlist. When [force] is true (manual tap / pull),
+  /// bypasses the 24-hour cache window; otherwise respects `settings.cacheEnabled`.
+  Future<IptvPlaylist?> refreshPlaylist(
+    String id, {
+    bool force = true,
+  }) async {
+    final repo = ref.read(iptvRepositoryProvider);
+    final cacheEnabled = ref.read(iptvSettingsProvider).cacheEnabled;
     final syncStates = ref.read(iptvPlaylistSyncStatesProvider.notifier);
+
     syncStates.setLoading(id);
-
     try {
-      final refreshed = await service.fetchAndParse(target);
-      await service.savePlaylist(refreshed);
-
-      final updated = List<IptvPlaylist>.from(state.value ?? current);
-      final liveIndex = updated.indexWhere((p) => p.id == id);
-      if (liveIndex != -1) {
-        updated[liveIndex] = refreshed;
-        state = AsyncData(updated);
-      }
-
-      if (refreshed.epgUrl != null && refreshed.epgUrl!.isNotEmpty) {
-        await ref
-            .read(iptvEpgProvider.notifier)
-            .loadEpgForPlaylist(refreshed, forceRefresh: true);
+      final refreshed = await repo.refreshPlaylist(
+        id,
+        force: force,
+        cacheEnabled: cacheEnabled,
+      );
+      if (refreshed != null) {
+        ref.read(iptvPlaylistChannelVersionProvider.notifier).bump(id);
+        state = AsyncData(await repo.getPlaylists());
+        if (refreshed.epgUrl != null && refreshed.epgUrl!.isNotEmpty) {
+          await ref
+              .read(iptvEpgProvider.notifier)
+              .loadEpgForPlaylist(refreshed, forceRefresh: force);
+        }
       }
       syncStates.setDone(id);
       return refreshed;
@@ -530,101 +821,79 @@ class IptvPlaylistsNotifier extends AsyncNotifier<List<IptvPlaylist>> {
     }
   }
 
-  /// Silently revalidates remote playlists whose [lastSync] is older than
-  /// [maxAge] so frequently-updating URLs stay playable across opens.
-  Future<void> syncStalePlaylists({
-    Duration maxAge = const Duration(minutes: 5),
-  }) async {
-    final list = List<IptvPlaylist>.from(state.value ?? await future);
-    for (final p in list) {
-      if (!p.needsBackgroundRevalidation(maxAge: maxAge)) continue;
-      try {
-        await refreshPlaylist(p.id);
-      } catch (_) {}
+  /// Background stale revalidation respecting `settings.cacheEnabled` (24h).
+  Future<void> syncStalePlaylists() async {
+    final repo = ref.read(iptvRepositoryProvider);
+    final cacheEnabled = ref.read(iptvSettingsProvider).cacheEnabled;
+    final syncStates = ref.read(iptvPlaylistSyncStatesProvider.notifier);
+
+    await repo.syncStalePlaylists(
+      cacheEnabled: cacheEnabled,
+      onStart: syncStates.setLoading,
+      onDone: (id) {
+        syncStates.setDone(id);
+        ref.read(iptvPlaylistChannelVersionProvider.notifier).bump(id);
+      },
+      onError: syncStates.setError,
+    );
+
+    if (ref.mounted) {
+      state = AsyncData(await repo.getPlaylists());
     }
   }
 
-  /// Refreshes the parent IPTV playlist (if remote) and resolves fresh playback
-  /// URLs/headers/DRM for [failedChannel] when tokens or endpoints rotate.
-  Future<Channel?> refreshChannelFromSource(Channel failedChannel) async {
-    final list = state.value ?? await future;
-    final owner = findOwnerPlaylist(failedChannel, list);
-    final service = ref.read(iptvServiceProvider);
-
-    Channel? candidate;
-    if (owner != null && owner.hasRemoteEndpoint) {
+  Future<void> syncAllPlaylists() async {
+    final list = List<IptvPlaylist>.from(state.value ?? await future);
+    for (final p in list) {
+      if (!p.hasRemoteEndpoint) continue;
       try {
-        final refreshed = await refreshPlaylist(owner.id);
-        if (refreshed != null) {
-          candidate =
-              findMatchingRefreshedChannel(failedChannel, refreshed.channels);
-        }
+        await refreshPlaylist(p.id, force: true);
       } catch (_) {}
     }
-
-    final base = candidate ?? failedChannel;
-    if (PlaybackSessionCoordinator.needsIptvResolution(base)) {
-      try {
-        final resolved = await service.resolveChannelForPlayback(base);
-        return resolved;
-      } catch (_) {}
-    }
-
-    return candidate;
   }
 
   Future<void> reorderPlaylists(int oldIndex, int newIndex) async {
-    final current = state.value ?? [];
-    if (oldIndex < 0 || oldIndex >= current.length) return;
-    if (newIndex < 0 || newIndex > current.length) return;
-
-    final updated = List<IptvPlaylist>.from(current);
-    if (oldIndex < newIndex) {
-      newIndex -= 1;
-    }
-    final item = updated.removeAt(oldIndex);
-    updated.insert(newIndex, item);
-
+    final repo = ref.read(iptvRepositoryProvider);
+    final updated = await repo.reorderPlaylists(oldIndex, newIndex);
     state = AsyncData(updated);
-    final service = ref.read(iptvServiceProvider);
-    await service.saveAllPlaylists(updated);
   }
 
-  Future<void> deletePlaylist(String id) async {
-    final service = ref.read(iptvServiceProvider);
-    await service.deletePlaylist(id);
-
-    final current = state.value ?? [];
-    state = AsyncData(current.where((p) => p.id != id).toList());
-  }
+  Future<void> deletePlaylist(String id) => deletePlaylists([id]);
 
   Future<void> deletePlaylists(Iterable<String> ids) async {
     final idSet = ids.toSet();
     if (idSet.isEmpty) return;
-    final service = ref.read(iptvServiceProvider);
-    for (final id in idSet) {
-      await service.deletePlaylist(id);
-    }
-    final current = state.value ?? [];
-    state = AsyncData(current.where((p) => !idSet.contains(p.id)).toList());
-  }
 
-  Future<void> syncAllPlaylists() async {
-    final list = List<IptvPlaylist>.from(state.value ?? []);
-    for (final p in list) {
-      try {
-        await refreshPlaylist(p.id);
-      } catch (_) {}
+    final repo = ref.read(iptvRepositoryProvider);
+    final remaining = await repo.deletePlaylists(idSet);
+    state = AsyncData(remaining);
+
+    // Cascade cleanup across providers (selection, view configs, sync states, EPG RAM).
+    final selectedId = ref.read(selectedIptvPlaylistIdProvider);
+    if (selectedId != null && idSet.contains(selectedId)) {
+      ref.read(selectedIptvPlaylistIdProvider.notifier).select(null);
     }
+    await ref.read(iptvViewConfigsProvider.notifier).removePlaylists(idSet);
+    final syncStates = ref.read(iptvPlaylistSyncStatesProvider.notifier);
+    for (final id in idSet) {
+      syncStates.setDone(id);
+    }
+    ref.read(iptvEpgProvider.notifier).pruneUnreferencedKeys(
+          playlists: remaining,
+          globalSources: ref.read(iptvSavedEpgSourcesProvider),
+        );
   }
 
   Future<void> clearAll() async {
-    final service = ref.read(iptvServiceProvider);
-    final current = state.value ?? [];
-    for (final p in current) {
-      await service.deletePlaylist(p.id);
-    }
+    final repo = ref.read(iptvRepositoryProvider);
+    await repo.clearAllPlaylists();
     state = const AsyncData([]);
+    ref.read(selectedIptvPlaylistIdProvider.notifier).select(null);
+    await ref.read(iptvViewConfigsProvider.notifier).reloadFromStorage();
+    ref.read(iptvEpgProvider.notifier).pruneUnreferencedKeys(
+          playlists: const [],
+          globalSources: ref.read(iptvSavedEpgSourcesProvider),
+        );
   }
 
   Future<IptvPlaylist> importSamplePlaylist() async {
@@ -644,7 +913,8 @@ class IptvPlaylistsNotifier extends AsyncNotifier<List<IptvPlaylist>> {
           kid: 'eb6767cf0234eabb89452292f159abb1',
           key: '89aeb5261c23f0ab956681246005c9b8',
           clearKeys: {
-            'eb6767cf0234eabb89452292f159abb1': '89aeb5261c23f0ab956681246005c9b8',
+            'eb6767cf0234eabb89452292f159abb1':
+                '89aeb5261c23f0ab956681246005c9b8',
           },
         ),
       ),
@@ -685,7 +955,8 @@ class IptvPlaylistsNotifier extends AsyncNotifier<List<IptvPlaylist>> {
         name: 'NASA TV HD',
         streamUrl:
             'https://ntv1.akamaized.net/hls/live/2014075/NASA-NTV1-HLS/master.m3u8',
-        logo: 'https://upload.wikimedia.org/wikipedia/commons/e/e5/NASA_logo.svg',
+        logo:
+            'https://upload.wikimedia.org/wikipedia/commons/e/e5/NASA_logo.svg',
         category: 'Documentary',
         quality: 'HD',
         isLive: true,
@@ -695,262 +966,60 @@ class IptvPlaylistsNotifier extends AsyncNotifier<List<IptvPlaylist>> {
     final sample = IptvPlaylist(
       id: 'iptv_sample_${DateTime.now().millisecondsSinceEpoch}',
       name: 'Sample IPTV & DRM Demo Streams',
-      sourceType: IptvSourceType.m3uUrl,
-      url: 'https://raw.githubusercontent.com/iptv-org/iptv/master/streams/us.m3u',
+      sourceType: IptvSourceType.m3uFile,
+      url: '',
+      localFileName: 'Built-in Demo Streams',
       addedAt: DateTime.now(),
       lastSync: DateTime.now(),
       channelCount: sampleChannels.length,
-      channels: sampleChannels,
     );
 
-    final service = ref.read(iptvServiceProvider);
-    await service.savePlaylist(sample);
-
-    final current = state.value ?? [];
-    state = AsyncData([sample, ...current.where((p) => p.id != sample.id)]);
-    return sample;
+    final repo = ref.read(iptvRepositoryProvider);
+    final saved = await repo.savePrebuiltPlaylist(
+      sample,
+      channels: sampleChannels,
+    );
+    ref.read(iptvPlaylistChannelVersionProvider.notifier).bump(saved.id);
+    state = AsyncData(await repo.getPlaylists());
+    return saved;
   }
 
-  String exportBackupJson() {
-    final list = state.value ?? [];
-    final jsonList = list.map((p) => p.toJson()).toList();
-    return const JsonEncoder.withIndent('  ').convert(jsonList);
-  }
+  Future<String> exportBackupJson() =>
+      ref.read(iptvRepositoryProvider).exportBackupJson();
 
   Future<int> importBackupJson(String rawJson) async {
-    final decoded = jsonDecode(rawJson);
-    if (decoded is! List) return 0;
-
-    final service = ref.read(iptvServiceProvider);
-    int imported = 0;
-    final current = List<IptvPlaylist>.from(state.value ?? []);
-
-    for (final item in decoded) {
-      if (item is Map) {
-        try {
-          final playlist = IptvPlaylist.fromJson(Map<String, dynamic>.from(item));
-          await service.savePlaylist(playlist);
-          current.removeWhere((p) => p.id == playlist.id);
-          current.insert(0, playlist);
-          imported++;
-        } catch (_) {}
-      }
+    final repo = ref.read(iptvRepositoryProvider);
+    final imported = await repo.importBackupJson(rawJson);
+    if (imported > 0) {
+      final playlists = await repo.getPlaylists();
+      state = AsyncData(playlists);
+      ref
+          .read(iptvPlaylistChannelVersionProvider.notifier)
+          .bumpAll(playlists.map((p) => p.id));
+      await ref.read(iptvSettingsProvider.notifier).reloadFromStorage();
+      await ref.read(iptvViewConfigsProvider.notifier).reloadFromStorage();
+      await ref.read(iptvBookmarksProvider.notifier).reloadFromStorage();
+      await ref.read(iptvSavedEpgSourcesProvider.notifier).reloadFromStorage();
     }
-
-    state = AsyncData(current);
     return imported;
   }
 }
 
-/// Pure function implementing APK grouping & sorting logic (`Lx/Il1LI1I1iI;->i1iL1ILlll1lL`):
-/// 1. Accumulates valid channels into insertion-ordered map keyed by `groupTitle` (fallback `'Undefined'`).
-/// 2. If [sortByCountDesc] is true and >1 group, sorts descending by `entries.length` (`IIiI11ii1l1` case 19).
-/// 3. **After** sorting, prepends `"All"` at index `0` unless [hideAllCategory] is true.
+// ─── Thin Pure Helpers Re-exported for Convenience ─────────────────
+
 List<IptvGroupedCategory> buildGroupedCategories(
   List<Channel> channels, {
   bool sortByCountDesc = false,
   bool hideAllCategory = false,
-}) {
-  final valid = channels.where((c) => c.streamUrl.trim().isNotEmpty).toList();
-  final groupedMap = <String, List<Channel>>{};
+}) =>
+    IptvChannelCatalogIndex.build(
+      channels,
+      sortByCountDesc: sortByCountDesc,
+      hideAllCategory: hideAllCategory,
+    ).categories;
 
-  for (final ch in valid) {
-    final key = (ch.category != null && ch.category!.trim().isNotEmpty)
-        ? ch.category!.trim()
-        : 'Undefined';
-    groupedMap.putIfAbsent(key, () => <Channel>[]).add(ch);
-  }
+List<Channel> filterIptvCategoryChannels(List<Channel> source, String rawQuery) =>
+    IptvChannelCatalogIndex.filterChannels(source, rawQuery);
 
-  final groups = groupedMap.entries
-      .map((e) => IptvGroupedCategory(title: e.key, channels: e.value))
-      .toList();
-
-  if (sortByCountDesc && groups.length > 1) {
-    groups.sort((a, b) => b.count.compareTo(a.count));
-  }
-
-  if (!hideAllCategory) {
-    groups.insert(
-      0,
-      IptvGroupedCategory(
-        title: 'All',
-        channels: valid,
-        isAllTab: true,
-      ),
-    );
-  }
-
-  return groups;
-}
-
-/// Grouped category tabs for the currently selected playlist.
-final iptvGroupedCategoriesProvider = Provider<List<IptvGroupedCategory>>((ref) {
-  final playlist = ref.watch(selectedIptvPlaylistProvider);
-  if (playlist == null) return const [];
-  final settings = ref.watch(iptvSettingsProvider);
-  return buildGroupedCategories(
-    playlist.channels,
-    sortByCountDesc: settings.sortCategoriesByCount,
-    hideAllCategory: playlist.hideAllCategory || settings.hideAllCategory,
-  );
-});
-
-/// Unique category labels (e.g. `['All', 'Family', 'Movies', ...]`).
-final iptvCategoriesProvider = Provider<List<String>>((ref) {
-  final groups = ref.watch(iptvGroupedCategoriesProvider);
-  if (groups.isEmpty) return const ['All'];
-  return groups.map((g) => g.title).toList(growable: false);
-});
-
-/// Filtered channels for a specific category tab using APK title-only search (`Lx/i1iI1LLi;`).
-List<Channel> filterIptvCategoryChannels(List<Channel> source, String rawQuery) {
-  final query = rawQuery.trim().toLowerCase();
-  if (query.isEmpty) return source;
-  return source
-      .where((ch) => ch.name.toLowerCase().contains(query))
-      .toList(growable: false);
-}
-
-/// Per-playlist sync state: idle (absent), syncing, or error (matches APK `progressLoading` visibility).
-final iptvPlaylistSyncStatesProvider =
-    NotifierProvider<IptvPlaylistSyncStatesNotifier, Map<String, IptvPlaylistSyncState>>(
-  IptvPlaylistSyncStatesNotifier.new,
-);
-
-/// Sync state for a single playlist.
-class IptvPlaylistSyncState {
-  final bool isSyncing;
-  final String? error;
-  const IptvPlaylistSyncState({this.isSyncing = false, this.error});
-}
-
-class IptvPlaylistSyncStatesNotifier
-    extends Notifier<Map<String, IptvPlaylistSyncState>> {
-  @override
-  Map<String, IptvPlaylistSyncState> build() => const {};
-
-  void setLoading(String id) {
-    state = {...state, id: const IptvPlaylistSyncState(isSyncing: true)};
-  }
-
-  void setError(String id, String message) {
-    state = {...state, id: IptvPlaylistSyncState(isSyncing: false, error: message)};
-  }
-
-  void setDone(String id) {
-    final next = Map<String, IptvPlaylistSyncState>.from(state)..remove(id);
-    state = next;
-  }
-
-  bool isSyncing(String id) => state[id]?.isSyncing ?? false;
-  String? errorFor(String id) => state[id]?.error;
-}
-
-/// Backwards-compatible provider exposing the active category's filtered channels.
-final filteredIptvChannelsProvider = Provider<List<Channel>>((ref) {
-  final groups = ref.watch(iptvGroupedCategoriesProvider);
-  if (groups.isEmpty) return const [];
-  final selectedCat = ref.watch(iptvSelectedCategoryProvider);
-  final query = ref.watch(iptvSearchQueryProvider);
-
-  final group = groups.firstWhere(
-    (g) => g.title.toLowerCase() == selectedCat.toLowerCase(),
-    orElse: () => groups.first,
-  );
-  return filterIptvCategoryChannels(group.channels, query);
-});
-
-/// Matches individual channels across all saved playlists (`MultiSearchActivity` parity).
-List<({IptvPlaylist playlist, Channel channel})> searchChannelsAcrossPlaylists(
-  List<IptvPlaylist> playlists,
-  String rawQuery, {
-  int limit = 60,
-}) {
-  final query = rawQuery.trim().toLowerCase();
-  if (query.isEmpty) return const [];
-
-  final results = <({IptvPlaylist playlist, Channel channel})>[];
-  for (final playlist in playlists) {
-    for (final ch in playlist.channels) {
-      final inName = ch.name.toLowerCase().contains(query);
-      final inCategory = ch.category?.toLowerCase().contains(query) ?? false;
-      if (inName || inCategory) {
-        results.add((playlist: playlist, channel: ch));
-        if (results.length >= limit) return results;
-      }
-    }
-  }
-  return results;
-}
-
-/// Finds the [IptvPlaylist] owning [channel] by exact channel ID, playlist ID
-/// prefix (for M3U/JSON entries whose index shifted after sync), or metadata.
-IptvPlaylist? findOwnerPlaylist(
-  Channel channel,
-  List<IptvPlaylist> playlists,
-) {
-  for (final p in playlists) {
-    if (p.channels.any((c) => c.id == channel.id)) {
-      return p;
-    }
-  }
-  for (final p in playlists) {
-    if (channel.id.startsWith('${p.id}_')) {
-      return p;
-    }
-  }
-  for (final p in playlists) {
-    if (!p.hasRemoteEndpoint) continue;
-    if (findMatchingRefreshedChannel(channel, p.channels) != null) {
-      return p;
-    }
-  }
-  return null;
-}
-
-/// Finds the updated channel corresponding to [target] inside a freshly parsed
-/// playlist, resilient to shifted M3U item indices when channels are added/removed.
-Channel? findMatchingRefreshedChannel(
-  Channel target,
-  List<Channel> candidates,
-) {
-  if (candidates.isEmpty) return null;
-
-  final targetNameNorm = target.name.trim().toLowerCase();
-  final targetTvgNorm = target.tvgId?.trim().toLowerCase();
-  final targetCatNorm = target.category?.trim().toLowerCase();
-
-  for (final c in candidates) {
-    if (c.id == target.id && c.name.trim().toLowerCase() == targetNameNorm) {
-      return c;
-    }
-  }
-  if (targetTvgNorm != null && targetTvgNorm.isNotEmpty) {
-    Channel? tvgFallback;
-    for (final c in candidates) {
-      if (c.tvgId?.trim().toLowerCase() == targetTvgNorm) {
-        if (c.name.trim().toLowerCase() == targetNameNorm) return c;
-        tvgFallback ??= c;
-      }
-    }
-    if (tvgFallback != null) return tvgFallback;
-  }
-  if (targetNameNorm.isNotEmpty) {
-    Channel? nameFallback;
-    for (final c in candidates) {
-      if (c.name.trim().toLowerCase() == targetNameNorm) {
-        if (targetCatNorm != null &&
-            targetCatNorm.isNotEmpty &&
-            c.category?.trim().toLowerCase() == targetCatNorm) {
-          return c;
-        }
-        nameFallback ??= c;
-      }
-    }
-    if (nameFallback != null) return nameFallback;
-  }
-  for (final c in candidates) {
-    if (c.id == target.id) return c;
-  }
-  return null;
-}
+Channel? findMatchingRefreshedChannel(Channel target, List<Channel> candidates) =>
+    IptvChannelCatalogIndex.findMatchingRefreshedChannel(target, candidates);

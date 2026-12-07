@@ -216,6 +216,7 @@ GoRouter createAppRouter({AnalyticsService? analyticsService}) => GoRouter(
           sportEvent: args.sportEvent,
           forceFullscreen: args.forceFullscreen,
           initialServerIndex: args.initialServerIndex,
+          isIptvSession: args.isIptvSession,
         );
       },
     ),

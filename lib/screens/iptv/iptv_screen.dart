@@ -1,8 +1,10 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'dart:io';
 import '../../core/constants.dart';
 import '../../core/theme.dart';
 import '../../core/typography.dart';
@@ -10,7 +12,8 @@ import '../../models/channel.dart';
 import '../../models/iptv_playlist.dart';
 import '../../providers/iptv_providers.dart';
 import '../../providers/theme_provider.dart';
-import '../../services/iptv_service.dart';
+import '../../services/iptv/iptv_source_engine.dart';
+import '../../services/playback/iptv_playback_launcher.dart';
 import '../../widgets/tv_focus_wrapper.dart';
 import '../../widgets/tv_modal.dart';
 import 'widgets/iptv_add_menu_sheet.dart';
@@ -38,21 +41,111 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
   bool _isSelectionMode = false;
   final Set<String> _selectedIds = {};
 
+  // Debounced lazy cross-playlist channel search state
+  Timer? _searchDebounce;
+  int _searchGeneration = 0;
+  bool _isSearchingChannels = false;
+  List<({IptvPlaylist playlist, Channel channel})> _channelHits = const [];
+
+  // Async background image existence check (avoids synchronous existsSync in build)
+  String? _checkedBgPath;
+  bool _bgImageExists = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      ref
-          .read(iptvPlaylistsProvider.notifier)
-          .syncStalePlaylists(maxAge: const Duration(minutes: 5));
+      ref.read(iptvPlaylistsProvider.notifier).syncStalePlaylists();
     });
   }
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onSearchChanged(String raw) {
+    final normalized = raw.trim().toLowerCase();
+    setState(() {
+      _filterQuery = normalized;
+      if (normalized.length < 2) {
+        _channelHits = const [];
+        _isSearchingChannels = false;
+      }
+    });
+
+    _searchDebounce?.cancel();
+    final gen = ++_searchGeneration;
+    if (normalized.length < 2) return;
+
+    setState(() => _isSearchingChannels = true);
+    _searchDebounce = Timer(const Duration(milliseconds: 300), () async {
+      final hits = await ref
+          .read(iptvRepositoryProvider)
+          .searchChannelsAcrossPlaylists(normalized, limit: 60);
+      if (!mounted || gen != _searchGeneration) return;
+      setState(() {
+        _channelHits = hits;
+        _isSearchingChannels = false;
+      });
+    });
+  }
+
+  void _clearSearch({bool closeBar = false}) {
+    _searchDebounce?.cancel();
+    _searchGeneration++;
+    _searchController.clear();
+    setState(() {
+      if (closeBar) _isSearching = false;
+      _filterQuery = '';
+      _channelHits = const [];
+      _isSearchingChannels = false;
+    });
+  }
+
+  void _ensureBgImageChecked(String? path) {
+    if (path == _checkedBgPath) return;
+    _checkedBgPath = path;
+    if (path == null || path.trim().isEmpty) {
+      _bgImageExists = false;
+      return;
+    }
+    File(path).exists().then((exists) {
+      if (!mounted || _checkedBgPath != path) return;
+      if (_bgImageExists != exists) {
+        setState(() => _bgImageExists = exists);
+      }
+    }).catchError((_) {
+      if (mounted && _checkedBgPath == path && _bgImageExists) {
+        setState(() => _bgImageExists = false);
+      }
+    });
+  }
+
+  Future<void> _playSearchHit(
+    BuildContext context,
+    IptvPlaylist playlist,
+    Channel channel,
+  ) async {
+    if (isXtreamSeriesChannel(channel)) {
+      await IptvSeriesEpisodesSheet.show(
+        context,
+        playlist: playlist,
+        seriesChannel: channel,
+      );
+      return;
+    }
+    final scope = await ref.read(iptvRepositoryProvider).getChannels(playlist.id);
+    if (!context.mounted) return;
+    await launchIptvChannelPlayback(
+      context,
+      ref,
+      channel: channel,
+      scopeChannels: scope.isNotEmpty ? scope : [channel],
+    );
   }
 
   Future<void> _openTelegramBanner(BuildContext context) async {
@@ -154,15 +247,16 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
     final selected = playlists.where((p) => _selectedIds.contains(p.id)).toList();
     if (selected.isEmpty) return;
 
-    final m3uText = IptvService.buildM3uExportString(selected);
-    await Clipboard.setData(ClipboardData(text: m3uText));
-    final totalCh = selected.fold<int>(0, (sum, p) => sum + p.channelCount);
+    final exported = await ref
+        .read(iptvRepositoryProvider)
+        .exportM3u(selected.map((p) => p.id));
+    await Clipboard.setData(ClipboardData(text: exported.m3u));
 
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Exported ${selected.length} playlist(s) ($totalCh channels) to clipboard',
+            'Exported ${selected.length} playlist(s) (${exported.totalChannels} channels) to clipboard',
           ),
           behavior: SnackBarBehavior.floating,
         ),
@@ -331,7 +425,7 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
         ? List<IptvPlaylist>.from(playlists)
         : playlists.where((p) {
             return p.name.toLowerCase().contains(_filterQuery) ||
-                p.url.toLowerCase().contains(_filterQuery) ||
+                p.displaySourceLabel.toLowerCase().contains(_filterQuery) ||
                 p.sourceType.label.toLowerCase().contains(_filterQuery);
           }).toList();
 
@@ -353,7 +447,9 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
         );
         break;
       case 'count':
-        baseList.sort((a, b) => b.channelCount.compareTo(a.channelCount));
+        baseList.sort(
+          (a, b) => b.effectiveChannelCount.compareTo(a.effectiveChannelCount),
+        );
         break;
     }
     return baseList;
@@ -398,6 +494,9 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
     final iptvSettings = ref.watch(iptvSettingsProvider);
     final bgMode = iptvSettings.backgroundMode;
     final bgImagePath = iptvSettings.backgroundImagePath;
+    if (bgMode == IptvBackgroundMode.customImage) {
+      _ensureBgImageChecked(bgImagePath);
+    }
 
     final theme = Theme.of(context);
     final headerBg = theme.bottomNavigationBarTheme.backgroundColor ?? themeMode.bottomNavColor;
@@ -447,13 +546,11 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
                                 ? IptvSvgIcons.close
                                 : IptvSvgIcons.search,
                             onPressed: () {
-                              setState(() {
-                                _isSearching = !_isSearching;
-                                if (!_isSearching) {
-                                  _searchController.clear();
-                                  _filterQuery = '';
-                                }
-                              });
+                              if (_isSearching) {
+                                _clearSearch(closeBar: true);
+                              } else {
+                                setState(() => _isSearching = true);
+                              }
                             },
                           ),
                           const SizedBox(width: 2),
@@ -491,9 +588,7 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
                         child: TextField(
                           controller: _searchController,
                           autofocus: true,
-                          onChanged: (val) {
-                            setState(() => _filterQuery = val.trim().toLowerCase());
-                          },
+                          onChanged: _onSearchChanged,
                           style: const TextStyle(color: Colors.white, fontSize: 13),
                           decoration: InputDecoration(
                             hintText: 'Search playlists or channel names...',
@@ -514,10 +609,7 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
                                       size: 16,
                                       color: themeMode.onSurfaceMutedColor,
                                     ),
-                                    onPressed: () {
-                                      _searchController.clear();
-                                      setState(() => _filterQuery = '');
-                                    },
+                                    onPressed: _clearSearch,
                                   )
                                 : null,
                             filled: true,
@@ -687,14 +779,11 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
 
                   final filtered =
                       _applySortAndFilter(loadedPlaylists, sortMode);
-                  final channelHits = _filterQuery.isNotEmpty
-                      ? searchChannelsAcrossPlaylists(
-                          loadedPlaylists,
-                          _filterQuery,
-                        )
-                      : const <({IptvPlaylist playlist, Channel channel})>[];
+                  final channelHits = _channelHits;
 
-                  if (filtered.isEmpty && channelHits.isEmpty) {
+                  if (filtered.isEmpty &&
+                      channelHits.isEmpty &&
+                      !_isSearchingChannels) {
                     return SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -703,17 +792,17 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
                         ),
                         child: Column(
                           children: [
-                            const Icon(
+                            Icon(
                               Icons.search_off_rounded,
-                              color: Colors.white38,
+                              color: themeMode.onSurfaceMutedColor,
                               size: 40,
                             ),
                             const SizedBox(height: 10),
                             Text(
                               'Not found: "$_filterQuery"',
                               textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white70,
+                              style: TextStyle(
+                                color: themeMode.onSurfaceVariantColor,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -773,109 +862,123 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
                     );
                   }
 
-                  return SliverList(
-                    delegate: SliverChildListDelegate([
-                      if (filtered.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                          child: Column(
-                            children: [
-                              for (final p in filtered)
-                                Padding(
-                                  key: ValueKey(p.id),
-                                  padding: const EdgeInsets.only(bottom: 12),
-                                  child: IptvPlaylistCard(
-                                    playlist: p,
-                                    isGrid: false,
-                                    selectionMode: _isSelectionMode,
-                                    isSelected: _selectedIds.contains(p.id),
-                                    onToggleSelect: () =>
-                                        _toggleItemSelection(p.id),
-                                    onLongPress: () =>
-                                        _enterSelectionModeWith(p.id),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
+                  final hasChannelSection =
+                      _isSearchingChannels || channelHits.isNotEmpty;
+                  final totalItems = filtered.length +
+                      (hasChannelSection ? 1 + channelHits.length : 0);
 
-                      // Cross-Playlist Channel Search Results (`MultiSearchActivity` parity)
-                      if (channelHits.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: Text(
-                                  'Matching Channels (${channelHits.length})',
-                                  style: const TextStyle(
+                  return SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                    sliver: SliverList.builder(
+                      itemCount: totalItems,
+                      itemBuilder: (context, index) {
+                        if (index < filtered.length) {
+                          final p = filtered[index];
+                          return Padding(
+                            key: ValueKey(p.id),
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: IptvPlaylistCard(
+                              playlist: p,
+                              isGrid: false,
+                              selectionMode: _isSelectionMode,
+                              isSelected: _selectedIds.contains(p.id),
+                              onToggleSelect: () => _toggleItemSelection(p.id),
+                              onLongPress: () => _enterSelectionModeWith(p.id),
+                            ),
+                          );
+                        }
+
+                        final headerIndex = filtered.length;
+                        if (index == headerIndex) {
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(0, 6, 0, 8),
+                            child: Row(
+                              children: [
+                                Text(
+                                  _isSearchingChannels
+                                      ? 'Searching Channels...'
+                                      : 'Matching Channels (${channelHits.length})',
+                                  style: TextStyle(
                                     fontFamily: GoPlayType.family,
                                     fontSize: 13,
                                     fontWeight: FontWeight.w700,
-                                    color: Color(0xFFA8C7FA),
+                                    color: accentColor.color,
+                                  ),
+                                ),
+                                if (_isSearchingChannels) ...[
+                                  const SizedBox(width: 8),
+                                  SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      color: accentColor.color,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
+                        }
+
+                        final hit = channelHits[index - headerIndex - 1];
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: TvFocusable(
+                            excludeChildFocus: true,
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => _playSearchHit(
+                              context,
+                              hit.playlist,
+                              hit.channel,
+                            ),
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: themeMode.cardColor,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: themeMode.dividerColor,
+                                ),
+                              ),
+                              child: ListTile(
+                                dense: true,
+                                leading: CircleAvatar(
+                                  radius: 18,
+                                  backgroundColor:
+                                      themeMode.surfaceContainerHigh,
+                                  child: Icon(
+                                    isXtreamSeriesChannel(hit.channel)
+                                        ? Icons.video_library_rounded
+                                        : Icons.play_arrow_rounded,
+                                    color: accentColor.color,
+                                    size: 20,
+                                  ),
+                                ),
+                                title: Text(
+                                  hit.channel.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: themeMode.onSurfaceColor,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13.5,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  '${hit.playlist.name}  •  ${hit.channel.category ?? "General"}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: themeMode.onSurfaceMutedColor,
+                                    fontSize: 11.5,
                                   ),
                                 ),
                               ),
-                                for (final hit in channelHits)
-                                  Padding(
-                                    padding: const EdgeInsets.only(bottom: 8),
-                                    child: TvFocusable(
-                                      excludeChildFocus: true,
-                                      borderRadius: BorderRadius.circular(12),
-                                      onTap: () => launchIptvChannelPlayback(
-                                        context,
-                                        ref,
-                                        channel: hit.channel,
-                                        scopeChannels: hit.playlist.channels,
-                                      ),
-                                      child: Container(
-                                        decoration: BoxDecoration(
-                                          color: themeMode.cardColor,
-                                          borderRadius: BorderRadius.circular(12),
-                                          border: Border.all(
-                                            color: themeMode.dividerColor,
-                                          ),
-                                        ),
-                                        child: ListTile(
-                                          dense: true,
-                                          leading: CircleAvatar(
-                                            radius: 18,
-                                            backgroundColor: themeMode.surfaceContainerHigh,
-                                            child: Icon(
-                                              Icons.play_arrow_rounded,
-                                              color: accentColor.color,
-                                              size: 20,
-                                            ),
-                                          ),
-                                          title: Text(
-                                            hit.channel.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              color: themeMode.onSurfaceColor,
-                                              fontWeight: FontWeight.w600,
-                                              fontSize: 13.5,
-                                            ),
-                                          ),
-                                          subtitle: Text(
-                                            '${hit.playlist.name}  •  ${hit.channel.category ?? "General"}',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              color: themeMode.onSurfaceMutedColor,
-                                              fontSize: 11.5,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                            ],
+                            ),
                           ),
-                        ),
-                    ]),
+                        );
+                      },
+                    ),
                   );
                 },
                 loading: () => SliverFillRemaining(
@@ -980,15 +1083,15 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
         );
         break;
       case IptvBackgroundMode.customImage:
-        final file = bgImagePath != null ? File(bgImagePath) : null;
-        final hasValidFile = file != null && file.existsSync();
+        final file =
+            (bgImagePath != null && _bgImageExists) ? File(bgImagePath) : null;
         scaffold = Scaffold(
           backgroundColor: theme.scaffoldBackgroundColor,
           floatingActionButton: fab,
           body: Stack(
             fit: StackFit.expand,
             children: [
-              if (hasValidFile)
+              if (file != null)
                 Positioned.fill(
                   child: RepaintBoundary(
                     child: Stack(
@@ -1037,103 +1140,99 @@ class _IptvScreenState extends ConsumerState<IptvScreen> {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            width: 72,
-            height: 72,
-            decoration: BoxDecoration(
-              color: themeMode.surfaceContainerHigh,
-              shape: BoxShape.circle,
-              border: Border.all(color: themeMode.dividerColor, width: 1.5),
-            ),
-            child: Center(
-              child: IptvSvgIcon(
-                IptvSvgIcons.tvPlay,
-                color: accentColor.color,
-                size: 36,
-              ),
-            ),
-          ),
-          const SizedBox(height: 18),
-          Text(
-            'IPTV DRM Stream Player',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontFamily: GoPlayType.family,
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
-              color: themeMode.onSurfaceColor,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            'To get started, tap the (+) button and enter your video or playlist URL.',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontFamily: GoPlayType.family,
-              fontSize: 12.5,
-              color: themeMode.onSurfaceMutedColor,
-              height: 1.4,
-            ),
-          ),
-          const SizedBox(height: 24),
-          // Responsive Wrap avoids RenderFlex overflow on narrow screens (e.g. 320dp-360dp).
-          Wrap(
-            alignment: WrapAlignment.center,
-            spacing: 12,
-            runSpacing: 10,
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 32),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 300),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              TvFocusable(
-                excludeChildFocus: true,
-                borderRadius: BorderRadius.circular(10),
-                onTap: () {
-                  HapticFeedback.lightImpact();
-                  ref.read(iptvPlaylistsProvider.notifier).importSamplePlaylist();
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: themeMode.dividerColor),
-                  ),
-                  child: Text(
-                    'LOAD SAMPLE PLAYLIST',
-                    style: TextStyle(
-                      color: accentColor.color,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 13,
-                    ),
+              Container(
+                width: 60,
+                height: 60,
+                decoration: BoxDecoration(
+                  color: themeMode.surfaceContainerHigh,
+                  shape: BoxShape.circle,
+                ),
+                child: Center(
+                  child: IptvSvgIcon(
+                    IptvSvgIcons.tvPlay,
+                    color: accentColor.color,
+                    size: 28,
                   ),
                 ),
               ),
+              const SizedBox(height: 16),
+              Text(
+                'No playlists yet',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: GoPlayType.family,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: themeMode.onSurfaceColor,
+                  letterSpacing: -0.2,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Add an M3U link, Xtream account, or local file to start watching.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: GoPlayType.family,
+                  fontSize: 13,
+                  color: themeMode.onSurfaceMutedColor,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 22),
               TvFocusable(
                 autoFocus: true,
                 excludeChildFocus: true,
                 borderRadius: BorderRadius.circular(10),
                 onTap: () => IptvAddMenuSheet.show(context),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                  padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
                   decoration: BoxDecoration(
                     color: accentColor.color,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
-                    'ADD NEW CONTENT',
+                    'Add Playlist',
                     style: TextStyle(
+                      fontFamily: GoPlayType.family,
                       color: accentColor.onAccentColor,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13.5,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TvFocusable(
+                excludeChildFocus: true,
+                borderRadius: BorderRadius.circular(8),
+                onTap: () {
+                  HapticFeedback.lightImpact();
+                  ref.read(iptvPlaylistsProvider.notifier).importSamplePlaylist();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Text(
+                    'Try a sample playlist',
+                    style: TextStyle(
+                      fontFamily: GoPlayType.family,
+                      color: themeMode.onSurfaceMutedColor,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 12.5,
                     ),
                   ),
                 ),
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }

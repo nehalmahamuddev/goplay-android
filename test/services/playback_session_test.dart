@@ -3,7 +3,6 @@ import 'package:goplay/models/channel.dart';
 import 'package:goplay/models/drm_config.dart';
 import 'package:goplay/models/event.dart';
 import 'package:goplay/models/stream_server.dart';
-import 'package:goplay/services/iptv_service.dart';
 import 'package:goplay/services/playback/playback_session.dart';
 import 'package:goplay/services/playback/stream_resolver.dart';
 
@@ -17,6 +16,8 @@ class _FakeStreamResolver implements StreamResolver {
   bool throwOnEventResolve = false;
 
   Channel? resolvedIptv;
+  bool throwOnIptvResolve = false;
+  int iptvResolveCalls = 0;
 
   @override
   List<Channel>? getCachedChannelStreams(Channel channel) => cachedChannelStreams;
@@ -40,7 +41,9 @@ class _FakeStreamResolver implements StreamResolver {
   }
 
   @override
-  Future<Channel> resolveIptvChannel(Channel channel, {IptvService? iptvService}) async {
+  Future<Channel> resolveIptvChannel(Channel channel) async {
+    iptvResolveCalls++;
+    if (throwOnIptvResolve) throw Exception('iptv resolve failed');
     return resolvedIptv ?? channel;
   }
 }
@@ -184,7 +187,108 @@ void main() {
         scopeChannels: [rawIptv],
       );
       expect(launch.routeLocation, '/player/iptv%3Astalker%2F42');
+      expect(launch.isIptvSession, isTrue);
       expect(launch.dynamicChannels!.single.streamUrl, 'https://cdn.test/resolved.m3u8');
+    });
+
+    test('prepareIptvLaunch bounds oversized scopes to 300 adjacent channels centered on target', () async {
+      final scope = List.generate(
+        1000,
+        (i) => Channel(
+          id: 'pl_c_$i',
+          name: 'Channel $i',
+          streamUrl: 'https://cdn.test/$i.m3u8',
+        ),
+      );
+      final target = scope[500];
+      final coordinator = PlaybackSessionCoordinator(resolver: _FakeStreamResolver());
+
+      final launch = await coordinator.prepareIptvLaunch(
+        target,
+        scopeChannels: scope,
+      );
+
+      expect(launch.isIptvSession, isTrue);
+      expect(launch.dynamicChannels!.length, 300);
+      expect(launch.eventChannels!.length, 300);
+      expect(launch.dynamicChannels!.first.id, 'pl_c_350');
+      expect(launch.dynamicChannels!.last.id, 'pl_c_649');
+      expect(launch.dynamicChannels!.any((c) => c.id == 'pl_c_500'), isTrue);
+    });
+
+    test('selectChannel resolves lazy Stalker and remote ClearKey IPTV channels on zapping', () async {
+      final stalkerCh = Channel(
+        id: 'pl_stalker_9',
+        name: 'Stalker Sports',
+        streamUrl:
+            'http://portal.test?action=create_link&stalker_mac=00%3A1A&stalker_token=tok&cmd=ffrt%20http%3A%2F%2Flocalhost%2Fch%2F9',
+      );
+      final resolvedCh = Channel(
+        id: 'pl_stalker_9',
+        name: 'Stalker Sports',
+        streamUrl: 'https://edge.test/live/9.m3u8',
+      );
+
+      final fakeResolver = _FakeStreamResolver()..resolvedIptv = resolvedCh;
+      final coordinator = PlaybackSessionCoordinator(resolver: fakeResolver);
+
+      final initial = const PlaybackSessionState(currentChannelId: 'pl_stalker_1');
+      final next = await coordinator.selectChannel(
+        initial,
+        stalkerCh.id,
+        [stalkerCh],
+      );
+
+      expect(fakeResolver.iptvResolveCalls, 1);
+      expect(next.currentChannelId, 'pl_stalker_9');
+      expect(next.resolutionFailed, isFalse);
+      expect(
+        next.resolvedDynamicChannels.first.streamUrl,
+        'https://edge.test/live/9.m3u8',
+      );
+
+      // Failure path surfaces resolutionFailed cleanly
+      fakeResolver.throwOnIptvResolve = true;
+      final failed = await coordinator.selectChannel(
+        initial,
+        stalkerCh.id,
+        [stalkerCh],
+      );
+      expect(failed.resolutionFailed, isTrue);
+    });
+
+    test('applyRefreshedIptvChannel swaps shifted M3U IDs in activeEventChannels in O(N)', () {
+      final failed = Channel(
+        id: 'pl_c_espn_1',
+        name: 'ESPN HD',
+        streamUrl: 'https://old.test/espn.m3u8',
+      );
+      final fresh = Channel(
+        id: 'pl_c_espn_2',
+        name: 'ESPN HD',
+        streamUrl: 'https://fresh.test/espn.m3u8',
+      );
+      final sibling = Channel(
+        id: 'pl_c_bbc_3',
+        name: 'BBC News',
+        streamUrl: 'https://fresh.test/bbc.m3u8',
+      );
+
+      const initial = PlaybackSessionState(
+        currentChannelId: 'pl_c_espn_1',
+        activeEventChannels: ['pl_c_espn_1', 'pl_c_bbc_2'],
+      );
+
+      final updated = PlaybackSessionCoordinator.applyRefreshedIptvChannel(
+        initial,
+        failedChannel: failed,
+        freshChannel: fresh,
+        ownerScope: [fresh, sibling],
+      );
+
+      expect(updated.currentChannelId, 'pl_c_espn_2');
+      expect(updated.activeEventChannels, ['pl_c_espn_2', 'pl_c_bbc_2']);
+      expect(updated.resolvedDynamicChannels.first.streamUrl, 'https://fresh.test/espn.m3u8');
     });
 
     test('refreshSportEventStreams updates servers while keeping active stream selected', () async {

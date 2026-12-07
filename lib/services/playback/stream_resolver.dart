@@ -1,6 +1,6 @@
 import '../../models/channel.dart';
 import '../../models/event.dart';
-import '../iptv_service.dart';
+import '../iptv/iptv_source_engine.dart';
 import '../stream_decryptor.dart';
 
 /// Seam isolating external encrypted stream decryption and IPTV portal resolution.
@@ -16,12 +16,16 @@ abstract class StreamResolver {
     bool forceRefresh = false,
   });
 
-  Future<Channel> resolveIptvChannel(Channel channel, {IptvService? iptvService});
+  Future<Channel> resolveIptvChannel(Channel channel);
 }
 
-/// Default production adapter backed by [StreamDecryptor] and [IptvService].
+/// Default production adapter backed by [StreamDecryptor] and an injected
+/// [IptvSourceEngine].
 class DefaultStreamResolver implements StreamResolver {
-  const DefaultStreamResolver();
+  const DefaultStreamResolver({IptvSourceEngine? iptvSourceEngine})
+      : _iptvSourceEngine = iptvSourceEngine;
+
+  final IptvSourceEngine? _iptvSourceEngine;
 
   @override
   List<Channel>? getCachedChannelStreams(Channel channel) {
@@ -71,7 +75,9 @@ class DefaultStreamResolver implements StreamResolver {
     final inline = _resolveInlineStreams(event);
     if (inline != null) return inline;
     final linksPath = event.links;
-    if (linksPath == null || linksPath.isEmpty || linksPath.startsWith('inline://')) {
+    if (linksPath == null ||
+        linksPath.isEmpty ||
+        linksPath.startsWith('inline://')) {
       return const <Channel>[];
     }
     return StreamDecryptor.fetchAndDecryptStreams(
@@ -84,8 +90,8 @@ class DefaultStreamResolver implements StreamResolver {
   }
 
   @override
-  Future<Channel> resolveIptvChannel(Channel channel, {IptvService? iptvService}) async {
-    final service = iptvService ?? IptvService();
-    return service.resolveChannelForPlayback(channel);
+  Future<Channel> resolveIptvChannel(Channel channel) async {
+    final engine = _iptvSourceEngine ?? IptvSourceEngine();
+    return engine.resolveChannelForPlayback(channel);
   }
 }

@@ -221,9 +221,14 @@ class _TvFocusableState extends State<TvFocusable> {
         curve: _isPressed ? Curves.decelerate : Curves.easeOutCubic,
         child: visual,
       );
-    } else if (_isPressed) {
-      // Touch: instant transform, no controller allocated per card.
-      visual = Transform.scale(scale: 0.97, child: visual);
+    } else {
+      // Touch: keep Transform unconditionally in the tree so flipping
+      // `_isPressed` never swaps widget types and unmounts child buttons
+      // (e.g. PopupMenuButton / IconButton) mid-tap.
+      visual = Transform.scale(
+        scale: _isPressed ? 0.97 : 1.0,
+        child: visual,
+      );
     }
 
     Widget content = Listener(

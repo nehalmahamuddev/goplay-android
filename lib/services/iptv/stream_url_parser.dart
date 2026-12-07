@@ -7,32 +7,65 @@ import '../../models/drm_config.dart';
 abstract final class StreamUrlParser {
   /// Extracts base stream URL and `|`-delimited HTTP headers
   /// (e.g. `https://example.com/live.m3u8|User-Agent=Mozilla...&Referer=https://...`).
+  ///
+  /// Preserves percent-encoding on the base URL so signed CDN tokens (`%2F`,
+  /// `%2B`, `%3D`, `%26`) and lazy Stalker query parameters survive Hive
+  /// round-trips intact.
   static ({String url, Map<String, String> headers}) parsePipeHeaders(
     String rawUrl,
   ) {
-    try {
-      final decoded = Uri.decodeFull(rawUrl);
-      if (!decoded.contains('|')) {
-        return (url: decoded.trim(), headers: const <String, String>{});
-      }
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) {
+      return (url: '', headers: const <String, String>{});
+    }
 
-      final parts = decoded.split('|');
-      final streamUrl = parts[0].trim();
-      final headers = <String, String>{};
-
-      if (parts.length > 1) {
-        final queryParams = parts[1].split('&');
-        for (final param in queryParams) {
-          final kv = param.split('=');
-          if (kv.length >= 2) {
-            headers[kv[0].trim()] = kv.sublist(1).join('=').trim();
-          }
+    var pipeIdx = trimmed.indexOf('|');
+    var delimiterLen = 1;
+    if (pipeIdx == -1) {
+      final encodedPipe = _kEncodedPipeRegex.firstMatch(trimmed);
+      if (encodedPipe != null) {
+        final suffix = trimmed.substring(encodedPipe.end);
+        if (suffix.contains('=')) {
+          pipeIdx = encodedPipe.start;
+          delimiterLen = 3;
         }
       }
+    }
 
-      return (url: streamUrl, headers: headers);
+    if (pipeIdx == -1) {
+      return (url: trimmed, headers: const <String, String>{});
+    }
+
+    final streamUrl = trimmed.substring(0, pipeIdx).trim();
+    final rawParams = trimmed.substring(pipeIdx + delimiterLen).trim();
+    if (rawParams.isEmpty) {
+      return (url: streamUrl, headers: const <String, String>{});
+    }
+
+    final headers = <String, String>{};
+    for (final param in rawParams.split('&')) {
+      final eqIdx = param.indexOf('=');
+      if (eqIdx <= 0) continue;
+      final key = _safeDecodeComponent(param.substring(0, eqIdx).trim());
+      final value = _safeDecodeComponent(param.substring(eqIdx + 1).trim());
+      if (key.isNotEmpty) {
+        headers[key] = value;
+      }
+    }
+
+    return (url: streamUrl, headers: headers);
+  }
+
+  static final RegExp _kEncodedPipeRegex =
+      RegExp(r'%7c', caseSensitive: false);
+  static final RegExp _kBase64Regex = RegExp(r'^[A-Za-z0-9+/_\-=]+$');
+
+  static String _safeDecodeComponent(String value) {
+    if (!value.contains('%')) return value;
+    try {
+      return Uri.decodeComponent(value);
     } catch (_) {
-      return (url: rawUrl, headers: const <String, String>{});
+      return value;
     }
   }
 
@@ -158,6 +191,7 @@ abstract final class StreamUrlParser {
             licenseType: licenseType ?? drm?.type.name,
             licenseKey: licenseKey ?? drm?.licenseUrl,
             manifestType: manifestType,
+            keyEncoding: drm?.keyEncoding,
             headers: headers,
           )
         : null;
@@ -207,6 +241,7 @@ abstract final class StreamUrlParser {
     String? licenseType,
     String? licenseKey,
     String? manifestType,
+    String? keyEncoding,
     Map<String, String>? headers,
   }) {
     final typeRaw = licenseType?.trim().toLowerCase() ?? '';
@@ -244,9 +279,11 @@ abstract final class StreamUrlParser {
           licenseHeaders:
               headers?.isNotEmpty == true ? Map.from(headers!) : null,
           manifestType: manifestType,
+          keyEncoding: keyEncoding,
         );
       }
-      final parsedKeys = DrmConfig.parseClearKeys(keyRaw);
+      final parsedKeys =
+          DrmConfig.parseClearKeys(keyRaw, keyEncoding: keyEncoding);
       if (parsedKeys.isNotEmpty) {
         final first = parsedKeys.entries.first;
         return DrmConfig(
@@ -255,9 +292,14 @@ abstract final class StreamUrlParser {
           key: first.value,
           clearKeys: parsedKeys,
           manifestType: manifestType,
+          keyEncoding: keyEncoding,
         );
       }
-      return DrmConfig(type: DrmType.clearkey, manifestType: manifestType);
+      return DrmConfig(
+        type: DrmType.clearkey,
+        manifestType: manifestType,
+        keyEncoding: keyEncoding,
+      );
     }
 
     return DrmConfig(
@@ -265,6 +307,7 @@ abstract final class StreamUrlParser {
       licenseUrl: keyRaw.isNotEmpty ? keyRaw : null,
       licenseHeaders: headers?.isNotEmpty == true ? Map.from(headers!) : null,
       manifestType: manifestType,
+      keyEncoding: keyEncoding,
     );
   }
 
@@ -273,7 +316,7 @@ abstract final class StreamUrlParser {
     if (trimmed.length < 4 || trimmed.contains('{') || trimmed.contains(' ')) {
       return false;
     }
-    return RegExp(r'^[A-Za-z0-9+/_\-=]+$').hasMatch(trimmed);
+    return _kBase64Regex.hasMatch(trimmed);
   }
 }
 

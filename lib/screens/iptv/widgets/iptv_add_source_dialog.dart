@@ -5,10 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme.dart';
 import '../../../core/typography.dart';
 import '../../../models/app_theme_options.dart';
-import '../../../models/drm_config.dart';
 import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
 import '../../../providers/theme_provider.dart';
+import '../../../services/iptv/iptv_file_picker_adapter.dart';
+import '../../../services/iptv/iptv_source_draft.dart';
 import '../../../services/tv_service.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../../../widgets/tv_modal.dart';
@@ -56,7 +57,6 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
   late final TextEditingController _urlCtrl;
   late final TextEditingController _subtitleUrlCtrl;
   late final TextEditingController _drmLicenseCtrl;
-  late final TextEditingController _dohCtrl;
   late final TextEditingController _epgCtrl;
   late final TextEditingController _userAgentCtrl;
   late final TextEditingController _refererCtrl;
@@ -65,9 +65,9 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
   late final TextEditingController _authorizationCtrl;
   late final TextEditingController _extraHeadersCtrl;
 
-  // Local playlist / raw paste controller
+  // Compact manual paste box (picked files stay in `_pickedLocalFile`, NEVER pasted into TextField)
   late final TextEditingController _localContentCtrl;
-  String? _pickedFileName;
+  PickedLocalPlaylistFile? _pickedLocalFile;
   bool _isPickingFile = false;
 
   // Xtream fields
@@ -123,7 +123,12 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     );
     _subtitleUrlCtrl = TextEditingController(text: existing?.subtitleUrl ?? '');
     _localContentCtrl = TextEditingController(
-      text: _sourceType == IptvSourceType.m3uFile ? (existing?.url ?? '') : '',
+      text: (_sourceType == IptvSourceType.m3uFile &&
+              existing != null &&
+              existing.url.trim().isNotEmpty &&
+              !existing.url.contains('\n'))
+          ? existing.url
+          : '',
     );
 
     String initLicense = '';
@@ -149,7 +154,6 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     }
 
     _drmLicenseCtrl = TextEditingController(text: initLicense);
-    _dohCtrl = TextEditingController(text: existing?.dohEndpoint ?? '');
     _epgCtrl = TextEditingController(text: existing?.epgUrl ?? '');
 
     final initialUa = existing != null ? (existing.userAgent ?? '') : kDefaultIptvUserAgent;
@@ -181,9 +185,10 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     _stalkerToken = existing?.stalkerToken;
     _stalkerExpiry = existing?.stalkerExpiry;
 
-    // Expand More Options automatically when editing a playlist with custom headers
+    // Expand Advanced Options automatically when editing a playlist with custom EPG or headers
     if (existing != null &&
-        ((existing.referer?.isNotEmpty ?? false) ||
+        ((existing.epgUrl?.isNotEmpty ?? false) ||
+            (existing.referer?.isNotEmpty ?? false) ||
             (existing.cookie?.isNotEmpty ?? false) ||
             (existing.origin?.isNotEmpty ?? false) ||
             (existing.authorization?.isNotEmpty ?? false) ||
@@ -204,7 +209,6 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     _urlCtrl.dispose();
     _subtitleUrlCtrl.dispose();
     _drmLicenseCtrl.dispose();
-    _dohCtrl.dispose();
     _epgCtrl.dispose();
     _userAgentCtrl.dispose();
     _refererCtrl.dispose();
@@ -273,7 +277,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
 
     _mimeDebounce = Timer(const Duration(milliseconds: 450), () async {
       final target = _urlCtrl.text.trim();
-      final mime = await ref.read(iptvServiceProvider).probeUrlMimeType(
+      final mime = await ref.read(iptvRepositoryProvider).probeUrlMimeType(
             target,
             headers: _buildHeaderPreview(),
           );
@@ -334,21 +338,20 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
       _isPickingFile = true;
       _errorMsg = null;
     });
+    final picker = ref.read(iptvFilePickerProvider);
     try {
-      ({String name, String content, String uri})? picked;
+      PickedLocalPlaylistFile? picked;
       if (TvDeviceInfo.instance.canOpenDocument) {
-        picked = await pickLocalPlaylistFile();
+        picked = await picker.pickPlaylistFile();
       } else {
         picked = await _showTvLocalFilePickerDialog();
       }
       if (!mounted) return;
       if (picked != null) {
-        final stem = picked.name
-            .replaceFirst(RegExp(r'\.(m3u8?|json|txt)$', caseSensitive: false), '')
-            .trim();
+        final stem = IptvSourceDraft.inferTitleFromFileName(picked.name);
         setState(() {
-          _pickedFileName = picked!.name;
-          _localContentCtrl.text = picked.content;
+          _pickedLocalFile = picked;
+          _localContentCtrl.clear();
           if (!_nameEditedManually && stem.isNotEmpty) {
             _nameCtrl.text = stem;
           }
@@ -360,12 +363,10 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
         final fallback = await _showTvLocalFilePickerDialog();
         if (!mounted) return;
         if (fallback != null) {
-          final stem = fallback.name
-              .replaceFirst(RegExp(r'\.(m3u8?|json|txt)$', caseSensitive: false), '')
-              .trim();
+          final stem = IptvSourceDraft.inferTitleFromFileName(fallback.name);
           setState(() {
-            _pickedFileName = fallback.name;
-            _localContentCtrl.text = fallback.content;
+            _pickedLocalFile = fallback;
+            _localContentCtrl.clear();
             if (!_nameEditedManually && stem.isNotEmpty) {
               _nameCtrl.text = stem;
             }
@@ -383,13 +384,14 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     }
   }
 
-  Future<({String name, String content, String uri})?> _showTvLocalFilePickerDialog() async {
-    final files = await listLocalPlaylistFiles();
+  Future<PickedLocalPlaylistFile?> _showTvLocalFilePickerDialog() async {
+    final picker = ref.read(iptvFilePickerProvider);
+    final files = await picker.scanLocalPlaylists();
     if (!mounted) return null;
     final themeMode = ref.read(activeThemeModeProvider);
     final accentColor = ref.read(activeAccentColorProvider);
 
-    final selectedPath = await showDialog<String>(
+    final selected = await showDialog<DiscoveredPlaylistFile>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: themeMode.surfaceContainerHigh,
@@ -426,14 +428,13 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
                     itemCount: files.length,
                     itemBuilder: (context, index) {
                       final file = files[index];
-                      final kb = (file.size / 1024).ceil();
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 6),
                         child: TvFocusable(
                           autoFocus: index == 0,
                           excludeChildFocus: true,
                           borderRadius: BorderRadius.circular(10),
-                          onTap: () => Navigator.of(ctx).pop(file.path),
+                          onTap: () => Navigator.of(ctx).pop(file),
                           child: ListTile(
                             dense: true,
                             leading: Icon(
@@ -451,7 +452,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
                               ),
                             ),
                             subtitle: Text(
-                              '${file.path} • ${kb}KB',
+                              '${file.path} • ${file.formattedSize}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -486,16 +487,23 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
       ),
     );
 
-    if (selectedPath == null || selectedPath.isEmpty) return null;
-    return await readLocalPlaylistFile(selectedPath);
+    if (selected == null) return null;
+    return picker.readLocalFileByPath(selected.path, displayName: selected.name);
   }
 
   Future<void> _testStalkerPortal() async {
     final portal = _stalkerUrlCtrl.text.trim();
     final mac = _stalkerMacCtrl.text.trim();
-    if (!isSupportedIptvScheme(portal) || mac.isEmpty) {
+    if (!portal.toLowerCase().startsWith('http://') &&
+        !portal.toLowerCase().startsWith('https://')) {
       setState(() {
-        _stalkerTestError = 'Enter both a valid Portal URL and MAC Address first.';
+        _stalkerTestError = 'Enter a valid http:// or https:// Portal URL first.';
+      });
+      return;
+    }
+    if (mac.isEmpty) {
+      setState(() {
+        _stalkerTestError = 'Enter a MAC Address first.';
       });
       return;
     }
@@ -505,9 +513,10 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
       _stalkerTestError = null;
     });
 
-    final result = await ref.read(iptvServiceProvider).testStalkerConnection(
+    final result = await ref.read(iptvRepositoryProvider).testStalkerConnection(
           portalUrl: portal,
           macAddress: mac,
+          headers: _buildHeaderPreview(),
         );
     if (!mounted) return;
 
@@ -519,87 +528,79 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     });
   }
 
-  DrmConfig? _buildDrmConfig() {
-    if (_drmScheme == 'none') return null;
-    final rawLicense = _drmLicenseCtrl.text.trim();
-    final encoding = _keyEncoding == 'auto' ? null : _keyEncoding;
-    final manifest = _manifestType == 'auto' ? null : _manifestType;
-
-    switch (_drmScheme) {
-      case 'clearkey':
-        if (rawLicense.isEmpty) return null;
-        if (rawLicense.toLowerCase().startsWith('http://') ||
-            rawLicense.toLowerCase().startsWith('https://')) {
-          return DrmConfig(
-            type: DrmType.clearkey,
-            licenseUrl: rawLicense,
-            manifestType: manifest,
-            keyEncoding: encoding,
-          );
-        }
-        final clearKeys = DrmConfig.parseClearKeys(rawLicense);
-        if (clearKeys.isNotEmpty) {
-          final first = clearKeys.entries.first;
-          return DrmConfig(
-            type: DrmType.clearkey,
-            kid: first.key,
-            key: first.value,
-            clearKeys: clearKeys,
-            manifestType: manifest,
-            keyEncoding: encoding,
-          );
-        }
-        return DrmConfig(
-          type: DrmType.clearkey,
-          licenseUrl: rawLicense,
-          manifestType: manifest,
-          keyEncoding: encoding,
-        );
-
-      case 'widevine':
-        return DrmConfig(
-          type: DrmType.widevine,
-          licenseUrl: rawLicense,
-          manifestType: manifest,
-          keyEncoding: encoding,
-        );
-
-      case 'playready':
-        return DrmConfig(
-          type: DrmType.playready,
-          licenseUrl: rawLicense,
-          manifestType: manifest,
-          keyEncoding: encoding,
-        );
-    }
-    return null;
-  }
-
-  String _resolvePlaylistName() {
-    final explicit = _nameCtrl.text.trim();
-    if (explicit.isNotEmpty) return explicit;
-
-    switch (_sourceType) {
-      case IptvSourceType.directStream:
-        return inferPlaylistNameFromUrl(_urlCtrl.text, fallback: 'Direct Stream');
-      case IptvSourceType.m3uUrl:
-        return inferPlaylistNameFromUrl(_urlCtrl.text, fallback: 'My IPTV Playlist');
-      case IptvSourceType.m3uFile:
-        if (_pickedFileName != null && _pickedFileName!.trim().isNotEmpty) {
-          return _pickedFileName!
-              .replaceFirst(RegExp(r'\.(m3u8?|json|txt)$', caseSensitive: false), '')
-              .trim();
-        }
-        return 'Local Playlist';
-      case IptvSourceType.xtream:
-        return inferPlaylistNameFromUrl(_xtreamHostCtrl.text, fallback: 'Xtream Codes');
-      case IptvSourceType.stalker:
-        return inferPlaylistNameFromUrl(_stalkerUrlCtrl.text, fallback: 'Stalker Portal');
-    }
-  }
-
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    final String targetUrl = switch (_sourceType) {
+      IptvSourceType.m3uUrl || IptvSourceType.directStream => _urlCtrl.text.trim(),
+      IptvSourceType.xtream => _xtreamHostCtrl.text.trim(),
+      IptvSourceType.stalker => _stalkerUrlCtrl.text.trim(),
+      IptvSourceType.m3uFile => '',
+    };
+
+    String? localFilePath;
+    String? rawLocalContent;
+    String? localFileName;
+    if (_sourceType == IptvSourceType.m3uFile) {
+      if (_pickedLocalFile != null) {
+        localFilePath = _pickedLocalFile!.path;
+        rawLocalContent = _pickedLocalFile!.content;
+        localFileName = _pickedLocalFile!.name;
+      } else {
+        final manual = _localContentCtrl.text.trim();
+        if (manual.isNotEmpty) {
+          if (!manual.contains('\n') &&
+              (manual.startsWith('/') ||
+                  manual.startsWith('file://') ||
+                  RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(manual))) {
+            localFilePath = manual;
+          } else {
+            rawLocalContent = manual;
+          }
+        }
+      }
+    }
+
+    final compiled = IptvSourceDraft.compile(
+      IptvSourceDraftInput(
+        sourceType: _sourceType,
+        name: _nameCtrl.text,
+        url: targetUrl,
+        username: _xtreamUserCtrl.text,
+        password: _xtreamPassCtrl.text,
+        macAddress: _stalkerMacCtrl.text,
+        epgUrl: _epgCtrl.text,
+        userAgent: _userAgentCtrl.text,
+        referer: _refererCtrl.text,
+        cookie: _cookieCtrl.text,
+        origin: _originCtrl.text,
+        authorization: _authorizationCtrl.text,
+        subtitleUrl: _subtitleUrlCtrl.text,
+        manifestType: _manifestType,
+        drmScheme: _drmScheme,
+        drmLicenseKey: _drmLicenseCtrl.text,
+        drmKeyEncoding: _keyEncoding,
+        requestType: _requestType,
+        streamFormat: _xtreamStreamFormat,
+        parserType: _xtreamParserType,
+        importLive: _importLive,
+        importVod: _importVod,
+        importSeries: _importSeries,
+        hideAllCategory: widget.existingPlaylist?.hideAllCategory ?? false,
+        extraHeaders: parseExtraHeadersInput(_extraHeadersCtrl.text),
+        localFileName: localFileName,
+        localFilePath: localFilePath,
+        rawLocalContent: rawLocalContent,
+        stalkerToken: _stalkerToken,
+        stalkerExpiry: _stalkerExpiry,
+      ),
+      existing: widget.existingPlaylist,
+    );
+
+    if (!compiled.isValid) {
+      setState(() => _errorMsg = compiled.validationError);
+      return;
+    }
 
     setState(() {
       _isSaving = true;
@@ -607,76 +608,29 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     });
 
     try {
-      String targetUrl = '';
-      switch (_sourceType) {
-        case IptvSourceType.m3uUrl:
-        case IptvSourceType.directStream:
-          targetUrl = _urlCtrl.text.trim();
-          break;
-        case IptvSourceType.m3uFile:
-          targetUrl = _localContentCtrl.text.trim();
-          break;
-        case IptvSourceType.xtream:
-          targetUrl = _xtreamHostCtrl.text.trim();
-          break;
-        case IptvSourceType.stalker:
-          targetUrl = _stalkerUrlCtrl.text.trim();
-          break;
-      }
-
-      final extraHeaders = parseExtraHeadersInput(_extraHeadersCtrl.text);
-      final name = _resolvePlaylistName();
-      final now = DateTime.now();
-      final existing = widget.existingPlaylist;
-      final manifestVal = _manifestType == 'auto' ? null : _manifestType;
-
-      final playlist = IptvPlaylist(
-        id: existing?.id ?? 'iptv_${now.millisecondsSinceEpoch}',
-        name: name,
-        sourceType: _sourceType,
-        url: targetUrl,
-        username: _sourceType == IptvSourceType.xtream ? _xtreamUserCtrl.text.trim() : null,
-        password: _sourceType == IptvSourceType.xtream ? _xtreamPassCtrl.text.trim() : null,
-        macAddress: _sourceType == IptvSourceType.stalker
-            ? _stalkerMacCtrl.text.trim().replaceAll('-', ':').toUpperCase()
-            : null,
-        epgUrl: _epgCtrl.text.trim().isNotEmpty ? _epgCtrl.text.trim() : null,
-        dohEndpoint: _dohCtrl.text.trim().isNotEmpty ? _dohCtrl.text.trim() : null,
-        userAgent: _userAgentCtrl.text.trim().isNotEmpty ? _userAgentCtrl.text.trim() : null,
-        referer: _refererCtrl.text.trim().isNotEmpty ? _refererCtrl.text.trim() : null,
-        cookie: _cookieCtrl.text.trim().isNotEmpty ? _cookieCtrl.text.trim() : null,
-        origin: _originCtrl.text.trim().isNotEmpty ? _originCtrl.text.trim() : null,
-        authorization:
-            _authorizationCtrl.text.trim().isNotEmpty ? _authorizationCtrl.text.trim() : null,
-        requestType: _requestType,
-        subtitleUrl:
-            _subtitleUrlCtrl.text.trim().isNotEmpty ? _subtitleUrlCtrl.text.trim() : null,
-        streamFormat: _sourceType == IptvSourceType.xtream ? _xtreamStreamFormat : null,
-        parserType: _sourceType == IptvSourceType.xtream ? _xtreamParserType : null,
-        stalkerToken: _sourceType == IptvSourceType.stalker ? _stalkerToken : null,
-        stalkerExpiry: _sourceType == IptvSourceType.stalker ? _stalkerExpiry : null,
-        manifestType: manifestVal,
-        drm: _buildDrmConfig(),
-        headers: extraHeaders,
-        importLive: _importLive,
-        importVod: _importVod,
-        importSeries: _importSeries,
-        hideAllCategory: existing?.hideAllCategory ?? false,
-        addedAt: existing?.addedAt ?? now,
-      );
-
       final notifier = ref.read(iptvPlaylistsProvider.notifier);
       final saved = _isEditing
-          ? await notifier.updatePlaylist(playlist, resync: true)
-          : await notifier.addPlaylist(playlist);
+          ? await notifier.updatePlaylist(
+              compiled.playlist!,
+              resync: compiled.requiresResync,
+              rawLocalContent: compiled.rawLocalContent,
+            )
+          : await notifier.addPlaylist(
+              compiled.playlist!,
+              rawLocalContent: compiled.rawLocalContent,
+            );
 
       if (mounted) {
         Navigator.of(context).pop(saved);
       }
     } catch (e) {
       if (!mounted) return;
+      final cleaned = e
+          .toString()
+          .replaceFirst(RegExp(r'^(Bad state|Exception|FormatException):\s*'), '')
+          .trim();
       setState(() {
-        _errorMsg = 'Failed to save source: $e';
+        _errorMsg = cleaned.isEmpty ? 'Failed to save source.' : cleaned;
         _isSaving = false;
       });
     }
@@ -871,8 +825,6 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
           hint: 'https://example.com/subtitles.vtt or .srt',
           keyboardType: TextInputType.url,
         ),
-        const SizedBox(height: 14),
-        _buildDohSection(),
         const SizedBox(height: 12),
         _buildMoreOptionsAccordion(includeDrmFallback: false),
       ],
@@ -885,7 +837,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
       children: [
         _buildField(
           controller: _nameCtrl,
-          label: 'Playlist Name (optional)',
+          label: 'Playlist Name',
           hint: 'Auto-detected from URL or ?title= if empty',
           onChanged: (_) => _nameEditedManually = true,
         ),
@@ -894,14 +846,15 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
           controller: _urlCtrl,
           label: 'Playlist URL',
           hint: 'https://example.com/playlist.m3u8',
-          helper: 'Supports .m3u, .m3u8, and .json links (http, https, ftp)',
+          helper: 'Supports .m3u, .m3u8, and .json links (http, https)',
           keyboardType: TextInputType.url,
           onChanged: _onUrlChanged,
           validator: (v) {
             final t = v?.trim() ?? '';
             if (t.isEmpty) return 'Enter a playlist URL';
-            if (!isSupportedIptvScheme(t)) {
-              return 'Start with http://, https://, or ftp://';
+            final lower = t.toLowerCase();
+            if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+              return 'Start with http:// or https://';
             }
             return null;
           },
@@ -920,10 +873,13 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
               children: [
                 Icon(Icons.movie_filter_rounded, size: 18, color: ref.watch(activeAccentColorProvider).color),
                 const SizedBox(width: 8),
-                const Expanded(
+                Expanded(
                   child: Text(
                     'This looks like a direct video URL — switch to Video Link?',
-                    style: TextStyle(color: Colors.white, fontSize: 12),
+                    style: TextStyle(
+                      color: ref.watch(activeThemeModeProvider).onSurfaceColor,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
                 TextButton(
@@ -946,24 +902,21 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
           ),
         ],
         const SizedBox(height: 14),
-        _buildDohSection(),
-        const SizedBox(height: 14),
-        _buildField(
-          controller: _epgCtrl,
-          label: 'EPG URL (optional)',
-          hint: 'https://example.com/guide.xml',
-          helper: "Auto-detected from the playlist's url-tvg tag if left blank.",
-          keyboardType: TextInputType.url,
-        ),
-        const SizedBox(height: 14),
         _buildUserAgentField(),
         const SizedBox(height: 12),
-        _buildMoreOptionsAccordion(includeUserAgent: false, includeDrmFallback: true),
+        _buildMoreOptionsAccordion(
+          includeUserAgent: false,
+          includeEpgUrl: true,
+          includeDrmFallback: true,
+        ),
       ],
     );
   }
 
   Widget _buildLocalPlaylistForm() {
+    final picked = _pickedLocalFile;
+    final hasExistingCached =
+        _isEditing && (widget.existingPlaylist?.effectiveChannelCount ?? 0) > 0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -988,10 +941,10 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
         ),
-        if (_pickedFileName != null) ...[
-          const SizedBox(height: 8),
+        if (picked != null) ...[
+          const SizedBox(height: 10),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(
               color: GoPlayTheme.success.withAlpha(24),
               borderRadius: BorderRadius.circular(10),
@@ -999,15 +952,44 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
             ),
             child: Row(
               children: [
-                const Icon(Icons.check_circle_outline_rounded, size: 16, color: GoPlayTheme.success),
-                const SizedBox(width: 8),
+                const Icon(
+                  Icons.check_circle_outline_rounded,
+                  size: 18,
+                  color: GoPlayTheme.success,
+                ),
+                const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    'Selected: $_pickedFileName',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: GoPlayTheme.success, fontSize: 12.5, fontWeight: FontWeight.w600),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        picked.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: GoPlayTheme.success,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        '${picked.formattedSize} • ${picked.lineCount} lines • parsed off main thread',
+                        style: TextStyle(
+                          color: ref.watch(activeThemeModeProvider).onSurfaceMutedColor,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
                   ),
+                ),
+                IconButton(
+                  tooltip: 'Clear selected file',
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 18,
+                    color: ref.watch(activeThemeModeProvider).onSurfaceMutedColor,
+                  ),
+                  onPressed: () => setState(() => _pickedLocalFile = null),
                 ),
               ],
             ),
@@ -1020,30 +1002,31 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
           hint: 'e.g. Local Channels',
           onChanged: (_) => _nameEditedManually = true,
         ),
-        const SizedBox(height: 14),
-        _buildField(
-          controller: _localContentCtrl,
-          label: 'File Path or Raw M3U / JSON Content',
-          hint: '#EXTM3U\n#EXTINF:-1,Channel Name\nhttps://...\nOR /storage/emulated/0/Download/list.m3u',
-          helper: 'Pick a file above, paste raw M3U/JSON playlist text, or enter a local file path.',
-          maxLines: 6,
-          minLines: 4,
-          validator: (v) {
-            if (v == null || v.trim().isEmpty) {
-              return 'Select a local file or paste M3U / JSON content';
-            }
-            return null;
-          },
-        ),
-        const SizedBox(height: 14),
-        _buildField(
-          controller: _epgCtrl,
-          label: 'EPG URL (optional)',
-          hint: 'https://example.com/guide.xml',
-          keyboardType: TextInputType.url,
-        ),
+        if (picked == null) ...[
+          const SizedBox(height: 14),
+          _buildField(
+            controller: _localContentCtrl,
+            label: 'Or Paste M3U / JSON Text or File Path',
+            hint: '#EXTM3U\n#EXTINF:-1,Channel Name\nhttps://...\nOR /storage/emulated/0/Download/list.m3u',
+            helper: hasExistingCached
+                ? 'Leave empty to keep existing ${widget.existingPlaylist!.effectiveChannelCount} cached channels.'
+                : 'Use Browse above for large files, or paste compact M3U/JSON text here.',
+            maxLines: 5,
+            minLines: 3,
+            validator: (v) {
+              if (_pickedLocalFile != null || hasExistingCached) return null;
+              if (v == null || v.trim().isEmpty) {
+                return 'Pick a local file or paste M3U / JSON content';
+              }
+              return null;
+            },
+          ),
+        ],
         const SizedBox(height: 12),
-        _buildMoreOptionsAccordion(includeDrmFallback: true),
+        _buildMoreOptionsAccordion(
+          includeEpgUrl: true,
+          includeDrmFallback: true,
+        ),
       ],
     );
   }
@@ -1054,7 +1037,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
       children: [
         _buildField(
           controller: _nameCtrl,
-          label: 'Playlist Name (optional)',
+          label: 'Playlist Name',
           hint: 'Auto-detected from Host if empty',
           onChanged: (_) => _nameEditedManually = true,
         ),
@@ -1184,7 +1167,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
       children: [
         _buildField(
           controller: _nameCtrl,
-          label: 'Playlist Name (optional)',
+          label: 'Playlist Name',
           hint: 'Auto-detected from Portal if empty',
           onChanged: (_) => _nameEditedManually = true,
         ),
@@ -1275,6 +1258,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
   }
 
   Widget _buildStatusRow(String label, String value) {
+    final themeMode = ref.watch(activeThemeModeProvider);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1282,8 +1266,8 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
           width: 92,
           child: Text(
             '$label:',
-            style: const TextStyle(
-              color: GoPlayTheme.darkOnSurfaceMuted,
+            style: TextStyle(
+              color: themeMode.onSurfaceMutedColor,
               fontSize: 11.5,
               fontWeight: FontWeight.w700,
               letterSpacing: 0.4,
@@ -1295,7 +1279,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
             value,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white, fontSize: 12),
+            style: TextStyle(color: themeMode.onSurfaceColor, fontSize: 12),
           ),
         ),
       ],
@@ -1334,97 +1318,33 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
     );
   }
 
-  Widget _buildDohSection() {
-    final themeMode = ref.watch(activeThemeModeProvider);
-    final accentColor = ref.watch(activeAccentColorProvider);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildField(
-          controller: _dohCtrl,
-          label: 'DNS-over-HTTPS URL (optional)',
-          hint: 'https://cloudflare-dns.com/dns-query',
-          keyboardType: TextInputType.url,
-          onChanged: (_) => setState(() {}),
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: kIptvDohPresets.map((preset) {
-            final selected = _dohCtrl.text.trim() == preset.url;
-            return ActionChip(
-              label: Text(preset.label, style: const TextStyle(fontSize: 11.5)),
-              avatar: Icon(
-                selected ? Icons.check_circle_rounded : Icons.dns_rounded,
-                size: 14,
-                color: selected ? accentColor.color : themeMode.onSurfaceMutedColor,
-              ),
-              backgroundColor: selected
-                  ? accentColor.color.withAlpha(28)
-                  : themeMode.cardColor,
-              side: BorderSide(
-                color: selected
-                    ? accentColor.color.withAlpha(110)
-                    : themeMode.dividerColor,
-              ),
-              labelStyle: TextStyle(
-                color: selected ? accentColor.color : themeMode.onSurfaceMutedColor,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-              ),
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              visualDensity: VisualDensity.compact,
-              onPressed: () {
-                setState(() {
-                  _dohCtrl.text = preset.url;
-                });
-              },
-            );
-          }).toList(),
-        ),
-      ],
-    );
-  }
-
   Widget _buildUserAgentField() {
+    final themeMode = ref.watch(activeThemeModeProvider);
     return TextFormField(
       controller: _userAgentCtrl,
-      style: const TextStyle(color: Colors.white, fontSize: 13.5),
+      style: TextStyle(color: themeMode.onSurfaceColor, fontSize: 13.5),
       onChanged: (_) => setState(() {}),
       decoration: _inputDecoration(
-        label: 'User-Agent (optional)',
+        label: 'User-Agent',
         hint: 'Custom browser or player User-Agent',
-        suffixIcon: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: Icon(Icons.add_circle_outline_rounded, size: 19, color: ref.watch(activeAccentColorProvider).color),
-              tooltip: 'Choose User-Agent Preset',
-              onPressed: _openUserAgentPicker,
-              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-              padding: EdgeInsets.zero,
-            ),
-            if (_userAgentCtrl.text.isNotEmpty)
-              IconButton(
-                icon: const Icon(Icons.close_rounded, size: 18, color: Colors.white54),
-                tooltip: 'Clear User-Agent',
-                onPressed: () => setState(() => _userAgentCtrl.clear()),
-                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                padding: EdgeInsets.zero,
-              ),
-          ],
+        suffixIcon: IconButton(
+          icon: Icon(Icons.add_circle_outline_rounded, size: 19, color: ref.watch(activeAccentColorProvider).color),
+          tooltip: 'Choose User-Agent Preset',
+          onPressed: _openUserAgentPicker,
+          constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+          padding: EdgeInsets.zero,
         ),
       ),
     );
   }
 
   Widget _buildExtraHeaderField() {
+    final themeMode = ref.watch(activeThemeModeProvider);
     return TextFormField(
       controller: _extraHeadersCtrl,
       maxLines: 3,
       minLines: 1,
-      style: const TextStyle(color: Colors.white, fontSize: 13.5),
+      style: TextStyle(color: themeMode.onSurfaceColor, fontSize: 13.5),
       onChanged: (_) => setState(() {}),
       decoration: _inputDecoration(
         label: 'Extra Header (optional)',
@@ -1441,7 +1361,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
             ),
             if (_extraHeadersCtrl.text.isNotEmpty)
               IconButton(
-                icon: const Icon(Icons.close_rounded, size: 18, color: Colors.white54),
+                icon: Icon(Icons.close_rounded, size: 18, color: themeMode.onSurfaceMutedColor),
                 tooltip: 'Clear Extra Headers',
                 onPressed: () => setState(() => _extraHeadersCtrl.clear()),
                 constraints: const BoxConstraints.tightFor(width: 34, height: 34),
@@ -1455,6 +1375,7 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
 
   Widget _buildMoreOptionsAccordion({
     bool includeUserAgent = true,
+    bool includeEpgUrl = false,
     required bool includeDrmFallback,
   }) {
     final themeMode = ref.watch(activeThemeModeProvider);
@@ -1496,15 +1417,27 @@ class _IptvAddSourceDialogState extends ConsumerState<IptvAddSourceDialog> {
         ),
         if (_showMoreOptions) ...[
           const SizedBox(height: 8),
-          _buildDropdown<String>(
-            label: 'Request Type',
-            value: _requestType,
-            items: kIptvRequestTypes
-                .map((r) => DropdownMenuItem(value: r, child: Text(r.toUpperCase())))
-                .toList(),
-            onChanged: (v) => setState(() => _requestType = v ?? 'download'),
-          ),
-          const SizedBox(height: 12),
+          if (includeEpgUrl) ...[
+            _buildField(
+              controller: _epgCtrl,
+              label: 'EPG URL (optional)',
+              hint: 'https://example.com/guide.xml',
+              helper: "Auto-detected from the playlist's url-tvg tag if left blank.",
+              keyboardType: TextInputType.url,
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (_sourceType == IptvSourceType.m3uUrl) ...[
+            _buildDropdown<String>(
+              label: 'Request Type',
+              value: _requestType,
+              items: kIptvRequestTypes
+                  .map((r) => DropdownMenuItem(value: r, child: Text(r.toUpperCase())))
+                  .toList(),
+              onChanged: (v) => setState(() => _requestType = v ?? 'download'),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (includeUserAgent) ...[
             _buildUserAgentField(),
             const SizedBox(height: 12),

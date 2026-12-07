@@ -2,13 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/typography.dart';
+import '../../../models/app_theme_options.dart';
 import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
+import '../../../providers/theme_provider.dart';
 import '../../../widgets/tv_modal.dart';
 
-/// Bottom sheet replicating `R.layout.layout_view_settings` (`res/qr.xml`, `context.md` §6.2).
-/// Allows switching List / Grid / Poster / Square modes, tuning Columns & Poster Aspect Ratio,
-/// and resetting settings for either the current playlist or all playlists.
+/// Theme-aware bottom sheet for switching List / Grid / Poster / Square modes,
+/// tuning Columns & Poster Aspect Ratio, and resetting per-playlist or global
+/// view customization.
 class IptvViewSettingsSheet extends ConsumerWidget {
   final String playlistId;
 
@@ -25,35 +27,37 @@ class IptvViewSettingsSheet extends ConsumerWidget {
 
   int _maxColumnsForWidth(double widthDp) {
     final base = (widthDp / 120.0).floor().clamp(1, 10);
-    return base + 3; // Matches `context.md` §6.2: (screenWidthDp / 120).coerceAtLeast(1) + 3
+    return base + 3;
   }
 
   Future<void> _confirmReset(
     BuildContext context,
     WidgetRef ref,
   ) async {
+    final themeMode = ref.read(activeThemeModeProvider);
+    final accentColor = ref.read(activeAccentColorProvider);
     final action = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF16171B),
+        backgroundColor: themeMode.surfaceContainerHigh,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0xFF282B36)),
+          side: BorderSide(color: themeMode.dividerColor),
         ),
-        title: const Text(
+        title: Text(
           'Reset View Settings',
           style: TextStyle(
             fontFamily: GoPlayType.family,
-            color: Colors.white,
+            color: themeMode.onSurfaceColor,
             fontWeight: FontWeight.w700,
             fontSize: 16,
           ),
         ),
-        content: const Text(
+        content: Text(
           'Reset layout customization for only this playlist or across all saved playlists?',
           style: TextStyle(
             fontFamily: GoPlayType.family,
-            color: Color(0xFF9EA2B0),
+            color: themeMode.onSurfaceVariantColor,
             fontSize: 13,
             height: 1.4,
           ),
@@ -61,14 +65,17 @@ class IptvViewSettingsSheet extends ConsumerWidget {
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('CANCEL', style: TextStyle(color: Colors.white54)),
+            child: Text(
+              'CANCEL',
+              style: TextStyle(color: themeMode.onSurfaceMutedColor),
+            ),
           ),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop('this'),
-            child: const Text(
+            child: Text(
               'RESET THIS ONLY',
               style: TextStyle(
-                color: Color(0xFFA8C7FA),
+                color: accentColor.color,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -76,8 +83,8 @@ class IptvViewSettingsSheet extends ConsumerWidget {
           ElevatedButton(
             onPressed: () => Navigator.of(ctx).pop('all'),
             style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFA8C7FA),
-              foregroundColor: const Color(0xFF0A1C36),
+              backgroundColor: accentColor.color,
+              foregroundColor: accentColor.onAccentColor,
             ),
             child: const Text(
               'RESET ALL',
@@ -97,8 +104,11 @@ class IptvViewSettingsSheet extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final themeMode = ref.watch(activeThemeModeProvider);
+    final accentColor = ref.watch(activeAccentColorProvider);
     final configs = ref.watch(iptvViewConfigsProvider);
-    final config = configs[playlistId] ?? const IptvViewConfig();
+    final config =
+        configs[playlistId] ?? configs['default'] ?? const IptvViewConfig();
     final widthDp = MediaQuery.sizeOf(context).width;
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final maxCols = _maxColumnsForWidth(widthDp);
@@ -110,10 +120,12 @@ class IptvViewSettingsSheet extends ConsumerWidget {
     final ratioEnabled = config.mode == IptvDisplayMode.poster;
 
     return Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFF141519),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        border: Border(top: BorderSide(color: Color(0xFF282B36), width: 1)),
+      decoration: BoxDecoration(
+        color: themeMode.surfaceContainerHigh,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        border: Border(
+          top: BorderSide(color: themeMode.dividerColor, width: 1),
+        ),
       ),
       padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + bottomPadding),
       child: Column(
@@ -126,7 +138,7 @@ class IptvViewSettingsSheet extends ConsumerWidget {
               height: 4,
               margin: const EdgeInsets.only(bottom: 16),
               decoration: BoxDecoration(
-                color: const Color(0xFF383B46),
+                color: themeMode.dividerColor,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
@@ -134,31 +146,31 @@ class IptvViewSettingsSheet extends ConsumerWidget {
 
           Row(
             children: [
-              const Expanded(
+              Expanded(
                 child: Text(
                   'View Settings',
                   style: TextStyle(
                     fontFamily: GoPlayType.family,
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
-                    color: Colors.white,
+                    color: themeMode.onSurfaceColor,
                   ),
                 ),
               ),
               TextButton.icon(
                 onPressed: () => _confirmReset(context, ref),
-                icon: const Icon(
+                icon: Icon(
                   Icons.restart_alt_rounded,
                   size: 17,
-                  color: Color(0xFFA8C7FA),
+                  color: accentColor.color,
                 ),
-                label: const Text(
+                label: Text(
                   'Reset',
                   style: TextStyle(
                     fontFamily: GoPlayType.family,
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: Color(0xFFA8C7FA),
+                    color: accentColor.color,
                   ),
                 ),
               ),
@@ -166,13 +178,13 @@ class IptvViewSettingsSheet extends ConsumerWidget {
           ),
           const SizedBox(height: 12),
 
-          const Text(
+          Text(
             'DISPLAY MODE',
             style: TextStyle(
               fontFamily: GoPlayType.family,
               fontSize: 11,
               fontWeight: FontWeight.w700,
-              color: Color(0xFF8E9099),
+              color: themeMode.onSurfaceMutedColor,
               letterSpacing: 0.6,
             ),
           ),
@@ -184,6 +196,8 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                 icon: Icons.view_list_rounded,
                 label: 'List',
                 selected: config.mode == IptvDisplayMode.list,
+                themeMode: themeMode,
+                accentColor: accentColor,
                 onTap: () => _updateMode(ref, config, IptvDisplayMode.list),
               ),
               const SizedBox(width: 8),
@@ -191,6 +205,8 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                 icon: Icons.grid_view_rounded,
                 label: 'Grid',
                 selected: config.mode == IptvDisplayMode.grid,
+                themeMode: themeMode,
+                accentColor: accentColor,
                 onTap: () => _updateMode(ref, config, IptvDisplayMode.grid),
               ),
               const SizedBox(width: 8),
@@ -198,6 +214,8 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                 icon: Icons.stay_current_portrait_rounded,
                 label: 'Poster',
                 selected: config.mode == IptvDisplayMode.poster,
+                themeMode: themeMode,
+                accentColor: accentColor,
                 onTap: () => _updateMode(ref, config, IptvDisplayMode.poster),
               ),
               const SizedBox(width: 8),
@@ -205,13 +223,14 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                 icon: Icons.crop_square_rounded,
                 label: 'Square',
                 selected: config.mode == IptvDisplayMode.square,
+                themeMode: themeMode,
+                accentColor: accentColor,
                 onTap: () => _updateMode(ref, config, IptvDisplayMode.square),
               ),
             ],
           ),
           const SizedBox(height: 18),
 
-          // Columns Slider (active for Poster & Square)
           Opacity(
             opacity: columnsEnabled ? 1.0 : 0.42,
             child: Column(
@@ -220,34 +239,36 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
+                    Text(
                       'Columns',
                       style: TextStyle(
                         fontFamily: GoPlayType.family,
                         fontSize: 13.5,
                         fontWeight: FontWeight.w600,
-                        color: Colors.white,
+                        color: themeMode.onSurfaceColor,
                       ),
                     ),
                     Text(
                       columnsEnabled
                           ? '$clampedSpan columns'
-                          : (config.mode == IptvDisplayMode.list ? '1 (List)' : '2 (Fixed)'),
-                      style: const TextStyle(
+                          : (config.mode == IptvDisplayMode.list
+                              ? '1 (List)'
+                              : '2 (Fixed)'),
+                      style: TextStyle(
                         fontFamily: GoPlayType.family,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFFA8C7FA),
+                        color: accentColor.color,
                       ),
                     ),
                   ],
                 ),
                 SliderTheme(
                   data: SliderTheme.of(context).copyWith(
-                    activeTrackColor: const Color(0xFFA8C7FA),
-                    inactiveTrackColor: const Color(0xFF282B36),
-                    thumbColor: const Color(0xFFA8C7FA),
-                    overlayColor: const Color(0x33A8C7FA),
+                    activeTrackColor: accentColor.color,
+                    inactiveTrackColor: themeMode.dividerColor,
+                    thumbColor: accentColor.color,
+                    overlayColor: accentColor.color.withValues(alpha: 0.2),
                   ),
                   child: Slider(
                     min: 1.0,
@@ -269,7 +290,6 @@ class IptvViewSettingsSheet extends ConsumerWidget {
             ),
           ),
 
-          // Aspect Ratio Slider (active for Poster only)
           Opacity(
             opacity: ratioEnabled ? 1.0 : 0.42,
             child: Column(
@@ -278,32 +298,32 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
+                    Text(
                       'Poster Aspect Ratio',
                       style: TextStyle(
                         fontFamily: GoPlayType.family,
                         fontSize: 13.5,
                         fontWeight: FontWeight.w600,
-                        color: Colors.white,
+                        color: themeMode.onSurfaceColor,
                       ),
                     ),
                     Text(
                       ratioPreset.label,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontFamily: GoPlayType.family,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFFA8C7FA),
+                        color: accentColor.color,
                       ),
                     ),
                   ],
                 ),
                 SliderTheme(
                   data: SliderTheme.of(context).copyWith(
-                    activeTrackColor: const Color(0xFFA8C7FA),
-                    inactiveTrackColor: const Color(0xFF282B36),
-                    thumbColor: const Color(0xFFA8C7FA),
-                    overlayColor: const Color(0x33A8C7FA),
+                    activeTrackColor: accentColor.color,
+                    inactiveTrackColor: themeMode.dividerColor,
+                    thumbColor: accentColor.color,
+                    overlayColor: accentColor.color.withValues(alpha: 0.2),
                   ),
                   child: Slider(
                     min: 0.0,
@@ -352,12 +372,16 @@ class _ModeChip extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool selected;
+  final AppThemeMode themeMode;
+  final AppAccentColor accentColor;
   final VoidCallback onTap;
 
   const _ModeChip({
     required this.icon,
     required this.label,
     required this.selected,
+    required this.themeMode,
+    required this.accentColor,
     required this.onTap,
   });
 
@@ -372,13 +396,11 @@ class _ModeChip extends StatelessWidget {
           padding: const EdgeInsets.symmetric(vertical: 10),
           decoration: BoxDecoration(
             color: selected
-                ? const Color(0xFF1F2B3D)
-                : const Color(0xFF1A1C22),
+                ? accentColor.color.withValues(alpha: 0.14)
+                : themeMode.cardColor,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: selected
-                  ? const Color(0xFFA8C7FA)
-                  : const Color(0xFF282B36),
+              color: selected ? accentColor.color : themeMode.dividerColor,
               width: selected ? 1.4 : 1,
             ),
           ),
@@ -387,7 +409,9 @@ class _ModeChip extends StatelessWidget {
             children: [
               Icon(
                 icon,
-                color: selected ? const Color(0xFFA8C7FA) : Colors.white70,
+                color: selected
+                    ? accentColor.color
+                    : themeMode.onSurfaceVariantColor,
                 size: 20,
               ),
               const SizedBox(height: 4),
@@ -397,7 +421,9 @@ class _ModeChip extends StatelessWidget {
                   fontFamily: GoPlayType.family,
                   fontSize: 11.5,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected ? Colors.white : const Color(0xFF9EA2B0),
+                  color: selected
+                      ? themeMode.onSurfaceColor
+                      : themeMode.onSurfaceMutedColor,
                 ),
               ),
             ],

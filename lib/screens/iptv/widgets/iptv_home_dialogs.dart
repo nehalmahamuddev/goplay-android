@@ -1091,10 +1091,17 @@ class IptvPlaylistInfoDialog extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             row('Source Type', playlist.sourceType.label),
-            row('Source URL', playlist.url),
-            row('Channels', '${playlist.channelCount}'),
+            if (playlist.displaySourceLabel.isNotEmpty)
+              row('Source', playlist.displaySourceLabel),
+            row('Channels', '${playlist.effectiveChannelCount}'),
             row('Added At', added),
             row('Last Sync', synced),
+            if (playlist.xtreamExpiry != null &&
+                playlist.xtreamExpiry!.isNotEmpty)
+              row('Account Expiry', playlist.xtreamExpiry!),
+            if (playlist.stalkerExpiry != null &&
+                playlist.stalkerExpiry!.isNotEmpty)
+              row('Portal Expiry', playlist.stalkerExpiry!),
             if (playlist.epgUrl != null && playlist.epgUrl!.isNotEmpty)
               row('EPG Guide URL', playlist.epgUrl!),
             if (playlist.drm != null)
@@ -1103,21 +1110,22 @@ class IptvPlaylistInfoDialog extends ConsumerWidget {
         ),
       ),
       actions: [
-        TextButton(
-          onPressed: () async {
-            await Clipboard.setData(ClipboardData(text: playlist.url));
-            if (context.mounted) {
-              Navigator.of(context).pop();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('Playlist URL copied to clipboard'),
-                  behavior: SnackBarBehavior.floating,
-                ),
-              );
-            }
-          },
-          child: Text('COPY URL', style: TextStyle(color: accentColor.color)),
-        ),
+        if (playlist.url.trim().isNotEmpty)
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: playlist.url));
+              if (context.mounted) {
+                Navigator.of(context).pop();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Playlist URL copied to clipboard'),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+              }
+            },
+            child: Text('COPY URL', style: TextStyle(color: accentColor.color)),
+          ),
         ElevatedButton(
           onPressed: () => Navigator.of(context).pop(),
           style: ElevatedButton.styleFrom(

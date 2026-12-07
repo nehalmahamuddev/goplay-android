@@ -2,14 +2,14 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import '../../../core/theme.dart';
 import '../../../core/typography.dart';
 import '../../../models/channel.dart';
 import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
 import '../../../providers/theme_provider.dart';
-import '../../../services/playback/playback_session.dart';
+import '../../../services/playback/iptv_playback_launcher.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../../../widgets/tv_modal.dart';
 
@@ -1254,33 +1254,331 @@ class _IptvBookmarksSheetState extends ConsumerState<IptvBookmarksSheet> {
   }
 }
 
-/// Shared channel launcher helper for IPTV screens — resolves lazy Stalker /
-/// remote ClearKey JSON endpoints before pushing `PlayerScreen` cleanly.
-Future<void> launchIptvChannelPlayback(
-  BuildContext context,
-  WidgetRef ref, {
-  required Channel channel,
-  required List<Channel> scopeChannels,
-}) async {
-  HapticFeedback.selectionClick();
-  final service = ref.read(iptvServiceProvider);
+/// Lazy season & episode picker for Xtream Codes Series entries resolved on
+/// tap via `get_series_info` without bloating initial playlist sync.
+class IptvSeriesEpisodesSheet extends ConsumerStatefulWidget {
+  final IptvPlaylist playlist;
+  final Channel seriesChannel;
 
-  if (PlaybackSessionCoordinator.needsIptvResolution(channel) && context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Connecting to "${channel.name}"...'),
-        duration: const Duration(milliseconds: 900),
-        behavior: SnackBarBehavior.floating,
+  const IptvSeriesEpisodesSheet({
+    super.key,
+    required this.playlist,
+    required this.seriesChannel,
+  });
+
+  static Future<void> show(
+    BuildContext context, {
+    required IptvPlaylist playlist,
+    required Channel seriesChannel,
+  }) {
+    return showAdaptiveSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => IptvSeriesEpisodesSheet(
+        playlist: playlist,
+        seriesChannel: seriesChannel,
       ),
     );
   }
 
-  final args = await const PlaybackSessionCoordinator().prepareIptvLaunch(
-    channel,
-    scopeChannels: scopeChannels,
-    iptvService: service,
-  );
-  if (!context.mounted) return;
+  @override
+  ConsumerState<IptvSeriesEpisodesSheet> createState() =>
+      _IptvSeriesEpisodesSheetState();
+}
 
-  await context.push(args.routeLocation, extra: args.toExtra());
+class _IptvSeriesEpisodesSheetState
+    extends ConsumerState<IptvSeriesEpisodesSheet> {
+  late Future<List<XtreamSeriesSeason>> _seasonsFuture;
+  int _selectedSeasonIdx = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _seasonsFuture = ref.read(iptvRepositoryProvider).loadXtreamSeriesSeasons(
+          widget.playlist,
+          widget.seriesChannel,
+        );
+  }
+
+  void _retry() {
+    setState(() {
+      _selectedSeasonIdx = 0;
+      _seasonsFuture = ref.read(iptvRepositoryProvider).loadXtreamSeriesSeasons(
+            widget.playlist,
+            widget.seriesChannel,
+          );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final themeMode = ref.watch(activeThemeModeProvider);
+    final accentColor = ref.watch(activeAccentColorProvider);
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
+
+    return Container(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+      ),
+      decoration: BoxDecoration(
+        color: themeMode.surfaceContainerHigh,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        border: Border(top: BorderSide(color: themeMode.dividerColor)),
+      ),
+      padding: EdgeInsets.fromLTRB(16, 12, 16, 16 + bottomPadding),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(
+            child: Container(
+              width: 36,
+              height: 4,
+              margin: const EdgeInsets.only(bottom: 12),
+              decoration: BoxDecoration(
+                color: themeMode.dividerColor,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              Icon(Icons.video_library_rounded,
+                  color: accentColor.color, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  widget.seriesChannel.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: GoPlayType.family,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: themeMode.onSurfaceColor,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: Icon(Icons.close_rounded,
+                    color: themeMode.onSurfaceMutedColor),
+                onPressed: () => Navigator.of(context).pop(),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Flexible(
+            child: FutureBuilder<List<XtreamSeriesSeason>>(
+              future: _seasonsFuture,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 40),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(color: accentColor.color),
+                        const SizedBox(height: 12),
+                        Text(
+                          'Loading seasons & episodes...',
+                          style: TextStyle(
+                            color: themeMode.onSurfaceMutedColor,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                if (snapshot.hasError) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 28),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.error_outline_rounded,
+                            color: GoPlayTheme.error, size: 36),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Could not load episodes',
+                          style: TextStyle(
+                            color: themeMode.onSurfaceColor,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          snapshot.error
+                              .toString()
+                              .replaceFirst(RegExp(r'^Bad state:\s*'), ''),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: themeMode.onSurfaceMutedColor,
+                            fontSize: 12,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        FilledButton.icon(
+                          onPressed: _retry,
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                final seasons = snapshot.data ?? const [];
+                if (seasons.isEmpty) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 32),
+                    child: Text(
+                      'No playable episodes returned for this series.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: themeMode.onSurfaceMutedColor,
+                        fontSize: 13,
+                      ),
+                    ),
+                  );
+                }
+
+                final safeSeasonIdx =
+                    _selectedSeasonIdx.clamp(0, seasons.length - 1);
+                final activeSeason = seasons[safeSeasonIdx];
+                final seasonScope = activeSeason.episodes
+                    .map((e) => e.playableChannel)
+                    .toList(growable: false);
+
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (seasons.length > 1) ...[
+                      SizedBox(
+                        height: 36,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: seasons.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 8),
+                          itemBuilder: (_, idx) {
+                            final selected = idx == safeSeasonIdx;
+                            return ChoiceChip(
+                              label: Text(seasons[idx].name),
+                              selected: selected,
+                              selectedColor:
+                                  accentColor.color.withValues(alpha: 0.2),
+                              labelStyle: TextStyle(
+                                fontSize: 12,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: selected
+                                    ? accentColor.color
+                                    : themeMode.onSurfaceColor,
+                              ),
+                              onSelected: (_) =>
+                                  setState(() => _selectedSeasonIdx = idx),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: activeSeason.episodes.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 6),
+                        itemBuilder: (ctx, idx) {
+                          final ep = activeSeason.episodes[idx];
+                          return TvFocusable(
+                            excludeChildFocus: true,
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () async {
+                              Navigator.of(ctx).pop();
+                              await launchIptvChannelPlayback(
+                                context,
+                                ref,
+                                channel: ep.playableChannel,
+                                scopeChannels: seasonScope,
+                              );
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: themeMode.cardColor,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: themeMode.dividerColor,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  CircleAvatar(
+                                    radius: 16,
+                                    backgroundColor: accentColor.color
+                                        .withValues(alpha: 0.16),
+                                    child: Text(
+                                      'E${ep.episodeNumber}',
+                                      style: TextStyle(
+                                        color: accentColor.color,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          ep.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: themeMode.onSurfaceColor,
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        if (ep.duration != null)
+                                          Text(
+                                            ep.duration!,
+                                            style: TextStyle(
+                                              color:
+                                                  themeMode.onSurfaceMutedColor,
+                                              fontSize: 11.5,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  Icon(
+                                    Icons.play_arrow_rounded,
+                                    color: accentColor.color,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

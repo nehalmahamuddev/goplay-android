@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/typography.dart';
 import '../../../models/app_theme_options.dart';
@@ -9,14 +8,6 @@ import '../../../providers/theme_provider.dart';
 /// Default desktop Chrome User-Agent matching the APK's `DefaultUserAgent2`.
 const String kDefaultIptvUserAgent =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36';
-
-/// DNS-over-HTTPS resolver presets from the reference app settings.
-const List<({String label, String url})> kIptvDohPresets = [
-  (label: 'Cloudflare', url: 'https://cloudflare-dns.com/dns-query'),
-  (label: 'Google', url: 'https://dns.google/dns-query'),
-  (label: 'AdGuard', url: 'https://dns.adguard-dns.com/dns-query'),
-  (label: 'Quad9', url: 'https://dns.quad9.net/dns-query'),
-];
 
 /// DRM Scheme dropdown options.
 const List<({String label, String value})> kIptvDrmSchemeOptions = [
@@ -91,63 +82,6 @@ const List<({String name, String value})> kIptvUserAgentPresets = [
   (name: 'Wget', value: 'Wget/1.21.4'),
   (name: 'cURL', value: 'curl/8.4.0'),
 ];
-
-const MethodChannel _kFilePickerChannel = MethodChannel('com.goplay/file_picker');
-
-/// Launches the Android SAF document picker (`ACTION_OPEN_DOCUMENT`) via Kotlin MethodChannel.
-Future<({String name, String content, String uri})?> pickLocalPlaylistFile() async {
-  try {
-    final result = await _kFilePickerChannel.invokeMapMethod<String, dynamic>('pickPlaylistFile');
-    if (result == null) return null;
-    return (
-      name: (result['name'] ?? 'playlist.m3u').toString(),
-      content: (result['content'] ?? '').toString(),
-      uri: (result['uri'] ?? '').toString(),
-    );
-  } on MissingPluginException {
-    return null;
-  } on PlatformException {
-    rethrow;
-  }
-}
-
-/// Scans standard storage folders for `.m3u` / `.m3u8` files as a fallback on
-/// Android TV devices that lack a system DocumentsUI file picker.
-Future<List<({String name, String path, int size})>> listLocalPlaylistFiles() async {
-  try {
-    final raw = await _kFilePickerChannel.invokeListMethod<dynamic>('listLocalPlaylistFiles');
-    if (raw == null) return const [];
-    return raw.whereType<Map>().map((entry) {
-      return (
-        name: (entry['name'] ?? 'playlist.m3u').toString(),
-        path: (entry['path'] ?? '').toString(),
-        size: (entry['size'] as num?)?.toInt() ?? 0,
-      );
-    }).where((f) => f.path.isNotEmpty).toList();
-  } catch (_) {
-    return const [];
-  }
-}
-
-/// Reads a local playlist file selected from [listLocalPlaylistFiles].
-Future<({String name, String content, String uri})?> readLocalPlaylistFile(String path) async {
-  try {
-    final result = await _kFilePickerChannel.invokeMapMethod<String, dynamic>(
-      'readLocalPlaylistFile',
-      path,
-    );
-    if (result == null) return null;
-    return (
-      name: (result['name'] ?? 'playlist.m3u').toString(),
-      content: (result['content'] ?? '').toString(),
-      uri: (result['uri'] ?? '').toString(),
-    );
-  } on MissingPluginException {
-    return null;
-  } on PlatformException {
-    rethrow;
-  }
-}
 
 /// Validates whether a stream/playlist input begins with a supported URI scheme or file path.
 bool isSupportedIptvScheme(String input) {

@@ -614,7 +614,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         if (drm.kid != null) params['drm_kid'] = drm.kid;
         if (drm.key != null) params['drm_key'] = drm.key;
         if (drm.clearKeys != null) params['drm_clearkeys'] = drm.clearKeys;
-      } else if (drm.isWidevine) {
+      } else if (drm.isWidevine || drm.isPlayReady) {
         if (drm.licenseUrl != null) params['drm_license_url'] = drm.licenseUrl;
         if (drm.licenseHeaders != null) params['drm_license_headers'] = drm.licenseHeaders;
       }

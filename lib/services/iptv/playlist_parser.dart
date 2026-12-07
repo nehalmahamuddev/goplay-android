@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show gzip;
 
 import '../../models/channel.dart';
 import '../../models/drm_config.dart';
@@ -43,6 +44,41 @@ ParsedPlaylistResult isolateParsePlaylist(PlaylistParseParams params) {
   );
 }
 
+/// Isolate argument payload for [isolateParseXmltvBytes].
+class XmltvParseParams {
+  final List<int> bytes;
+  final DateTime now;
+  final Duration pastWindow;
+  final Duration futureWindow;
+
+  const XmltvParseParams({
+    required this.bytes,
+    required this.now,
+    this.pastWindow = const Duration(hours: 6),
+    this.futureWindow = const Duration(hours: 48),
+  });
+}
+
+/// Decompresses optional gzip bytes, decodes UTF-8, and parses XMLTV EPG data
+/// with sliding time-window pruning entirely off the UI isolate.
+Map<String, List<IptvEpgProgramme>> isolateParseXmltvBytes(
+  XmltvParseParams params,
+) {
+  final bytes = params.bytes;
+  if (bytes.isEmpty) return const {};
+  final xmlBytes =
+      (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)
+          ? gzip.decode(bytes)
+          : bytes;
+  final xmlContent = utf8.decode(xmlBytes, allowMalformed: true);
+  return parseXmltvEpg(
+    xmlContent,
+    now: params.now,
+    pastWindow: params.pastWindow,
+    futureWindow: params.futureWindow,
+  );
+}
+
 /// Pure function to normalize a channel key for EPG lookup
 /// (`lowercase().replaceAll(' ', '')`).
 String normalizeEpgKey(String raw) =>
@@ -81,24 +117,218 @@ List<IptvEpgProgramme> lookupEpgProgrammesForChannel(
   return const [];
 }
 
-/// Formats one or more [playlists] as a standard `#EXTM3U` document for
-/// clipboard export or file sharing.
-String buildM3uExportString(Iterable<IptvPlaylist> playlists) {
-  final buffer = StringBuffer('#EXTM3U\n');
+/// Formats one or more [playlists] as a lossless `#EXTM3U` document preserving
+/// `url-tvg`, `#KODIPROP` (DRM + manifest + license headers), `#EXTVLCOPT`,
+/// and `#EXTHTTP` headers so exported playlists round-trip cleanly.
+String buildM3uExportString(
+  Iterable<IptvPlaylist> playlists, {
+  Map<String, List<Channel>>? channelsByPlaylistId,
+}) {
+  final epgUrls = <String>{};
   for (final p in playlists) {
-    for (final ch in p.channels) {
+    final epg = p.epgUrl?.trim();
+    if (epg != null && epg.isNotEmpty) {
+      epgUrls.add(epg);
+    }
+  }
+
+  final buffer = StringBuffer('#EXTM3U');
+  if (epgUrls.isNotEmpty) {
+    buffer.write(' url-tvg="${epgUrls.join(',')}"');
+  }
+  buffer.writeln();
+
+  for (final p in playlists) {
+    final channels = channelsByPlaylistId?[p.id] ?? p.channels;
+    for (final ch in channels) {
       final tvgId = ch.tvgId?.isNotEmpty == true ? ch.tvgId! : ch.id;
       final logo = ch.logo != null && ch.logo!.isNotEmpty
-          ? ' tvg-logo="${ch.logo}"'
+          ? ' tvg-logo="${_escapeM3uAttr(ch.logo!)}"'
           : '';
       final group = ch.category != null && ch.category!.isNotEmpty
-          ? ' group-title="${ch.category}"'
+          ? ' group-title="${_escapeM3uAttr(ch.category!)}"'
           : '';
-      buffer.writeln('#EXTINF:-1 tvg-id="$tvgId"$logo$group,${ch.name}');
+      final tvgUrlAttr = ch.tvgUrl != null && ch.tvgUrl!.isNotEmpty
+          ? ' tvg-url="${_escapeM3uAttr(ch.tvgUrl!)}"'
+          : '';
+
+      buffer.writeln(
+        '#EXTINF:-1 tvg-id="${_escapeM3uAttr(tvgId)}"$logo$tvgUrlAttr$group,${ch.name}',
+      );
+
+      // Emit #KODIPROP tags for DRM and manifest hints.
+      final drm = ch.drm;
+      final manifestType =
+          drm?.manifestType ?? ch.headers['X-Manifest-Type']?.toString();
+      if (manifestType != null &&
+          manifestType.trim().isNotEmpty &&
+          manifestType.trim().toLowerCase() != 'auto') {
+        buffer.writeln(
+          '#KODIPROP:inputstream.adaptive.manifest_type=${manifestType.trim()}',
+        );
+      }
+
+      if (drm != null) {
+        final licenseType = switch (drm.type) {
+          DrmType.clearkey => 'clearkey',
+          DrmType.widevine => 'com.widevine.alpha',
+          DrmType.playready => 'com.microsoft.playready',
+        };
+        buffer.writeln(
+          '#KODIPROP:inputstream.adaptive.license_type=$licenseType',
+        );
+
+        String? licenseKeyValue;
+        if (drm.isClearKey) {
+          if (drm.clearKeys != null && drm.clearKeys!.isNotEmpty) {
+            licenseKeyValue = drm.clearKeys!.entries
+                .map((e) => '${e.key}:${e.value}')
+                .join(',');
+          } else if (drm.kid != null && drm.key != null) {
+            licenseKeyValue = '${drm.kid}:${drm.key}';
+          } else if (drm.licenseUrl != null && drm.licenseUrl!.isNotEmpty) {
+            licenseKeyValue = drm.licenseUrl;
+          }
+        } else if (drm.licenseUrl != null && drm.licenseUrl!.isNotEmpty) {
+          licenseKeyValue = drm.licenseUrl;
+        }
+
+        if (licenseKeyValue != null && licenseKeyValue.isNotEmpty) {
+          buffer.writeln(
+            '#KODIPROP:inputstream.adaptive.license_key=$licenseKeyValue',
+          );
+        }
+
+        if (drm.licenseHeaders != null && drm.licenseHeaders!.isNotEmpty) {
+          final encodedLicHeaders = drm.licenseHeaders!.entries
+              .map((e) => '${e.key}=${Uri.encodeComponent(e.value)}')
+              .join('&');
+          buffer.writeln(
+            '#KODIPROP:inputstream.adaptive.license_headers=$encodedLicHeaders',
+          );
+        }
+      }
+
+      // Emit #EXTVLCOPT for standard HTTP headers and #EXTHTTP for remaining headers.
+      final extraHeaders = <String, String>{};
+      for (final entry in ch.headers.entries) {
+        final key = entry.key;
+        final val = entry.value?.toString().trim() ?? '';
+        if (val.isEmpty) continue;
+        final lower = key.toLowerCase();
+        if (lower == 'x-manifest-type' || lower == 'x-subtitle-url') continue;
+        switch (lower) {
+          case 'user-agent':
+            buffer.writeln('#EXTVLCOPT:http-user-agent=$val');
+            break;
+          case 'referer':
+          case 'referrer':
+            buffer.writeln('#EXTVLCOPT:http-referrer=$val');
+            break;
+          case 'origin':
+            buffer.writeln('#EXTVLCOPT:http-origin=$val');
+            break;
+          case 'cookie':
+            buffer.writeln('#EXTVLCOPT:cookie=$val');
+            break;
+          default:
+            extraHeaders[key] = val;
+        }
+      }
+      if (extraHeaders.isNotEmpty) {
+        buffer.writeln('#EXTHTTP:${jsonEncode(extraHeaders)}');
+      }
+
       buffer.writeln(ch.streamUrl);
     }
   }
   return buffer.toString();
+}
+
+String _escapeM3uAttr(String raw) => raw.replaceAll('"', "'").trim();
+
+// ─── Precompiled Regexes (zero per-line compilation churn) ──────────
+
+final RegExp _kSupportedProtocolRegex = RegExp(
+  r'^(https?|rtmp|rtsp|mms|udp|srt|wss?|ftp)://',
+  caseSensitive: false,
+);
+
+final RegExp _kXmltvTimestampRegex = RegExp(
+  r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(?:\s*([+-]\d{2}:?\d{2}|Z))?',
+);
+
+final Map<String, ({RegExp dbl, RegExp sgl})> _kAttrRegexCache = {
+  for (final name in const [
+    'url-tvg',
+    'x-tvg-url',
+    'tvg-url',
+    'tvg-logo',
+    'group-title',
+    'tvg-id',
+    'tvg-name',
+    'channel',
+    'start',
+    'stop',
+  ])
+    name: (
+      dbl: RegExp('$name="([^"]*)"', caseSensitive: false),
+      sgl: RegExp("$name='([^']*)'", caseSensitive: false),
+    ),
+};
+
+String? _extractAttr(String line, List<String> names) {
+  for (final name in names) {
+    final pair = _kAttrRegexCache[name] ??
+        (
+          dbl: RegExp('$name="([^"]*)"', caseSensitive: false),
+          sgl: RegExp("$name='([^']*)'", caseSensitive: false),
+        );
+    final quoted = pair.dbl.firstMatch(line);
+    if (quoted != null) return quoted.group(1)?.trim();
+    final singleQuoted = pair.sgl.firstMatch(line);
+    if (singleQuoted != null) return singleQuoted.group(1)?.trim();
+  }
+  return null;
+}
+
+/// Finds the first `,` in an `#EXTINF:` line that lies OUTSIDE single/double
+/// quotes, so titles containing commas (e.g. `BBC News, UK`) are preserved.
+int _findExtInfTitleComma(String line) {
+  var inDouble = false;
+  var inSingle = false;
+  for (var i = '#EXTINF:'.length; i < line.length; i++) {
+    final ch = line.codeUnitAt(i);
+    if (ch == 0x22 /* " */ && !inSingle) {
+      inDouble = !inDouble;
+    } else if (ch == 0x27 /* ' */ && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch == 0x2C /* , */ && !inDouble && !inSingle) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void _mergeKodiHeaderPairs(String raw, Map<String, String> target) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return;
+  if (trimmed.startsWith('{')) {
+    StreamUrlParser.mergeExtHttpHeaders(trimmed, target);
+    return;
+  }
+  for (final part in trimmed.split('&')) {
+    final eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    final k = part.substring(0, eqIdx).trim();
+    var v = part.substring(eqIdx + 1).trim();
+    try {
+      v = Uri.decodeComponent(v);
+    } catch (_) {}
+    if (k.isNotEmpty && v.isNotEmpty) {
+      target[k] = v;
+    }
+  }
 }
 
 /// Parses either a M3U/M3U8 text playlist or a JSON playlist (`M3U8Entry` array
@@ -223,6 +453,7 @@ ParsedPlaylistResult parseM3uOrJsonContent(
           }
         }
 
+        String? entryManifest = defaultManifestType;
         DrmConfig? entryDrm = DrmConfig.fromJson(map['drm']) ?? defaultDrm;
         if (kodiProp != null) {
           final licType =
@@ -232,10 +463,14 @@ ParsedPlaylistResult parseM3uOrJsonContent(
           final manifest =
               (kodiProp['manifestType'] ?? kodiProp['manifest_type'])
                   ?.toString();
+          if (manifest != null && manifest.trim().isNotEmpty) {
+            entryManifest = manifest.trim().toLowerCase();
+          }
           entryDrm = StreamUrlParser.buildDrmFromKodiProps(
                 licenseType: licType,
                 licenseKey: licKey,
-                manifestType: manifest ?? defaultManifestType,
+                manifestType: entryManifest,
+                keyEncoding: defaultDrm?.keyEncoding,
                 headers: entryHeaders,
               ) ??
               entryDrm;
@@ -245,8 +480,16 @@ ParsedPlaylistResult parseM3uOrJsonContent(
           rawUrl,
           baseHeaders: entryHeaders,
           baseDrm: entryDrm,
-          baseManifestType: defaultManifestType,
+          baseManifestType: entryManifest,
         );
+
+        final finalHeaders = Map<String, String>.from(parsedUrl.headers);
+        if (parsedUrl.drm == null &&
+            entryManifest != null &&
+            entryManifest.isNotEmpty &&
+            entryManifest != 'auto') {
+          finalHeaders['X-Manifest-Type'] = entryManifest;
+        }
 
         channels.add(
           Channel(
@@ -263,7 +506,7 @@ ParsedPlaylistResult parseM3uOrJsonContent(
                 ? tvgUrl.trim()
                 : null,
             streamUrl: parsedUrl.url,
-            headers: parsedUrl.headers,
+            headers: finalHeaders,
             drm: parsedUrl.drm,
             isLive: true,
             quality: _inferQualityBadge(name),
@@ -290,6 +533,7 @@ ParsedPlaylistResult parseM3uOrJsonContent(
   String? currentTvgId;
   String? currentTvgUrl;
   var currentHeaders = Map<String, String>.from(baseHeaders);
+  var currentLicenseHeaders = <String, String>{};
   String? currentLicenseType;
   String? currentLicenseKey;
   var currentManifestType = defaultManifestType;
@@ -302,6 +546,7 @@ ParsedPlaylistResult parseM3uOrJsonContent(
     currentTvgId = null;
     currentTvgUrl = null;
     currentHeaders = Map<String, String>.from(baseHeaders);
+    currentLicenseHeaders = <String, String>{};
     currentLicenseType = null;
     currentLicenseKey = null;
     currentManifestType = defaultManifestType;
@@ -315,7 +560,7 @@ ParsedPlaylistResult parseM3uOrJsonContent(
     if (line.isEmpty) continue;
 
     if (line.startsWith('#EXTM3U')) {
-      final epgAttr = _extractAttr(line, ['url-tvg', 'x-tvg-url', 'tvg-url']);
+      final epgAttr = _extractAttr(line, const ['url-tvg', 'x-tvg-url', 'tvg-url']);
       if (epgAttr != null && epgAttr.isNotEmpty) {
         detectedEpgUrl = epgAttr;
       }
@@ -326,13 +571,13 @@ ParsedPlaylistResult parseM3uOrJsonContent(
       resetItemState();
       hasExtInf = true;
 
-      currentLogo = _extractAttr(line, ['tvg-logo']);
-      currentGroup = _extractAttr(line, ['group-title']);
-      currentTvgId = _extractAttr(line, ['tvg-id']);
-      currentTvgUrl = _extractAttr(line, ['tvg-url']);
-      final tvgName = _extractAttr(line, ['tvg-name']);
+      currentLogo = _extractAttr(line, const ['tvg-logo']);
+      currentGroup = _extractAttr(line, const ['group-title']);
+      currentTvgId = _extractAttr(line, const ['tvg-id']);
+      currentTvgUrl = _extractAttr(line, const ['tvg-url']);
+      final tvgName = _extractAttr(line, const ['tvg-name']);
 
-      final commaIndex = line.lastIndexOf(',');
+      final commaIndex = _findExtInfTitleComma(line);
       if (commaIndex != -1 && commaIndex < line.length - 1) {
         final titlePart = line.substring(commaIndex + 1).trim();
         currentName = titlePart.isNotEmpty ? titlePart : tvgName;
@@ -389,6 +634,10 @@ ParsedPlaylistResult parseM3uOrJsonContent(
           currentLicenseKey = v;
         } else if (k.contains('manifest_type') || k == 'manifesttype') {
           currentManifestType = v.toLowerCase();
+        } else if (k.contains('stream_headers') || k == 'streamheaders') {
+          _mergeKodiHeaderPairs(v, currentHeaders);
+        } else if (k.contains('license_headers') || k == 'licenseheaders') {
+          _mergeKodiHeaderPairs(v, currentLicenseHeaders);
         }
       }
       continue;
@@ -408,18 +657,22 @@ ParsedPlaylistResult parseM3uOrJsonContent(
     if (candidateStream == null) continue;
 
     final isSupportedProtocol =
-        RegExp(r'^(https?|rtmp|rtsp|mms|ftp)://', caseSensitive: false)
-                .hasMatch(candidateStream) ||
-            hasExtInf;
+        _kSupportedProtocolRegex.hasMatch(candidateStream) || hasExtInf;
     if (!isSupportedProtocol) {
       continue;
     }
+
+    final mergedLicHeaders = <String, String>{
+      ...currentHeaders,
+      ...currentLicenseHeaders,
+    };
 
     final baseDrm = StreamUrlParser.buildDrmFromKodiProps(
           licenseType: currentLicenseType,
           licenseKey: currentLicenseKey,
           manifestType: currentManifestType,
-          headers: currentHeaders,
+          keyEncoding: defaultDrm?.keyEncoding,
+          headers: mergedLicHeaders,
         ) ??
         defaultDrm;
 
@@ -429,6 +682,14 @@ ParsedPlaylistResult parseM3uOrJsonContent(
       baseDrm: baseDrm,
       baseManifestType: currentManifestType,
     );
+
+    final finalHeaders = Map<String, String>.from(parsedUrl.headers);
+    if (parsedUrl.drm == null &&
+        currentManifestType != null &&
+        currentManifestType!.trim().isNotEmpty &&
+        currentManifestType!.trim().toLowerCase() != 'auto') {
+      finalHeaders['X-Manifest-Type'] = currentManifestType!.trim();
+    }
 
     index++;
     final displayTitle = (currentName != null && currentName!.trim().isNotEmpty)
@@ -456,7 +717,7 @@ ParsedPlaylistResult parseM3uOrJsonContent(
             ? currentTvgUrl!.trim()
             : null,
         streamUrl: parsedUrl.url,
-        headers: parsedUrl.headers,
+        headers: finalHeaders,
         drm: parsedUrl.drm,
         isLive: true,
         quality: _inferQualityBadge(displayTitle),
@@ -471,18 +732,6 @@ ParsedPlaylistResult parseM3uOrJsonContent(
     channels: channels,
     detectedEpgUrl: detectedEpgUrl,
   );
-}
-
-String? _extractAttr(String line, List<String> names) {
-  for (final name in names) {
-    final quoted =
-        RegExp('$name="([^"]*)"', caseSensitive: false).firstMatch(line);
-    if (quoted != null) return quoted.group(1)?.trim();
-    final singleQuoted =
-        RegExp("$name='([^']*)'", caseSensitive: false).firstMatch(line);
-    if (singleQuoted != null) return singleQuoted.group(1)?.trim();
-  }
-  return null;
 }
 
 String _inferQualityBadge(String name) {
@@ -515,9 +764,21 @@ final RegExp _kDescTagRegex = RegExp(
 );
 
 /// Parses an XMLTV EPG document into normalized channel keys (`lowercase + no spaces`)
-/// mapping both `<channel id>` and every `<display-name>` alias.
-Map<String, List<IptvEpgProgramme>> parseXmltvEpg(String xmlContent) {
+/// mapping both `<channel id>` and every `<display-name>` alias to a SINGLE shared
+/// sorted programme list per channel (avoiding list duplication across aliases).
+///
+/// When [now] is provided, prunes programmes outside `[now - pastWindow, now + futureWindow]`
+/// to bound memory usage on multi-week EPG feeds.
+Map<String, List<IptvEpgProgramme>> parseXmltvEpg(
+  String xmlContent, {
+  DateTime? now,
+  Duration pastWindow = const Duration(hours: 6),
+  Duration futureWindow = const Duration(hours: 48),
+}) {
   if (xmlContent.trim().isEmpty) return const {};
+
+  final DateTime? windowStart = now?.subtract(pastWindow);
+  final DateTime? windowEnd = now?.add(futureWindow);
 
   final channelAliases = <String, Set<String>>{};
   for (final m in _kChannelTagRegex.allMatches(xmlContent)) {
@@ -534,19 +795,22 @@ Map<String, List<IptvEpgProgramme>> parseXmltvEpg(String xmlContent) {
     }
   }
 
-  final out = <String, List<IptvEpgProgramme>>{};
+  final byCanonicalChannel = <String, List<IptvEpgProgramme>>{};
   for (final m in _kProgrammeTagRegex.allMatches(xmlContent)) {
     final attrs = m.group(1) ?? '';
     final body = m.group(2) ?? '';
 
-    final chRaw = _extractAttr(attrs, ['channel']);
-    final startRaw = _extractAttr(attrs, ['start']);
-    final stopRaw = _extractAttr(attrs, ['stop']);
+    final chRaw = _extractAttr(attrs, const ['channel']);
+    final startRaw = _extractAttr(attrs, const ['start']);
+    final stopRaw = _extractAttr(attrs, const ['stop']);
     if (chRaw == null || startRaw == null || stopRaw == null) continue;
 
     final startTime = _parseXmltvTimestamp(startRaw);
     final stopTime = _parseXmltvTimestamp(stopRaw);
     if (startTime == null || stopTime == null) continue;
+
+    if (windowStart != null && stopTime.isBefore(windowStart)) continue;
+    if (windowEnd != null && startTime.isAfter(windowEnd)) continue;
 
     final titleMatch = _kTitleTagRegex.firstMatch(body);
     final title = _decodeXmlEntities(titleMatch?.group(1) ?? '').trim();
@@ -566,23 +830,27 @@ Map<String, List<IptvEpgProgramme>> parseXmltvEpg(String xmlContent) {
       stopTime: stopTime,
     );
 
-    final targetKeys = channelAliases[normCh] ?? {normCh};
-    for (final key in targetKeys) {
-      out.putIfAbsent(key, () => <IptvEpgProgramme>[]).add(prog);
-    }
+    byCanonicalChannel
+        .putIfAbsent(normCh, () => <IptvEpgProgramme>[])
+        .add(prog);
   }
 
-  for (final list in out.values) {
-    list.sort((a, b) => a.startTime.compareTo(b.startTime));
+  final out = <String, List<IptvEpgProgramme>>{};
+  for (final entry in byCanonicalChannel.entries) {
+    final list = entry.value
+      ..sort((a, b) => a.startTime.compareTo(b.startTime));
+    final unmodifiable = List<IptvEpgProgramme>.unmodifiable(list);
+    final targetKeys = channelAliases[entry.key] ?? {entry.key};
+    for (final key in targetKeys) {
+      out.putIfAbsent(key, () => unmodifiable);
+    }
   }
   return out;
 }
 
 DateTime? _parseXmltvTimestamp(String raw) {
   final cleaned = raw.trim();
-  final match = RegExp(
-    r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(?:\s*([+-]\d{2}:?\d{2}|Z))?',
-  ).firstMatch(cleaned);
+  final match = _kXmltvTimestampRegex.firstMatch(cleaned);
   if (match == null) return DateTime.tryParse(cleaned)?.toLocal();
 
   final year = int.parse(match.group(1)!);
