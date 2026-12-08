@@ -408,4 +408,9 @@ class MainActivity : FlutterActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pipChannel?.invokeMethod("onPiPModeChanged", isInPictureInPictureMode)
     }
+
+    override fun onDestroy() {
+        NativePlayerView.flushPendingReleases()
+        super.onDestroy()
+    }
 }

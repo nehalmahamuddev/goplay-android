@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:goplay/core/router.dart';
 import 'package:goplay/models/category.dart';
 import 'package:goplay/models/channel.dart';
 import 'package:goplay/models/event.dart';
@@ -84,6 +87,7 @@ class _SurfaceProbe extends StatefulWidget {
   final bool showControls;
   final bool isLocked;
   final Channel channel;
+  final FocusNode? focusNode;
 
   const _SurfaceProbe({
     super.key,
@@ -96,6 +100,7 @@ class _SurfaceProbe extends StatefulWidget {
     required this.showControls,
     required this.isLocked,
     required this.channel,
+    this.focusNode,
   });
 
   @override
@@ -117,7 +122,7 @@ class _SurfaceProbeState extends State<_SurfaceProbe> {
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
+    final content = ColoredBox(
       color: Colors.black,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -144,6 +149,12 @@ class _SurfaceProbeState extends State<_SurfaceProbe> {
             ),
         ],
       ),
+    );
+    if (widget.focusNode == null) return content;
+    return Focus(
+      focusNode: widget.focusNode,
+      autofocus: true,
+      child: content,
     );
   }
 }
@@ -423,7 +434,12 @@ void main() {
     'inline Live Event opens directly in strict Full View without Catalog watch and blocks Back while locked',
     (tester) async {
       int catalogReadCount = 0;
+      int surfaceDisposeCount = 0;
+      bool disposedBeforePop = false;
       final analytics = buildNoopAnalytics();
+      final observer = _PopCountingObserver(
+        onPop: () => disposedBeforePop = surfaceDisposeCount == 1,
+      );
       final inlineEvent = SportEvent(
         id: 'ev_77',
         sport: 'Cricket',
@@ -456,6 +472,7 @@ void main() {
             analyticsServiceProvider.overrideWithValue(analytics),
           ],
           child: MaterialApp(
+            navigatorObservers: [observer],
             home: Builder(
               builder: (context) => Scaffold(
                 body: ElevatedButton(
@@ -468,40 +485,9 @@ void main() {
                           dynamicChannels: eventStreams,
                           sportEvent: inlineEvent,
                           forceFullscreen: true,
-                          videoSurfaceBuilder: ({
-                            Key? key,
-                            required Channel channel,
-                            VoidCallback? onFullscreenToggle,
-                            required bool isFullscreen,
-                            required bool showControls,
-                            required VoidCallback onTap,
-                            VoidCallback? onPreviousChannel,
-                            VoidCallback? onNextChannel,
-                            VoidCallback? onInteract,
-                            VoidCallback? onFocusChannelPanel,
-                            required bool isTvDevice,
-                            FocusNode? playPauseFocusNode,
-                            List<Channel>? servers,
-                            required int activeServerIndex,
-                            ValueChanged<int>? onServerSelected,
-                            ValueChanged<int>? onServerFailover,
-                            required bool isLocked,
-                            ValueChanged<bool>? onLockChanged,
-                            Future<Channel?> Function(Channel failedChannel)? onRefreshChannel,
-                          }) {
-                            return _SurfaceProbe(
-                              key: key,
-                              channel: channel,
-                              isFullscreen: isFullscreen,
-                              showControls: showControls,
-                              isLocked: isLocked,
-                              onTap: onTap,
-                              onFullscreenToggle: onFullscreenToggle,
-                              onLockChanged: onLockChanged,
-                              onInit: () {},
-                              onDispose: () {},
-                            );
-                          },
+                          videoSurfaceBuilder: _probeSurfaceBuilder(
+                            onDispose: () => surfaceDisposeCount++,
+                          ),
                         ),
                       ),
                     );
@@ -529,16 +515,437 @@ void main() {
       await tester.pump();
       expect(find.text('Tap to unlock'), findsOneWidget);
       expect(find.text('OPEN_EVENT'), findsNothing);
+      expect(surfaceDisposeCount, 0);
 
-      // Tap unlock pill -> unlocks, then Back pops cleanly
+      // Tap unlock pill -> unlocks, then Back unmounts surface before popping
       await tester.tap(find.text('Tap to unlock'));
       await tester.pump();
       expect(find.text('LOCKED:NO'), findsOneWidget);
 
       await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(surfaceDisposeCount, 1);
+      expect(find.byType(_SurfaceProbe), findsNothing);
+
       await tester.pumpAndSettle();
       analytics.dispose();
+      expect(disposedBeforePop, isTrue);
       expect(find.text('OPEN_EVENT'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'backing out of portrait PlayerScreen unmounts video surface and controls before route pop begins, and ignores duplicate back presses',
+    (tester) async {
+      int surfaceDisposeCount = 0;
+      int popCount = 0;
+      bool disposedBeforePop = false;
+      final analytics = buildNoopAnalytics();
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final observer = _PopCountingObserver(
+        onPop: () {
+          popCount++;
+          if (popCount == 1) {
+            disposedBeforePop = surfaceDisposeCount == 1;
+          }
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            channelsProvider.overrideWith((ref) async => sampleChannels),
+            categoriesProvider.overrideWith((ref) async => sampleCategories),
+            isTvModeProvider.overrideWithValue(false),
+            watchHistoryProvider.overrideWith(_FakeWatchHistoryNotifier.new),
+            analyticsServiceProvider.overrideWithValue(analytics),
+          ],
+          child: MaterialApp(
+            navigatorObservers: [observer],
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => PlayerScreen(
+                          channelId: 'ch_1',
+                          videoSurfaceBuilder: _probeSurfaceBuilder(
+                            onDispose: () => surfaceDisposeCount++,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('OPEN_PORTRAIT'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OPEN_PORTRAIT'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('SURFACE:ch_1:INLINE'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
+      expect(surfaceDisposeCount, 0);
+
+      // Tap portrait back arrow (and fire a second rapid back before pop completes)
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.binding.handlePopRoute();
+      // First frame after exit trigger: surface and back button are already unmounted
+      await tester.pump();
+
+      expect(surfaceDisposeCount, 1);
+      expect(find.byType(_SurfaceProbe), findsNothing);
+      expect(find.byIcon(Icons.arrow_back_rounded), findsNothing);
+
+      // Finish route pop transition
+      await tester.pumpAndSettle();
+      analytics.dispose();
+
+      expect(disposedBeforePop, isTrue);
+      expect(popCount, 1);
+      expect(find.text('OPEN_PORTRAIT'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'non-forced Full View collapses to portrait on first Back without disposing surface, then unmounts surface before popping on second Back',
+    (tester) async {
+      int surfaceInitCount = 0;
+      int surfaceDisposeCount = 0;
+      bool disposedBeforePop = false;
+      final analytics = buildNoopAnalytics();
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final observer = _PopCountingObserver(
+        onPop: () {
+          disposedBeforePop = surfaceDisposeCount == 1;
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            channelsProvider.overrideWith((ref) async => sampleChannels),
+            categoriesProvider.overrideWith((ref) async => sampleCategories),
+            isTvModeProvider.overrideWithValue(false),
+            watchHistoryProvider.overrideWith(_FakeWatchHistoryNotifier.new),
+            analyticsServiceProvider.overrideWithValue(analytics),
+          ],
+          child: MaterialApp(
+            navigatorObservers: [observer],
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => PlayerScreen(
+                          channelId: 'ch_1',
+                          videoSurfaceBuilder: _probeSurfaceBuilder(
+                            onInit: () => surfaceInitCount++,
+                            onDispose: () => surfaceDisposeCount++,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('OPEN_FULL_FLOW'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OPEN_FULL_FLOW'));
+      await tester.pumpAndSettle();
+
+      // Enter non-forced Full View
+      await tester.tap(find.byKey(const ValueKey('probe_toggle_full')));
+      await tester.pump();
+      expect(find.text('SURFACE:ch_1:FULL'), findsOneWidget);
+      expect(surfaceInitCount, 1);
+      expect(surfaceDisposeCount, 0);
+
+      // First Back collapses Full View -> portrait without disposing surface
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(find.text('SURFACE:ch_1:INLINE'), findsOneWidget);
+      expect(surfaceInitCount, 1);
+      expect(surfaceDisposeCount, 0);
+
+      // Second Back unmounts surface immediately before popping route
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(surfaceDisposeCount, 1);
+      expect(find.byType(_SurfaceProbe), findsNothing);
+
+      await tester.pumpAndSettle();
+      analytics.dispose();
+      expect(disposedBeforePop, isTrue);
+      expect(find.text('OPEN_FULL_FLOW'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'player route uses a 130ms FadeTransition CustomTransitionPage for both enter and exit',
+    (tester) async {
+      final router = createAppRouter();
+      addTearDown(router.dispose);
+
+      final playerRoute = router.configuration.routes
+          .whereType<GoRoute>()
+          .firstWhere((r) => r.name == 'player');
+
+      expect(playerRoute.pageBuilder, isNotNull);
+
+      late CustomTransitionPage<dynamic> builtPage;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: KeyedSubtree(
+            key: const ValueKey('transition_host'),
+            child: Builder(
+              builder: (context) {
+                final state = GoRouterState(
+                  router.configuration,
+                  uri: Uri.parse('/player/ch_1'),
+                  matchedLocation: '/player/ch_1',
+                  name: 'player',
+                  path: '/player/:channelId',
+                  fullPath: '/player/:channelId',
+                  pathParameters: const {'channelId': 'ch_1'},
+                  extra: null,
+                  pageKey: const ValueKey('player_page_test'),
+                );
+                final page = playerRoute.pageBuilder!(context, state);
+                expect(page, isA<CustomTransitionPage<dynamic>>());
+                builtPage = page as CustomTransitionPage<dynamic>;
+                return builtPage.transitionsBuilder(
+                  context,
+                  const AlwaysStoppedAnimation<double>(0.5),
+                  kAlwaysDismissedAnimation,
+                  const Text('PLAYER_CHILD'),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      final host = find.byKey(const ValueKey('transition_host'));
+      expect(builtPage.transitionDuration, const Duration(milliseconds: 130));
+      expect(builtPage.reverseTransitionDuration, const Duration(milliseconds: 130));
+      expect(
+        find.descendant(of: host, matching: find.byType(FadeTransition)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: host, matching: find.byType(SlideTransition)),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: host, matching: find.byType(ScaleTransition)),
+        findsNothing,
+      );
+      expect(find.text('PLAYER_CHILD'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'tapping a bottom Nav Destination from portrait PlayerScreen unmounts video surface before switching route',
+    (tester) async {
+      int surfaceDisposeCount = 0;
+      bool disposedBeforeNav = false;
+      final analytics = buildNoopAnalytics();
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final router = GoRouter(
+        initialLocation: '/player/ch_1',
+        routes: [
+          GoRoute(
+            path: '/home',
+            builder: (_, _) {
+              disposedBeforeNav = surfaceDisposeCount == 1;
+              return const Scaffold(body: Center(child: Text('HOME_DEST')));
+            },
+          ),
+          GoRoute(
+            path: '/player/:channelId',
+            builder: (_, state) => PlayerScreen(
+              channelId: state.pathParameters['channelId']!,
+              videoSurfaceBuilder: _probeSurfaceBuilder(
+                onDispose: () => surfaceDisposeCount++,
+              ),
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            channelsProvider.overrideWith((ref) async => sampleChannels),
+            categoriesProvider.overrideWith((ref) async => sampleCategories),
+            isTvModeProvider.overrideWithValue(false),
+            watchHistoryProvider.overrideWith(_FakeWatchHistoryNotifier.new),
+            analyticsServiceProvider.overrideWithValue(analytics),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('SURFACE:ch_1:INLINE'), findsOneWidget);
+      expect(surfaceDisposeCount, 0);
+
+      // Tap Home in MainBottomNavBar
+      await tester.tap(find.text('Home'));
+      await tester.pump();
+
+      // Surface is unmounted on frame 1 before GoRouter replaces the route
+      expect(surfaceDisposeCount, 1);
+      expect(find.byType(_SurfaceProbe), findsNothing);
+
+      await tester.pumpAndSettle();
+      analytics.dispose();
+      expect(disposedBeforeNav, isTrue);
+      expect(find.text('HOME_DEST'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'deep-linked PlayerScreen with no back stack navigates to Home on Back instead of trapping on a black screen, and TV Escape exits cleanly',
+    (tester) async {
+      int surfaceDisposeCount = 0;
+      bool disposedBeforeNav = false;
+      final analytics = buildNoopAnalytics();
+
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final router = GoRouter(
+        initialLocation: '/player/ch_1',
+        routes: [
+          GoRoute(
+            path: '/home',
+            builder: (_, _) {
+              disposedBeforeNav = surfaceDisposeCount == 1;
+              return const Scaffold(body: Center(child: Text('HOME_FALLBACK')));
+            },
+          ),
+          GoRoute(
+            path: '/player/:channelId',
+            builder: (_, state) => PlayerScreen(
+              channelId: state.pathParameters['channelId']!,
+              videoSurfaceBuilder: _probeSurfaceBuilder(
+                onDispose: () => surfaceDisposeCount++,
+              ),
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            channelsProvider.overrideWith((ref) async => sampleChannels),
+            categoriesProvider.overrideWith((ref) async => sampleCategories),
+            isTvModeProvider.overrideWithValue(true),
+            watchHistoryProvider.overrideWith(_FakeWatchHistoryNotifier.new),
+            analyticsServiceProvider.overrideWithValue(analytics),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('SURFACE:ch_1:INLINE'), findsOneWidget);
+
+      // Send Escape key (TV remote Back) with no Navigator back stack
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      expect(surfaceDisposeCount, 1);
+      expect(find.byType(_SurfaceProbe), findsNothing);
+
+      await tester.pumpAndSettle();
+      analytics.dispose();
+      expect(disposedBeforeNav, isTrue);
+      expect(find.text('HOME_FALLBACK'), findsOneWidget);
+    },
+  );
+}
+
+PlayerVideoSurfaceBuilder _probeSurfaceBuilder({
+  VoidCallback? onInit,
+  VoidCallback? onDispose,
+}) {
+  return ({
+    Key? key,
+    required Channel channel,
+    VoidCallback? onFullscreenToggle,
+    required bool isFullscreen,
+    required bool showControls,
+    required VoidCallback onTap,
+    VoidCallback? onPreviousChannel,
+    VoidCallback? onNextChannel,
+    VoidCallback? onInteract,
+    VoidCallback? onFocusChannelPanel,
+    required bool isTvDevice,
+    FocusNode? playPauseFocusNode,
+    List<Channel>? servers,
+    required int activeServerIndex,
+    ValueChanged<int>? onServerSelected,
+    ValueChanged<int>? onServerFailover,
+    required bool isLocked,
+    ValueChanged<bool>? onLockChanged,
+    Future<Channel?> Function(Channel failedChannel)? onRefreshChannel,
+  }) {
+    return _SurfaceProbe(
+      key: key,
+      channel: channel,
+      isFullscreen: isFullscreen,
+      showControls: showControls,
+      isLocked: isLocked,
+      onTap: onTap,
+      onFullscreenToggle: onFullscreenToggle,
+      onLockChanged: onLockChanged,
+      focusNode: playPauseFocusNode,
+      onInit: onInit ?? () {},
+      onDispose: onDispose ?? () {},
+    );
+  };
+}
+
+class _PopCountingObserver extends NavigatorObserver {
+  final VoidCallback onPop;
+  _PopCountingObserver({required this.onPop});
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPop(route, previousRoute);
+    onPop();
+  }
 }

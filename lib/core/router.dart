@@ -28,6 +28,8 @@ import '../screens/iptv/iptv_screen.dart';
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();
 final shellNavigatorKey = GlobalKey<NavigatorState>();
+final _kPlayerFadeCurve = CurveTween(curve: Curves.easeOut);
+const Duration _kPlayerTransitionDuration = Duration(milliseconds: 130);
 
 class _SafeFirebaseScreenObserver extends NavigatorObserver {
   final AnalyticsService? _analytics;
@@ -204,19 +206,32 @@ GoRouter createAppRouter({AnalyticsService? analyticsService}) => GoRouter(
       path: '/player/:channelId',
       name: 'player',
       parentNavigatorKey: rootNavigatorKey,
-      builder: (context, state) {
+      pageBuilder: (context, state) {
         final rawId = state.pathParameters['channelId'] ?? '';
         final channelId = Uri.decodeComponent(rawId);
         final args = PlaybackLaunchArgs.fromExtra(state.extra, channelId);
 
-        return PlayerScreen(
-          channelId: args.channelId,
-          eventChannels: args.eventChannels,
-          dynamicChannels: args.dynamicChannels,
-          sportEvent: args.sportEvent,
-          forceFullscreen: args.forceFullscreen,
-          initialServerIndex: args.initialServerIndex,
-          isIptvSession: args.isIptvSession,
+        return CustomTransitionPage<void>(
+          key: state.pageKey,
+          name: state.name,
+          arguments: state.extra,
+          transitionDuration: _kPlayerTransitionDuration,
+          reverseTransitionDuration: _kPlayerTransitionDuration,
+          child: PlayerScreen(
+            channelId: args.channelId,
+            eventChannels: args.eventChannels,
+            dynamicChannels: args.dynamicChannels,
+            sportEvent: args.sportEvent,
+            forceFullscreen: args.forceFullscreen,
+            initialServerIndex: args.initialServerIndex,
+            isIptvSession: args.isIptvSession,
+          ),
+          transitionsBuilder: (context, animation, secondaryAnimation, child) {
+            return FadeTransition(
+              opacity: animation.drive(_kPlayerFadeCurve),
+              child: child,
+            );
+          },
         );
       },
     ),

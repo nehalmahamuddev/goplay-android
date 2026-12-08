@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../core/navigation_coordinator.dart';
@@ -287,6 +288,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   bool _isFullViewMode = false;
   bool get _isFullView => widget.forceFullscreen || _isFullViewMode;
+  bool _isExiting = false;
   String? _lastHistoryChannelId;
   String? _requestedEncryptedChannelId;
   bool _isTvDevice = false;
@@ -536,6 +538,47 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   void _onPlayerInteract() => _overlay.onInteract(isTv: _isTvDevice);
 
+  /// Coordinated exit sequence: immediately unmounts the native video surface
+  /// and overlays to a solid black viewport so the SurfaceView is completely
+  /// detached before the route transition begins, then dispatches navigation
+  /// once on the following frame.
+  void _exitPlayer({VoidCallback? navigate}) {
+    if (_isExiting) return;
+    final VoidCallback exitAction;
+    if (navigate != null) {
+      exitAction = navigate;
+    } else if (Navigator.of(context).canPop()) {
+      exitAction = () => Navigator.of(context).pop();
+    } else if (GoRouter.maybeOf(context) != null) {
+      exitAction = () => navigateToDestination(context, ref, NavDestination.home);
+    } else {
+      return;
+    }
+
+    _setPipActive(false);
+    _overlay.hideControls();
+    setState(() {
+      _isExiting = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      exitAction();
+    });
+  }
+
+  void _handleBackAction() {
+    if (_isExiting) return;
+    if (_overlay.isLocked.value) {
+      _overlay.showUnlockPrompt();
+      return;
+    }
+    if (!widget.forceFullscreen && _isFullViewMode) {
+      _toggleFullscreen();
+      return;
+    }
+    _exitPlayer();
+  }
+
   void _toggleFullscreen() {
     // Strict Full View sessions (Live Events & IPTV Playlists) never collapse
     // into portrait Catalog panels; Back pops the route directly.
@@ -651,6 +694,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+    if (_isExiting) {
+      return KeyEventResult.handled;
+    }
 
     final lKey = event.logicalKey;
     final pKey = event.physicalKey;
@@ -668,15 +714,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     // Escape / Back → honor screen lock, else exit non-forced Full View, else pop
     if (lKey == LogicalKeyboardKey.goBack ||
         lKey == LogicalKeyboardKey.escape) {
-      if (_overlay.isLocked.value) {
-        _overlay.showUnlockPrompt();
-        return KeyEventResult.handled;
-      }
-      if (!widget.forceFullscreen && _isFullViewMode) {
-        _toggleFullscreen();
-        return KeyEventResult.handled;
-      }
-      return KeyEventResult.ignored;
+      _handleBackAction();
+      return KeyEventResult.handled;
     }
 
     // Never intercept media/channel/directional keys here when hidden if the
@@ -854,7 +893,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         currentChannelId: channel.id,
         isFullscreen: isFullView,
         onBackPressed: (!isFullView || widget.forceFullscreen)
-            ? () => Navigator.of(context).pop()
+            ? _exitPlayer
             : _toggleFullscreen,
         onChannelSelected: (id) => _selectChannel(id, allChannels),
         onFocusDown: () => _playPauseFocusNode.requestFocus(),
@@ -904,6 +943,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               surfaceKey: _videoSurfaceKey,
               videoSurfaceBuilder: widget.videoSurfaceBuilder ?? ChannelVideoPlayer.create,
               overlay: _overlay,
+              isExiting: _isExiting,
               channel: currentPlayChannel,
               servers: effectiveServers.length > 1 ? effectiveServers : null,
               activeServerIndex: safeServerIndex,
@@ -917,6 +957,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               onTap: _onPlayerTap,
               onFullscreenToggle: widget.forceFullscreen ? null : _toggleFullscreen,
               showBackButton: !isFullView && !isWide,
+              onBackPressed: _exitPlayer,
               topBarBuilder: showTopBar ? buildTopBar : null,
               onPreviousChannel: onPrev,
               onNextChannel: onNext,
@@ -1089,12 +1130,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               isFullView: isFullView,
               responsivePlayerHeight: responsivePlayerHeight,
             ),
-            loading: () => Center(
-              child: CircularProgressIndicator(
-                color: cs.primary,
-                strokeWidth: 2,
-              ),
-            ),
+            loading: () => _isExiting
+                ? const SizedBox.shrink()
+                : Center(
+                    child: CircularProgressIndicator(
+                      color: cs.primary,
+                      strokeWidth: 2,
+                    ),
+                  ),
             error: (e, s) => Center(
               child: Text(
                 'Error: $e',
@@ -1103,23 +1146,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             ),
           );
 
-    return ValueListenableBuilder<bool>(
-      valueListenable: _overlay.isLocked,
-      builder: (context, isLocked, child) {
-        return PopScope(
-          // Strict Full View pops directly unless screen-locked.
-          // Non-forced Full View collapses back to portrait/split first.
-          canPop: !isLocked && (widget.forceFullscreen || !_isFullViewMode),
-          onPopInvokedWithResult: (didPop, result) {
-            if (didPop) return;
-            if (isLocked) {
-              _overlay.showUnlockPrompt();
-              return;
-            }
-            _toggleFullscreen();
-          },
-          child: child!,
-        );
+    return PopScope(
+      // Always intercept Back so leaving PlayerScreen unmounts the native
+      // SurfaceView before the route fade begins, while still honoring screen
+      // lock and non-forced Full View collapse first.
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        _handleBackAction();
       },
       child: Focus(
         canRequestFocus: false,
@@ -1129,13 +1163,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           bottomNavigationBar: (!isWide && !isFullView)
               ? MainBottomNavBar(
                   currentIndex: 2,
-                  onDestinationTap: (dest) => navigateToDestination(context, ref, dest),
+                  onDestinationTap: (dest) => _exitPlayer(
+                    navigate: () => navigateToDestination(context, ref, dest),
+                  ),
                   onTap: (targetIndex) {
                     final match = NavDestination.values.firstWhere(
                       (d) => d.branchIndex == targetIndex,
                       orElse: () => NavDestination.home,
                     );
-                    navigateToDestination(context, ref, match);
+                    _exitPlayer(
+                      navigate: () => navigateToDestination(context, ref, match),
+                    );
                   },
                 )
               : null,
@@ -1155,6 +1193,7 @@ class _PlayerViewportSlot extends StatelessWidget {
   final Key surfaceKey;
   final PlayerVideoSurfaceBuilder videoSurfaceBuilder;
   final _ViewportOverlayController overlay;
+  final bool isExiting;
   final Channel channel;
   final List<Channel>? servers;
   final int activeServerIndex;
@@ -1164,6 +1203,7 @@ class _PlayerViewportSlot extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onFullscreenToggle;
   final bool showBackButton;
+  final VoidCallback onBackPressed;
   final WidgetBuilder? topBarBuilder;
   final VoidCallback? onPreviousChannel;
   final VoidCallback? onNextChannel;
@@ -1180,6 +1220,7 @@ class _PlayerViewportSlot extends StatelessWidget {
     required this.surfaceKey,
     required this.videoSurfaceBuilder,
     required this.overlay,
+    this.isExiting = false,
     required this.channel,
     this.servers,
     this.activeServerIndex = 0,
@@ -1189,6 +1230,7 @@ class _PlayerViewportSlot extends StatelessWidget {
     required this.onTap,
     this.onFullscreenToggle,
     this.showBackButton = false,
+    required this.onBackPressed,
     this.topBarBuilder,
     this.onPreviousChannel,
     this.onNextChannel,
@@ -1203,6 +1245,12 @@ class _PlayerViewportSlot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (isExiting) {
+      return const SizedBox.expand(
+        child: ColoredBox(color: Colors.black),
+      );
+    }
+
     final controlsAndLock = Listenable.merge([
       overlay.controlsVisible,
       overlay.isLocked,
@@ -1334,10 +1382,10 @@ class _PlayerViewportSlot extends StatelessWidget {
                   if (!overlay.controlsVisible.value || overlay.isLocked.value) {
                     return const SizedBox.shrink();
                   }
-                  return const Positioned(
+                  return Positioned(
                     top: 16,
                     left: 16,
-                    child: _BackButton(),
+                    child: _BackButton(onPressed: onBackPressed),
                   );
                 },
               ),
@@ -1368,12 +1416,13 @@ class _PlayerViewportSlot extends StatelessWidget {
 // ─── Back Button (premium glass design) ─────────────────────────
 
 class _BackButton extends StatelessWidget {
-  const _BackButton();
+  final VoidCallback onPressed;
+  const _BackButton({required this.onPressed});
 
   @override
   Widget build(BuildContext context) {
     return IconButton(
-      onPressed: () => Navigator.of(context).pop(),
+      onPressed: onPressed,
       icon: const Icon(
         Icons.arrow_back_rounded,
         color: Colors.white,

@@ -6,6 +6,8 @@ import android.app.Activity
 import android.app.Application
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
@@ -74,6 +76,39 @@ class NativePlayerView(
     companion object {
         private const val TAG = "NativePlayerView"
         private const val CHANNEL_PREFIX = "com.goplay/native_player_"
+        // Runs just past the 130ms Flutter exit fade so MediaCodec teardown
+        // never stalls the back animation on the Android main UI thread.
+        private const val DEFERRED_RELEASE_DELAY_MS = 180L
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val pendingReleases = mutableMapOf<ExoPlayer, Runnable>()
+
+        private fun releaseSafely(exoPlayer: ExoPlayer, contextLabel: String) {
+            try {
+                exoPlayer.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error $contextLabel ExoPlayer", e)
+            }
+        }
+
+        fun flushPendingReleases() {
+            if (pendingReleases.isEmpty()) return
+            val entries = pendingReleases.entries.toList()
+            pendingReleases.clear()
+            for ((exoPlayer, runnable) in entries) {
+                mainHandler.removeCallbacks(runnable)
+                releaseSafely(exoPlayer, "flushing deferred")
+            }
+        }
+
+        private fun scheduleDeferredRelease(exoPlayer: ExoPlayer) {
+            val runnable = Runnable {
+                pendingReleases.remove(exoPlayer)
+                releaseSafely(exoPlayer, "in deferred release of")
+            }
+            pendingReleases[exoPlayer] = runnable
+            mainHandler.postDelayed(runnable, DEFERRED_RELEASE_DELAY_MS)
+        }
     }
 
     private val container: FrameLayout = FrameLayout(context)
@@ -84,6 +119,7 @@ class NativePlayerView(
         false
     ) as PlayerView
     private var player: ExoPlayer? = null
+    private var playerListener: Player.Listener? = null
     private val methodChannel: MethodChannel
     private var fallbackStage = 0
     private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
@@ -107,6 +143,10 @@ class NativePlayerView(
     }
 
     init {
+        // Ensure any player from a just-exited route finishes releasing its
+        // hardware/DRM decoder slot before this instance allocates a new one.
+        flushPendingReleases()
+
         // Setup PlayerView
         playerView.keepScreenOn = true // Keep screen awake while video is playing
         container.addView(playerView)
@@ -144,8 +184,8 @@ class NativePlayerView(
 
                 override fun onActivityDestroyed(act: Activity) {
                     if (act === activity) {
-                        player?.release()
-                        player = null
+                        teardownPlayer(deferRelease = false)
+                        flushPendingReleases()
                     }
                 }
 
@@ -180,18 +220,57 @@ class NativePlayerView(
 
     override fun getView(): View = container
 
+    private fun teardownPlayer(deferRelease: Boolean) {
+        val exoPlayer = player
+        player = null
+
+        val listener = playerListener
+        playerListener = null
+
+        try {
+            loudnessEnhancer?.release()
+        } catch (_: Exception) {}
+        loudnessEnhancer = null
+
+        // Silence audio and detach listeners first so no stale state events
+        // or audio bleed occur before SurfaceFlinger removes the video layer.
+        if (exoPlayer != null) {
+            if (listener != null) {
+                try {
+                    exoPlayer.removeListener(listener)
+                } catch (_: Exception) {}
+            }
+            try {
+                exoPlayer.volume = 0f
+                exoPlayer.playWhenReady = false
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error stopping ExoPlayer during teardown", e)
+            }
+        }
+
+        playerView.visibility = View.GONE
+        playerView.player = null
+        playerView.keepScreenOn = false
+
+        if (exoPlayer != null) {
+            if (deferRelease) {
+                scheduleDeferredRelease(exoPlayer)
+            } else {
+                releaseSafely(exoPlayer, "releasing")
+            }
+        }
+    }
+
     override fun dispose() {
         Log.d(TAG, "Disposing NativePlayerView $viewId")
         lifecycleCallbacks?.let {
             getActivity(context)?.application?.unregisterActivityLifecycleCallbacks(it)
         }
+        lifecycleCallbacks = null
         methodChannel.setMethodCallHandler(null)
-        try {
-            loudnessEnhancer?.release()
-        } catch (_: Exception) {}
-        loudnessEnhancer = null
-        player?.release()
-        player = null
+        teardownPlayer(deferRelease = true)
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -412,8 +491,7 @@ class NativePlayerView(
                 ))
             }
             "dispose" -> {
-                player?.release()
-                player = null
+                teardownPlayer(deferRelease = true)
                 result.success(true)
             }
             else -> result.notImplemented()
@@ -551,6 +629,9 @@ class NativePlayerView(
         // --- Setup / Reuse ExoPlayer ---
         var exoPlayer = player
         if (exoPlayer == null) {
+            flushPendingReleases()
+            playerView.visibility = View.VISIBLE
+            playerView.keepScreenOn = true
             val (minBufMs, maxBufMs, playBufMs, rebufMs) = when (bufferMode) {
                 "Fast Load" -> listOf(5_000, 20_000, 500, 1_000)
                 "High Stability" -> listOf(30_000, 90_000, 3_000, 5_000)
@@ -602,7 +683,7 @@ class NativePlayerView(
             playerView.player = exoPlayer
 
             // Add player listeners
-            exoPlayer.addListener(object : Player.Listener {
+            val listener = object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
                     Log.e(TAG, "Playback error: ${error.errorCodeName} - ${error.message}", error)
                     
@@ -717,7 +798,9 @@ class NativePlayerView(
                         ))
                     }
                 }
-            })
+            }
+            playerListener = listener
+            exoPlayer.addListener(listener)
         } else {
             // Stop and reset for new media source
             exoPlayer.stop()
