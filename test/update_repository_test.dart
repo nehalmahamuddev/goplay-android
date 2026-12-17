@@ -153,6 +153,36 @@ void main() {
         equals('https://github.com/${AppConstants.githubOwner}/${AppConstants.githubRepo}/releases/download/v2.3.4/goplay.apk'),
       );
     });
+
+    test('fromAtomFeed extracts tag, publishedAt, and all changelog bullets', () {
+      const atom = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1438625577/v2.6.2</id>
+    <updated>2026-12-17T14:44:36Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/nehalmahamuddev/goplay-android/releases/tag/v2.6.2"/>
+    <title>GoPlay v2.6.2</title>
+    <content type="html">&lt;p&gt;• Updated Live Events: Improved live events feed.&lt;br&gt;
+• Home Page Performance Boost: Faster loading.&lt;br&gt;
+• Improved Playlists: Refined layout.&lt;/p&gt;</content>
+  </entry>
+</feed>''';
+
+      final info = UpdateInfo.fromAtomFeed(atom);
+      expect(info, isNotNull);
+      expect(info!.latestVersion, equals('2.6.2'));
+      expect(info.publishedAt, equals(DateTime.utc(2026, 12, 17, 14, 44, 36)));
+      expect(info.releaseNotes, [
+        'Updated Live Events: Improved live events feed.',
+        'Home Page Performance Boost: Faster loading.',
+        'Improved Playlists: Refined layout.',
+      ]);
+      expect(
+        info.apkUrl,
+        equals('https://github.com/${AppConstants.githubOwner}/${AppConstants.githubRepo}/releases/download/v2.6.2/goplay.apk'),
+      );
+    });
   });
 
   group('UpdateState - isManualCheck tracking', () {

@@ -263,7 +263,9 @@ class UpdateDialog extends ConsumerWidget {
 
             // Release Notes list
             ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 130),
+              constraints: BoxConstraints(
+                maxHeight: (MediaQuery.sizeOf(context).height * 0.34).clamp(180.0, 320.0),
+              ),
               child: Scrollbar(
                 thumbVisibility: true,
                 child: SingleChildScrollView(
@@ -287,16 +289,11 @@ class UpdateDialog extends ConsumerWidget {
                               ),
                             ),
                             Expanded(
-                              // Release notes are server-supplied and of
-                              // unbounded length; cap them so a long note
-                              // cannot blow out the 130px scroll region.
                               child: Text(
                                 note,
                                 style: GoPlayType.body.copyWith(
                                   color: cs.onSurface,
                                 ),
-                                maxLines: 6,
-                                overflow: TextOverflow.ellipsis,
                               ),
                             ),
                           ],

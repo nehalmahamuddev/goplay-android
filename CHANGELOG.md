@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.3] - 2026-12-17
+
+• Faster Live Events Feed: Upgraded the live events client to the new edge endpoint with smart ETag caching and smoother background polling.
+• Complete Update Changelogs: Added a rate-limit-proof GitHub Atom feed fallback and expanded the update popup so all release notes display cleanly without truncation.
+
+---
+
 ## [2.6.2] - 2026-12-17
 
 • Updated Live Events: Improved live events feed so matches load properly and every event server works reliably.

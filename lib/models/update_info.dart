@@ -61,24 +61,101 @@ class UpdateInfo {
 
     // 3. Parse Release Notes from Body & check for mandatory flag
     final body = json['body'] as String? ?? '';
+    final parsed = parseReleaseNotes(body);
+
+    final publishedAtStr = json['published_at'] as String?;
+    final publishedAt = publishedAtStr != null
+        ? DateTime.tryParse(publishedAtStr) ?? DateTime.now()
+        : DateTime.now();
+
+    return UpdateInfo(
+      latestVersion: cleanVersion.isNotEmpty ? cleanVersion : tagName,
+      minimumVersion: '1.0.0',
+      forceUpdate: parsed.isForce,
+      apkUrl: apkDownloadUrl,
+      releaseNotes: parsed.notes,
+      publishedAt: publishedAt,
+    );
+  }
+
+  /// Parses GitHub's `/releases.atom` feed (no API rate limits) to extract the
+  /// latest release tag, published date, and full changelog bullets.
+  static UpdateInfo? fromAtomFeed(String xml) {
+    final entryMatch = RegExp(r'<entry>([\s\S]*?)</entry>').firstMatch(xml);
+    if (entryMatch == null) return null;
+    final entry = entryMatch.group(1) ?? '';
+
+    String? tag;
+    final linkMatch = RegExp(r'href="[^"]*/releases/tag/([^"]+)"').firstMatch(entry);
+    if (linkMatch != null) {
+      tag = Uri.decodeComponent(linkMatch.group(1) ?? '').trim();
+    } else {
+      final idMatch = RegExp(r'<id>[^<]*/([^/<]+)</id>').firstMatch(entry);
+      if (idMatch != null) {
+        tag = (idMatch.group(1) ?? '').trim();
+      }
+    }
+    if (tag == null || tag.isEmpty) return null;
+
+    DateTime? publishedAt;
+    final updatedMatch = RegExp(r'<updated>([^<]+)</updated>').firstMatch(entry);
+    if (updatedMatch != null) {
+      publishedAt = DateTime.tryParse((updatedMatch.group(1) ?? '').trim());
+    }
+
+    var bodyText = '';
+    final contentMatch = RegExp(r'<content[^>]*>([\s\S]*?)</content>').firstMatch(entry);
+    if (contentMatch != null) {
+      bodyText = _htmlToPlainLines(contentMatch.group(1) ?? '');
+    }
+
+    final parsed = parseReleaseNotes(bodyText);
+    return UpdateInfo.fromTag(
+      tag: tag,
+      releaseNotes: parsed.notes,
+      isForce: parsed.isForce,
+      publishedAt: publishedAt,
+    );
+  }
+
+  static String _htmlToPlainLines(String encodedHtml) {
+    var s = encodedHtml
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&apos;', "'")
+        .replaceAll('&amp;', '&');
+    s = s
+        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'</(p|li|h[1-6]|div)>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<[^>]+>'), '');
+    return s;
+  }
+
+  /// Shared release-note normalizer used by both REST API and Atom feed parsers.
+  static ({List<String> notes, bool isForce}) parseReleaseNotes(String body) {
     final bodyUpper = body.toUpperCase();
-    final isForce = bodyUpper.contains('[MANDATORY]') || bodyUpper.contains('[FORCE_UPDATE]');
+    final isForce =
+        bodyUpper.contains('[MANDATORY]') || bodyUpper.contains('[FORCE_UPDATE]');
 
     final notes = <String>[];
     for (final rawLine in body.split('\n')) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
-      // Skip markdown headers or dividers
-      if (line.startsWith('##') || line.startsWith('---') || line.startsWith('===')) continue;
-      // Clean bullet points
+      if (line.startsWith('#') || line.startsWith('---') || line.startsWith('===')) {
+        continue;
+      }
       var cleaned = line;
       if (cleaned.startsWith('•') || cleaned.startsWith('-') || cleaned.startsWith('*')) {
         cleaned = cleaned.substring(1).trim();
       }
-      // Remove markdown links e.g. [text](url) -> text
-      cleaned = cleaned.replaceAllMapped(RegExp(r'\[(.*?)\]\(.*?\)'), (m) => m[1] ?? '');
-      // Filter out [MANDATORY] / [FORCE_UPDATE] tag indicators from display notes list
-      final upperCleaned = cleaned.toUpperCase().trim();
+      cleaned = cleaned.replaceAllMapped(
+        RegExp(r'\[(.*?)\]\(.*?\)'),
+        (m) => m[1] ?? '',
+      );
+      cleaned = cleaned.replaceAll('**', '').trim();
+      final upperCleaned = cleaned.toUpperCase();
       if (upperCleaned == '[MANDATORY]' || upperCleaned == '[FORCE_UPDATE]') {
         continue;
       }
@@ -90,20 +167,7 @@ class UpdateInfo {
     if (notes.isEmpty) {
       notes.add('Bug fixes and performance improvements.');
     }
-
-    final publishedAtStr = json['published_at'] as String?;
-    final publishedAt = publishedAtStr != null
-        ? DateTime.tryParse(publishedAtStr) ?? DateTime.now()
-        : DateTime.now();
-
-    return UpdateInfo(
-      latestVersion: cleanVersion.isNotEmpty ? cleanVersion : tagName,
-      minimumVersion: '1.0.0',
-      forceUpdate: isForce,
-      apkUrl: apkDownloadUrl,
-      releaseNotes: notes,
-      publishedAt: publishedAt,
-    );
+    return (notes: notes, isForce: isForce);
   }
 
   /// Factory constructor when resolving tag directly from GitHub web redirect.

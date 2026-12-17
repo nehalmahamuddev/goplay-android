@@ -54,6 +54,13 @@ void main() {
       expect(c.livePollInterval, const Duration(seconds: 15)); // clamped
       expect(c.enabled, isTrue);
       expect(EventsApiConfig.fromJson(null), const EventsApiConfig.defaults());
+      expect(EventsApiConfig.defaults().baseUrl, 'https://events.nehal.bond');
+      expect(
+        EventsApiConfig.fromJson({
+          'base_url': 'https://goplay-events-api.nehaldiu.workers.dev/',
+        }).baseUrl,
+        'https://events.nehal.bond',
+      );
     });
   });
 
@@ -201,6 +208,33 @@ void main() {
       await c.fetchStreams('evt_1', serverResolve: true);
       expect(adapter.requests[0].queryParameters, isEmpty);
       expect(adapter.requests[1].queryParameters, {'resolve': 1});
+    });
+
+    test('fetchActiveEvents sends If-None-Match and handles 304 Not Modified', () async {
+      var call = 0;
+      final adapter = _FakeAdapter((req) {
+        call++;
+        if (call == 1) {
+          return ResponseBody.fromString(
+            _fixture('events_active.json'),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+              'etag': ['W/"abc-3"'],
+            },
+          );
+        }
+        expect(req.headers['If-None-Match'], 'W/"abc-3"');
+        return ResponseBody.fromString('', 304);
+      });
+      final c = clientWith(adapter);
+      final p1 = await c.fetchActiveEvents(useConditionalEtag: true);
+      expect(p1.notModified, isFalse);
+      expect(p1.events, isNotEmpty);
+
+      final p2 = await c.fetchActiveEvents(useConditionalEtag: true);
+      expect(p2.notModified, isTrue);
+      expect(p2.events, isEmpty);
     });
   });
 }

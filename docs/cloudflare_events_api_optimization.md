@@ -1,5 +1,11 @@
 # GoGoPlay Events API — Cloudflare Free Plan Optimization Guide
 
+> **Status (2026-12-17): Implemented & Deployed**
+> - Deployed optimized `goplay-events-api` to Cloudflare (`sha256: e3bc1149...`), synced `D:\Poject\@REA\goplay-events-api\src\index.js`.
+> - Attached custom domain `https://events.nehal.bond` directly to `goplay-events-api` (activating `caches.default`), with zone Rate Limiting (`30 req / 10s` per IP) and Cache Rules on `nehal.bond`. *(Note: manual proxied CNAME to a Worker Custom Domain/`workers.dev` returns Cloudflare 522, so `events.nehal.bond` is a native Worker Custom Domain; `goplay-events-api.nehaldiu.workers.dev` remains active as well.)*
+> - Updated GoPlay Flutter client (`EventsApiConfig`, `EventsApiClient`, `WorkerEventsRepository`, `EventsNotifier`) to `https://events.nehal.bond`, `If-None-Match` / `304 Not Modified`, and `60s` live / `120s` list polling with `±10%` jitter.
+> - Measured post-deploy Worker `cpuTimeP50`: **`0.94 ms`** (`939 µs`, down from `17.4 ms`), `72` requests -> `13` subrequests, `26 ms` cached response.
+
 Captured from live inspection of `goplay-events-api` via Cloudflare MCP (`workersInvocationsAdaptive`, Worker source/settings, KV & Zones) and the Flutter client (`lib/providers/events_api_providers.dart`, `lib/services/events_api/`).
 
 ---

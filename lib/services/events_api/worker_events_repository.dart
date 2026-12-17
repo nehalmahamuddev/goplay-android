@@ -20,9 +20,22 @@ class WorkerEventsRepository {
   EventsSnapshot? readSnapshot() => _store.read();
 
   /// Fetches fresh events from the Worker and persists them.
+  /// When [allowNotModified] is `true`, sends `If-None-Match` and returns `null`
+  /// on HTTP 304 so callers skip state updates and disk writes.
   /// Throws `EventsApiException` on failure.
+  Future<List<SportEvent>?> fetchConditional() async {
+    final page = await _client.fetchActiveEvents(useConditionalEtag: true);
+    if (page.notModified) return null;
+    final events = page.events
+        .map((dto) => dto.toSportEvent())
+        .toList(growable: false);
+    await _store.write(events, page.fetchedAt);
+    return events;
+  }
+
+  /// Fetches a full event list unconditionally and persists it.
   Future<List<SportEvent>> fetchFresh() async {
-    final page = await _client.fetchActiveEvents();
+    final page = await _client.fetchActiveEvents(useConditionalEtag: false);
     final events = page.events
         .map((dto) => dto.toSportEvent())
         .toList(growable: false);

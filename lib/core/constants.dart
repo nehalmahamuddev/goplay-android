@@ -49,7 +49,7 @@ class AppConstants {
 
   // App Info
   static const String appName = 'GoPlay';
-  static const String appVersion = '2.6.2';
+  static const String appVersion = '2.6.3';
   
   // Community & Social Links
   static const String telegramCommunityUrl = 'https://t.me/goplaycommunity';
@@ -64,5 +64,7 @@ class AppConstants {
       'https://api.github.com/repos/$githubOwner/$githubRepo/releases/latest';
   static const String githubLatestWebReleaseUrl =
       'https://github.com/$githubOwner/$githubRepo/releases/latest';
+  static const String githubLatestAtomFeedUrl =
+      'https://github.com/$githubOwner/$githubRepo/releases.atom';
 }
 

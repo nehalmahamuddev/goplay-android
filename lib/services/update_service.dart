@@ -53,8 +53,39 @@ class UpdateService {
       // GitHub REST API rate limited (HTTP 403), network error, or offline -> proceed to GitHub Web fallback
     }
 
-    // 2. Fallback: Direct GitHub Web Redirect (Zero rate limits, zero middleman)
+    // 2. Fallback 1: GitHub Releases Atom feed (zero API rate limits, keeps full changelog)
+    final atomInfo = await fetchLatestReleaseFromAtomFeed();
+    if (atomInfo != null) {
+      return atomInfo;
+    }
+
+    // 3. Fallback 2: Direct GitHub Web Redirect
     return fetchLatestReleaseFromWebRedirect();
+  }
+
+  /// Fetches the latest release tag, published date, and full release notes
+  /// from GitHub's public `/releases.atom` feed (immune to REST API 403 limits).
+  Future<UpdateInfo?> fetchLatestReleaseFromAtomFeed() async {
+    try {
+      final response = await _dio.get<String>(
+        AppConstants.githubLatestAtomFeedUrl,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {
+            'Accept': 'application/atom+xml, application/xml, text/xml',
+            'User-Agent': 'GoPlay-App/${AppConstants.appVersion}',
+            'Cache-Control': 'no-cache',
+            'Pragma': 'no-cache',
+          },
+        ),
+      );
+      if (response.statusCode == 200 && response.data != null) {
+        return UpdateInfo.fromAtomFeed(response.data!);
+      }
+    } catch (_) {
+      // Fall through to web redirect fallback
+    }
+    return null;
   }
 
   /// Fallback mechanism that checks GitHub's public web release redirect.

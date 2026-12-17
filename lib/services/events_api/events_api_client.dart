@@ -7,9 +7,17 @@ import 'events_api_exception.dart';
 
 /// Result of an events list call.
 class EventsPage {
-  const EventsPage({required this.events, required this.fetchedAt});
+  const EventsPage({
+    required this.events,
+    required this.fetchedAt,
+    this.notModified = false,
+  });
   final List<EventDto> events;
   final DateTime fetchedAt;
+
+  /// `true` when the server answered `304 Not Modified` for our `If-None-Match`
+  /// ETag; callers should keep their existing event list without rewriting cache.
+  final bool notModified;
 }
 
 /// Thin Dio client for the GoGoPlay Events Worker. Knows only the HTTP
@@ -33,14 +41,50 @@ class EventsApiClient {
 
   final EventsApiConfig _config;
   final Dio _dio;
+  final Map<String, String> _etags = {};
 
   /// `GET /api/v1/events/active` – every visible live + upcoming event.
-  Future<EventsPage> fetchActiveEvents({CancelToken? cancelToken}) async {
-    final data = await _get(
-      '/api/v1/events/active',
-      query: {'limit': 500, 'tz': _config.timezone},
-      cancelToken: cancelToken,
-    );
+  /// When [useConditionalEtag] is `true` and a prior `ETag` is held, sends
+  /// `If-None-Match` and returns `EventsPage(..., notModified: true)` on HTTP 304.
+  Future<EventsPage> fetchActiveEvents({
+    bool useConditionalEtag = false,
+    CancelToken? cancelToken,
+  }) async {
+    const path = '/api/v1/events/active';
+    final query = {'limit': 500, 'tz': _config.timezone};
+    final cacheKey = '$path?tz=${_config.timezone}';
+    final priorEtag = useConditionalEtag ? _etags[cacheKey] : null;
+
+    final Response<dynamic> res;
+    try {
+      res = await _dio.get<dynamic>(
+        path,
+        queryParameters: query,
+        options: Options(
+          headers: {'If-None-Match': ?priorEtag},
+          validateStatus: (status) =>
+              status != null && ((status >= 200 && status < 300) || status == 304),
+        ),
+        cancelToken: cancelToken,
+      );
+    } on DioException catch (e) {
+      throw _mapDioError(e);
+    }
+
+    if (res.statusCode == 304) {
+      return EventsPage(
+        events: const [],
+        fetchedAt: DateTime.now().toUtc(),
+        notModified: true,
+      );
+    }
+
+    final etag = res.headers.value('etag')?.trim();
+    if (etag != null && etag.isNotEmpty) {
+      _etags[cacheKey] = etag;
+    }
+
+    final data = _extractDataList(res);
     final events = <EventDto>[];
     for (final row in data) {
       if (row is! Map) continue;
@@ -91,6 +135,10 @@ class EventsApiClient {
       throw _mapDioError(e);
     }
 
+    return _extractDataList(res);
+  }
+
+  List<dynamic> _extractDataList(Response<dynamic> res) {
     final body = res.data;
     if (body is! Map || body['success'] != true) {
       throw EventsApiException(

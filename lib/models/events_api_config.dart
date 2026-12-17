@@ -5,8 +5,9 @@ import 'package:flutter/foundation.dart';
 /// the base URL, kill-switch and optional API key can change without a release.
 @immutable
 class EventsApiConfig {
-  static const String defaultBaseUrl =
+  static const String legacyWorkersDevBaseUrl =
       'https://goplay-events-api.nehaldiu.workers.dev';
+  static const String defaultBaseUrl = 'https://events.nehal.bond';
   static const String defaultTimezone = 'Asia/Dhaka';
 
   /// Master switch. When `false` the app uses the legacy direct-PlayZ path.
@@ -37,8 +38,8 @@ class EventsApiConfig {
     this.baseUrl = defaultBaseUrl,
     this.apiKey,
     this.timezone = defaultTimezone,
-    this.listPollInterval = const Duration(seconds: 60),
-    this.livePollInterval = const Duration(seconds: 30),
+    this.listPollInterval = const Duration(seconds: 120),
+    this.livePollInterval = const Duration(seconds: 60),
   });
 
   const EventsApiConfig.defaults() : this();
@@ -46,16 +47,21 @@ class EventsApiConfig {
   factory EventsApiConfig.fromJson(Map<String, dynamic>? json) {
     if (json == null) return const EventsApiConfig.defaults();
     final rawBase = (json['base_url'] as String?)?.trim() ?? '';
+    final normalizedBase = _normalizeBase(rawBase);
+    final effectiveBase = (normalizedBase.isEmpty ||
+            normalizedBase == legacyWorkersDevBaseUrl)
+        ? defaultBaseUrl
+        : normalizedBase;
     final rawKey = (json['api_key'] as String?)?.trim();
     final rawTz = (json['timezone'] as String?)?.trim() ?? '';
     return EventsApiConfig(
       enabled: json['enabled'] as bool? ?? true,
       allowLegacyFallback: json['allow_legacy_fallback'] as bool? ?? false,
-      baseUrl: _normalizeBase(rawBase.isEmpty ? defaultBaseUrl : rawBase),
+      baseUrl: effectiveBase,
       apiKey: (rawKey == null || rawKey.isEmpty) ? null : rawKey,
       timezone: rawTz.isEmpty ? defaultTimezone : rawTz,
-      listPollInterval: _seconds(json['list_poll_seconds'], 60, min: 15),
-      livePollInterval: _seconds(json['live_poll_seconds'], 30, min: 15),
+      listPollInterval: _seconds(json['list_poll_seconds'], 120, min: 15),
+      livePollInterval: _seconds(json['live_poll_seconds'], 60, min: 15),
     );
   }
 

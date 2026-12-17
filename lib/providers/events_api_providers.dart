@@ -49,6 +49,7 @@ class EventsNotifier extends AsyncNotifier<List<SportEvent>> {
   static const Duration _maxSnapshotAge = Duration(hours: 12);
   static const Duration _maxBackoff = Duration(minutes: 5);
 
+  final math.Random _jitterRng = math.Random();
   Timer? _timer;
   bool _inFlight = false;
   bool _builtOnce = false;
@@ -170,8 +171,13 @@ class EventsNotifier extends AsyncNotifier<List<SportEvent>> {
     final hasLive = (state.value ?? const <SportEvent>[]).any((e) => e.isLive);
     final base = hasLive ? cfg.livePollInterval : cfg.listPollInterval;
     final factor = math.pow(2, math.min(_failures, 4)).toInt();
-    var delay = base * factor;
-    if (delay > _maxBackoff) delay = _maxBackoff;
+    var delayMs = base.inMilliseconds * factor;
+    if (delayMs > _maxBackoff.inMilliseconds) {
+      delayMs = _maxBackoff.inMilliseconds;
+    }
+    // ±10% jitter avoids synchronized polling bursts across clients.
+    final jitterFactor = 0.9 + (_jitterRng.nextDouble() * 0.2);
+    final delay = Duration(milliseconds: (delayMs * jitterFactor).round());
 
     _timer = Timer(delay, () async {
       if (!ref.mounted) return;
@@ -184,9 +190,17 @@ class EventsNotifier extends AsyncNotifier<List<SportEvent>> {
     if (_inFlight || !ref.mounted) return;
     _inFlight = true;
     try {
-      final fresh = await repo.fetchFresh();
+      // Only send If-None-Match when we already hold events in memory.
+      final hasCurrent = state.value != null && state.value!.isNotEmpty;
+      final fresh = hasCurrent
+          ? await repo.fetchConditional()
+          : await repo.fetchFresh();
       if (!ref.mounted) return;
       _markSuccess();
+      if (fresh == null) {
+        debugPrint('EventsNotifier: 304 Not Modified (unchanged)');
+        return;
+      }
       final current = state.value;
       if (current == null || !_sameEvents(current, fresh)) {
         state = AsyncData(fresh);
