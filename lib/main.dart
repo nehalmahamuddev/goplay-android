@@ -156,7 +156,7 @@ Future<void> _openSafeBox(String boxName) async {
 Future<void> _initSupabase() async {
   try {
     await Supabase.initialize(
-      url: AppConstants.supabaseUrl,
+      url: AppConstants.effectiveSupabaseUrl,
       publishableKey: AppConstants.supabaseAnonKey,
     );
   } catch (e) {

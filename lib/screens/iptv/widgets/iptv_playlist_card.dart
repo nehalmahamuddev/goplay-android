@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../../core/theme.dart';
 import '../../../core/typography.dart';
+import '../../../models/app_theme_options.dart';
 import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
 import '../../../providers/theme_provider.dart';
@@ -13,10 +15,15 @@ import 'iptv_home_dialogs.dart';
 import 'iptv_svg_icon.dart';
 
 /// Card component representing an imported IPTV playlist (drag/select handle,
-/// playlist title, date & channel count metadata, source URL, stale badge, and options menu).
-/// Matches the APK's per-playlist `progressLoading` sync indicator and `showExpiredDialog` pattern.
+/// procedural circle avatar + initials with zero network/bitmap cost,
+/// playlist title, date & channel count metadata, source URL, stale/EPG/sync
+/// badges, and options menu).
 class IptvPlaylistCard extends ConsumerStatefulWidget {
   final IptvPlaylist playlist;
+
+  /// Optional pre-computed Home summary from [iptvHomePlaylistSummariesProvider].
+  /// When provided, avoids per-card initials/date/label/stale recomputation.
+  final IptvPlaylistSummary? summary;
   final bool isGrid;
   final int? index;
   final bool selectionMode;
@@ -27,6 +34,7 @@ class IptvPlaylistCard extends ConsumerStatefulWidget {
   const IptvPlaylistCard({
     super.key,
     required this.playlist,
+    this.summary,
     this.isGrid = false,
     this.index,
     this.selectionMode = false,
@@ -40,8 +48,80 @@ class IptvPlaylistCard extends ConsumerStatefulWidget {
 }
 
 class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
+  static const List<Color> _kAvatarColors = [
+    Color(0xFFE58344),
+    Color(0xFFDE6251),
+    Color(0xFF4A90E2),
+    Color(0xFF5B9E77),
+    Color(0xFF9B51E0),
+    Color(0xFFE6A23C),
+    Color(0xFF3AAFA9),
+  ];
+
+  static final RegExp _kBadStatePrefixRegex = RegExp(r'^Bad state:\s*');
+
+  static const BorderRadius _kCardRadius = BorderRadius.all(Radius.circular(12));
+  static const RoundedRectangleBorder _kCardShape =
+      RoundedRectangleBorder(borderRadius: _kCardRadius);
+  static const BorderRadius _kBadgeRadius = BorderRadius.all(Radius.circular(4));
+  static const EdgeInsets _kBadgePadding =
+      EdgeInsets.symmetric(horizontal: 6, vertical: 2);
+  static const RoundedRectangleBorder _kMenuShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.all(Radius.circular(14)),
+  );
+  static const BoxConstraints _kMenuConstraints = BoxConstraints(minWidth: 200);
+  static const EdgeInsets _kMenuPadding = EdgeInsets.symmetric(vertical: 6);
+  static final ButtonStyle _kMenuButtonStyle = IconButton.styleFrom(
+    minimumSize: const Size(48, 48),
+    fixedSize: const Size(48, 48),
+    tapTargetSize: MaterialTapTargetSize.padded,
+  );
+
+  static const TextStyle _kAvatarTextStyle = TextStyle(
+    fontFamily: GoPlayType.family,
+    fontSize: GoPlayType.md,
+    fontWeight: FontWeight.w700,
+    height: GoPlayType.leadingFlat,
+    color: Colors.white,
+  );
+
+  static const TextStyle _kSyncErrorTextStyle = TextStyle(
+    fontFamily: GoPlayType.family,
+    fontSize: GoPlayType.xs,
+    fontWeight: FontWeight.w500,
+    height: GoPlayType.leadingSnug,
+    color: GoPlayTheme.error,
+  );
+
+  static const Widget _kSyncErrorBadge = _StatusBadge(
+    label: 'SYNC ERROR',
+    backgroundColor: Color(0x1EEF4444),
+    textColor: GoPlayTheme.error,
+  );
+
+  static const Widget _kStaleBadge = _StatusBadge(
+    label: 'STALE',
+    backgroundColor: Color(0x1CF59E0B),
+    textColor: Color(0xFFF59E0B),
+  );
+
   final GlobalKey<PopupMenuButtonState<String>> _menuKey =
       GlobalKey<PopupMenuButtonState<String>>();
+
+  // Memoized card metadata — recomputed only when playlist/summary changes.
+  late Color _avatarColor;
+  late String _initials;
+  late String _dateAndCountText;
+  late String _sourceSubtitle;
+  late bool _hasSubtitle;
+  late bool _isStale;
+  late bool _hasPlaylistEpg;
+  late bool _canResync;
+  late bool _hasUrl;
+
+  // Cached border painter — avoids reallocating Path/Gradient/Paint on repaints.
+  _PlaylistCardBorderPainter? _borderPainter;
+  Color? _lastBorderColor;
 
   IptvPlaylist get playlist => widget.playlist;
   bool get isGrid => widget.isGrid;
@@ -51,6 +131,67 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
   VoidCallback? get onToggleSelect => widget.onToggleSelect;
   VoidCallback? get onLongPress => widget.onLongPress;
 
+  @override
+  void initState() {
+    super.initState();
+    _recomputeMetadata();
+  }
+
+  @override
+  void didUpdateWidget(covariant IptvPlaylistCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final summaryChanged = widget.summary != oldWidget.summary ||
+        widget.playlist.url != oldWidget.playlist.url;
+    final playlistChanged = widget.summary == null &&
+        !identical(widget.playlist, oldWidget.playlist);
+    if (summaryChanged || playlistChanged) {
+      _recomputeMetadata();
+    }
+  }
+
+  void _recomputeMetadata() {
+    final s = widget.summary;
+    if (s != null) {
+      _avatarColor = _kAvatarColors[s.avatarColorIndex % _kAvatarColors.length];
+      _initials = s.initials;
+      final dateStr = s.lastSync != null
+          ? IptvPlaylistSummary.formatShortDate(s.lastSync!)
+          : s.formattedAddedDate;
+      _dateAndCountText = '$dateStr • ${s.channelCount} ch';
+      _sourceSubtitle = s.displaySourceLabel;
+      _hasSubtitle = _sourceSubtitle.trim().isNotEmpty;
+      _isStale = s.hasRemoteEndpoint && s.lastSync != null && !s.isCacheFresh;
+      _hasPlaylistEpg = s.hasEpg;
+      _canResync = s.canResync;
+      _hasUrl = playlist.url.trim().isNotEmpty;
+      return;
+    }
+
+    final p = widget.playlist;
+    _avatarColor = _kAvatarColors[p.name.hashCode.abs() % _kAvatarColors.length];
+    _initials = IptvPlaylistSummary.computeInitials(p.name);
+    final dateStr = IptvPlaylistSummary.formatShortDate(p.lastSync ?? p.addedAt);
+    _dateAndCountText = '$dateStr • ${p.effectiveChannelCount} ch';
+    _sourceSubtitle = p.displaySourceLabel;
+    _hasSubtitle = _sourceSubtitle.trim().isNotEmpty;
+    _isStale = p.hasRemoteEndpoint && p.lastSync != null && !p.isCacheFresh;
+    _hasPlaylistEpg = p.epgUrl != null && p.epgUrl!.trim().isNotEmpty;
+    _canResync = p.canResync;
+    _hasUrl = p.url.trim().isNotEmpty;
+  }
+
+  _PlaylistCardBorderPainter _borderPainterFor(Color borderColor) {
+    if (_borderPainter == null || _lastBorderColor != borderColor) {
+      _lastBorderColor = borderColor;
+      _borderPainter = _PlaylistCardBorderPainter(
+        borderColor: borderColor,
+        radius: 12.0,
+        strokeWidth: 1.5,
+      );
+    }
+    return _borderPainter!;
+  }
+
   void _handleCardTap(BuildContext context) {
     HapticFeedback.selectionClick();
     if (selectionMode) {
@@ -58,38 +199,6 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
     } else {
       IptvChannelBrowserSheet.show(context, playlist);
     }
-  }
-
-  Color _getAvatarColor(String name) {
-    const colors = [
-      Color(0xFFE58344),
-      Color(0xFFDE6251),
-      Color(0xFF4A90E2),
-      Color(0xFF5B9E77),
-      Color(0xFF9B51E0),
-      Color(0xFFE6A23C),
-      Color(0xFF3AAFA9),
-    ];
-    return colors[name.hashCode.abs() % colors.length];
-  }
-
-  static final RegExp _kWhitespaceRegex = RegExp(r'\s+');
-
-  String _getInitials(String name) {
-    final clean = name.trim();
-    if (clean.isEmpty) return 'P';
-    final parts = clean.split(_kWhitespaceRegex);
-    if (parts.length >= 2 && parts[0].isNotEmpty && parts[1].isNotEmpty) {
-      return '${parts[0][0]}${parts[1][0]}'.toUpperCase();
-    }
-    return clean.substring(0, 1).toUpperCase();
-  }
-
-  String _formatDate(DateTime dt) {
-    final day = dt.day.toString().padLeft(2, '0');
-    final month = dt.month.toString().padLeft(2, '0');
-    final year = dt.year.toString();
-    return '$day/$month/$year';
   }
 
   Future<void> _syncWithProgress(BuildContext context) async {
@@ -101,7 +210,9 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Sync failed: ${e.toString().replaceFirst(RegExp(r'^Bad state:\s*'), '')}'),
+            content: Text(
+              'Sync failed: ${e.toString().replaceFirst(_kBadStatePrefixRegex, '')}',
+            ),
             backgroundColor: GoPlayTheme.error,
             behavior: SnackBarBehavior.floating,
           ),
@@ -137,7 +248,10 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
               ),
               title: Text(
                 'Rename Playlist',
-                style: TextStyle(color: themeMode.onSurfaceColor, fontWeight: FontWeight.bold),
+                style: TextStyle(
+                  color: themeMode.onSurfaceColor,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
               content: TextField(
                 controller: controller,
@@ -157,7 +271,10 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.of(ctx).pop(null),
-                  child: Text('CANCEL', style: TextStyle(color: themeMode.onSurfaceMutedColor)),
+                  child: Text(
+                    'CANCEL',
+                    style: TextStyle(color: themeMode.onSurfaceMutedColor),
+                  ),
                 ),
                 ElevatedButton(
                   onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
@@ -278,42 +395,81 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
   Widget build(BuildContext context) {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
-    final syncState = ref.watch(
-      iptvPlaylistSyncStatesProvider.select((m) => m[playlist.id]),
-    );
-    final isSyncing = syncState?.isSyncing ?? false;
-    final syncError = syncState?.error;
-    final avatarColor = _getAvatarColor(playlist.name);
-    final initials = _getInitials(playlist.name);
-    final dateStr = _formatDate(playlist.lastSync ?? playlist.addedAt);
+    final syncState = ref.watch(iptvPlaylistSyncStateProvider(playlist.id));
+    final hasLoadedEpg = ref.watch(iptvPlaylistHasEpgProvider(playlist.id));
 
-    final hasEpg = playlist.epgUrl != null && playlist.epgUrl!.trim().isNotEmpty;
-    final sourceSubtitle = playlist.displaySourceLabel;
-    final hasSubtitle = sourceSubtitle.trim().isNotEmpty;
-    final isStale = playlist.hasRemoteEndpoint &&
-        playlist.lastSync != null &&
-        !playlist.isCacheFresh;
+    final isSyncing = syncState.isSyncing;
+    final syncError = syncState.error;
+    final hasEpg = _hasPlaylistEpg || hasLoadedEpg;
+
     final selectedHighlight = selectionMode && isSelected;
     final cardBgColor = selectedHighlight
         ? accentColor.color.withValues(alpha: 0.14)
         : themeMode.cardColor;
-    final borderColor = selectedHighlight
-        ? accentColor.color
-        : themeMode.dividerColor;
-    const cardRadius = BorderRadius.all(Radius.circular(12));
+    final borderColor =
+        selectedHighlight ? accentColor.color : themeMode.dividerColor;
+    final mutedDragColor = themeMode.onSurfaceMutedColor.withAlpha(140);
+
+    Widget? trailingMenu;
+    if (!selectionMode) {
+      final menuButton = TvFocusable(
+        isCircle: true,
+        excludeChildFocus: true,
+        semanticLabel: 'Playlist Options',
+        onTap: () => _menuKey.currentState?.showButtonMenu(),
+        child: PopupMenuButton<String>(
+          key: _menuKey,
+          icon: IptvSvgIcon(
+            IptvSvgIcons.moreVertical,
+            color: themeMode.onSurfaceMutedColor,
+            size: 22,
+          ),
+          iconSize: 22,
+          style: _kMenuButtonStyle,
+          tooltip: 'Playlist Options',
+          color: themeMode.cardColor,
+          surfaceTintColor: Colors.transparent,
+          elevation: 4,
+          shadowColor: const Color(0x59000000),
+          padding: EdgeInsets.zero,
+          constraints: _kMenuConstraints,
+          position: PopupMenuPosition.under,
+          shape: _kMenuShape,
+          menuPadding: _kMenuPadding,
+          onSelected: (val) => _handleMenuAction(context, ref, val),
+          itemBuilder: (ctx) => _buildPopupMenuItems(
+            themeMode: themeMode,
+            accentColor: accentColor.color,
+          ),
+        ),
+      );
+
+      final ambientTheme = Theme.of(context);
+      trailingMenu = Padding(
+        padding: const EdgeInsets.only(right: 4),
+        child: ambientTheme.dividerColor == themeMode.dividerColor
+            ? menuButton
+            : Theme(
+                data: ambientTheme.copyWith(
+                  dividerColor: themeMode.dividerColor,
+                  splashColor: accentColor.color.withValues(alpha: 0.12),
+                  highlightColor: accentColor.color.withValues(alpha: 0.08),
+                ),
+                child: menuButton,
+              ),
+      );
+    }
 
     return Material(
       color: cardBgColor,
-      shape: const RoundedRectangleBorder(borderRadius: cardRadius),
-      clipBehavior: Clip.antiAlias,
+      shape: _kCardShape,
+      // Only clip when the bottom syncing progress bar is active; InkWell
+      // already clips its own splash to _kCardRadius.
+      clipBehavior: isSyncing ? Clip.antiAlias : Clip.none,
       child: CustomPaint(
-        foregroundPainter: _PlaylistCardBorderPainter(
-          borderColor: borderColor,
-          radius: 12.0,
-          strokeWidth: 1.5,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        foregroundPainter: _borderPainterFor(borderColor),
+        child: Stack(
+          alignment: Alignment.centerLeft,
           children: [
             Row(
               crossAxisAlignment: CrossAxisAlignment.center,
@@ -337,8 +493,7 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                                     child: Center(
                                       child: IptvSvgIcon(
                                         IptvSvgIcons.dragHandle,
-                                        color: themeMode.onSurfaceMutedColor
-                                            .withAlpha(140),
+                                        color: mutedDragColor,
                                         size: 22,
                                       ),
                                     ),
@@ -353,26 +508,25 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                             child: Center(
                               child: IptvSvgIcon(
                                 IptvSvgIcons.dragHandle,
-                                color: themeMode.onSurfaceMutedColor
-                                    .withAlpha(140),
+                                color: mutedDragColor,
                                 size: 22,
                               ),
                             ),
                           ),
                   ),
 
-                // 2. Main tappable card body (checkbox in multi-select + avatar + title/meta)
+                // 2. Main tappable card body (checkbox in multi-select + procedural avatar + title/meta)
                 Expanded(
                   child: TvFocusable(
                     excludeChildFocus: true,
-                    borderRadius: cardRadius,
+                    borderRadius: _kCardRadius,
                     onTap: () => _handleCardTap(context),
                     onLongPress: selectionMode ? null : onLongPress,
                     child: InkWell(
                       canRequestFocus: false,
                       onTap: () => _handleCardTap(context),
                       onLongPress: selectionMode ? null : onLongPress,
-                      borderRadius: cardRadius,
+                      borderRadius: _kCardRadius,
                       child: Padding(
                         padding: EdgeInsets.fromLTRB(
                           4,
@@ -402,23 +556,20 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                               const SizedBox(width: 4),
                             ],
 
-                            // Circle Avatar with Initials
-                            Container(
-                              width: 44,
-                              height: 44,
+                            // Procedural Circle Avatar with Initials (zero network/bitmap decode cost)
+                            DecoratedBox(
                               decoration: BoxDecoration(
-                                color: avatarColor,
+                                color: _avatarColor,
                                 shape: BoxShape.circle,
                               ),
-                              alignment: Alignment.center,
-                              child: Text(
-                                initials,
-                                style: const TextStyle(
-                                  fontFamily: GoPlayType.family,
-                                  fontSize: GoPlayType.md,
-                                  fontWeight: FontWeight.w700,
-                                  height: GoPlayType.leadingFlat,
-                                  color: Colors.white,
+                              child: SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: Center(
+                                  child: Text(
+                                    _initials,
+                                    style: _kAvatarTextStyle,
+                                  ),
                                 ),
                               ),
                             ),
@@ -451,7 +602,7 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                                     children: [
                                       Flexible(
                                         child: Text(
-                                          '$dateStr • ${playlist.effectiveChannelCount} ch',
+                                          _dateAndCountText,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
@@ -466,108 +617,26 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                                       ),
                                       if (isSyncing) ...[
                                         const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color:
-                                                accentColor.color.withAlpha(25),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
-                                          ),
-                                          child: Text(
-                                            'SYNCING',
-                                            style: TextStyle(
-                                              fontFamily: GoPlayType.family,
-                                              fontSize: GoPlayType.xs,
-                                              fontWeight: FontWeight.w700,
-                                              letterSpacing:
-                                                  GoPlayType.trackingMeta,
-                                              height: GoPlayType.leadingFlat,
-                                              color: accentColor.color,
-                                            ),
-                                          ),
+                                        _StatusBadge(
+                                          label: 'SYNCING',
+                                          backgroundColor:
+                                              accentColor.color.withAlpha(25),
+                                          textColor: accentColor.color,
                                         ),
                                       ] else if (syncError != null) ...[
                                         const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color:
-                                                GoPlayTheme.error.withAlpha(30),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
-                                          ),
-                                          child: const Text(
-                                            'SYNC ERROR',
-                                            style: TextStyle(
-                                              fontFamily: GoPlayType.family,
-                                              fontSize: GoPlayType.xs,
-                                              fontWeight: FontWeight.w700,
-                                              letterSpacing:
-                                                  GoPlayType.trackingMeta,
-                                              height: GoPlayType.leadingFlat,
-                                              color: GoPlayTheme.error,
-                                            ),
-                                          ),
-                                        ),
-                                      ] else if (isStale) ...[
+                                        _kSyncErrorBadge,
+                                      ] else if (_isStale) ...[
                                         const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFFF59E0B)
-                                                .withAlpha(28),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
-                                          ),
-                                          child: const Text(
-                                            'STALE',
-                                            style: TextStyle(
-                                              fontFamily: GoPlayType.family,
-                                              fontSize: GoPlayType.xs,
-                                              fontWeight: FontWeight.w700,
-                                              letterSpacing:
-                                                  GoPlayType.trackingMeta,
-                                              height: GoPlayType.leadingFlat,
-                                              color: Color(0xFFF59E0B),
-                                            ),
-                                          ),
-                                        ),
+                                        _kStaleBadge,
                                       ],
                                       if (hasEpg) ...[
                                         const SizedBox(width: 8),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color:
-                                                accentColor.color.withAlpha(25),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
-                                          ),
-                                          child: Text(
-                                            'EPG',
-                                            style: TextStyle(
-                                              fontFamily: GoPlayType.family,
-                                              fontSize: GoPlayType.xs,
-                                              fontWeight: FontWeight.w700,
-                                              letterSpacing:
-                                                  GoPlayType.trackingMeta,
-                                              height: GoPlayType.leadingFlat,
-                                              color: accentColor.color,
-                                            ),
-                                          ),
+                                        _StatusBadge(
+                                          label: 'EPG',
+                                          backgroundColor:
+                                              accentColor.color.withAlpha(25),
+                                          textColor: accentColor.color,
                                         ),
                                       ],
                                     ],
@@ -578,20 +647,13 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                                       syncError,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontFamily: GoPlayType.family,
-                                        fontSize: GoPlayType.xs,
-                                        fontWeight: FontWeight.w500,
-                                        height: GoPlayType.leadingSnug,
-                                        color: GoPlayTheme.error,
-                                      ),
+                                      style: _kSyncErrorTextStyle,
                                     ),
-                                  ] else if (hasSubtitle) ...[
+                                  ] else if (_hasSubtitle) ...[
                                     const SizedBox(height: 3),
-
                                     // Compact source URL or local filename
                                     Text(
-                                      sourceSubtitle,
+                                      _sourceSubtitle,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -615,131 +677,100 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
                 ),
 
                 // 3. Trailing 3-dots popup menu (48dp touch target, isolated from card tap/scale, hidden in multi-select)
-                if (!selectionMode)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: Theme(
-                      data: Theme.of(context).copyWith(
-                        dividerColor: themeMode.dividerColor,
-                        splashColor: accentColor.color.withValues(alpha: 0.12),
-                        highlightColor:
-                            accentColor.color.withValues(alpha: 0.08),
-                      ),
-                      child: TvFocusable(
-                        isCircle: true,
-                        excludeChildFocus: true,
-                        semanticLabel: 'Playlist Options',
-                        onTap: () => _menuKey.currentState?.showButtonMenu(),
-                        child: PopupMenuButton<String>(
-                          key: _menuKey,
-                          icon: IptvSvgIcon(
-                            IptvSvgIcons.moreVertical,
-                            color: themeMode.onSurfaceMutedColor,
-                            size: 22,
-                          ),
-                          iconSize: 22,
-                          style: IconButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            fixedSize: const Size(48, 48),
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          tooltip: 'Playlist Options',
-                          color: themeMode.cardColor,
-                          surfaceTintColor: Colors.transparent,
-                          elevation: 4,
-                          shadowColor: Colors.black.withValues(alpha: 0.35),
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(minWidth: 200),
-                          position: PopupMenuPosition.under,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          menuPadding: const EdgeInsets.symmetric(vertical: 6),
-                          onSelected: (val) =>
-                              _handleMenuAction(context, ref, val),
-                          itemBuilder: (ctx) => [
-                            if (playlist.canResync)
-                              _buildMenuItem(
-                                value: 'refresh',
-                                icon: IptvSvgIcons.refresh,
-                                title: 'Re-sync Channels',
-                                iconColor: themeMode.onSurfaceColor
-                                    .withValues(alpha: 0.85),
-                                textColor: themeMode.onSurfaceColor,
-                              ),
-                            _buildMenuItem(
-                              value: 'edit',
-                              icon: IptvSvgIcons.sliders,
-                              title: 'Edit Source',
-                              iconColor: themeMode.onSurfaceColor
-                                  .withValues(alpha: 0.85),
-                              textColor: themeMode.onSurfaceColor,
-                            ),
-                            _buildMenuItem(
-                              value: 'rename',
-                              icon: IptvSvgIcons.edit,
-                              title: 'Rename Playlist',
-                              iconColor: themeMode.onSurfaceColor
-                                  .withValues(alpha: 0.85),
-                              textColor: themeMode.onSurfaceColor,
-                            ),
-                            if (playlist.url.trim().isNotEmpty)
-                              _buildMenuItem(
-                                value: 'copy_url',
-                                icon: IptvSvgIcons.copy,
-                                title: 'Copy Source URL',
-                                iconColor: themeMode.onSurfaceColor
-                                    .withValues(alpha: 0.85),
-                                textColor: themeMode.onSurfaceColor,
-                              ),
-                            _buildMenuItem(
-                              value: 'export_m3u',
-                              icon: IptvSvgIcons.download,
-                              title: 'Export M3U Playlist',
-                              iconColor: themeMode.onSurfaceColor
-                                  .withValues(alpha: 0.85),
-                              textColor: themeMode.onSurfaceColor,
-                            ),
-                            _buildMenuItem(
-                              value: 'epg',
-                              icon: IptvSvgIcons.epg,
-                              title: 'TV Guide / EPG',
-                              iconColor: accentColor.color,
-                              textColor: themeMode.onSurfaceColor,
-                            ),
-                            _buildMenuItem(
-                              value: 'info',
-                              icon: IptvSvgIcons.info,
-                              title: 'Playlist Info',
-                              iconColor: themeMode.onSurfaceColor
-                                  .withValues(alpha: 0.85),
-                              textColor: themeMode.onSurfaceColor,
-                            ),
-                            const PopupMenuDivider(height: 12),
-                            _buildMenuItem(
-                              value: 'delete',
-                              icon: IptvSvgIcons.delete,
-                              title: 'Delete Playlist',
-                              iconColor: GoPlayTheme.error,
-                              textColor: GoPlayTheme.error,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+                ?trailingMenu,
               ],
             ),
+
+            // 4. Zero-layout-shift bottom sync bar isolated in its own RepaintBoundary
+            // so 60/120fps indeterminate progress ticks never repaint the whole card.
             if (isSyncing)
-              LinearProgressIndicator(
-                minHeight: 2.5,
-                backgroundColor: Colors.transparent,
-                valueColor: AlwaysStoppedAnimation<Color>(accentColor.color),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: RepaintBoundary(
+                  child: LinearProgressIndicator(
+                    minHeight: 2.5,
+                    backgroundColor: Colors.transparent,
+                    valueColor:
+                        AlwaysStoppedAnimation<Color>(accentColor.color),
+                  ),
+                ),
               ),
           ],
         ),
       ),
     );
+  }
+
+  List<PopupMenuEntry<String>> _buildPopupMenuItems({
+    required AppThemeMode themeMode,
+    required Color accentColor,
+  }) {
+    final iconColor = themeMode.onSurfaceColor.withValues(alpha: 0.85);
+    final textColor = themeMode.onSurfaceColor;
+
+    return [
+      if (_canResync)
+        _buildMenuItem(
+          value: 'refresh',
+          icon: IptvSvgIcons.refresh,
+          title: 'Re-sync Channels',
+          iconColor: iconColor,
+          textColor: textColor,
+        ),
+      _buildMenuItem(
+        value: 'edit',
+        icon: IptvSvgIcons.sliders,
+        title: 'Edit Source',
+        iconColor: iconColor,
+        textColor: textColor,
+      ),
+      _buildMenuItem(
+        value: 'rename',
+        icon: IptvSvgIcons.edit,
+        title: 'Rename Playlist',
+        iconColor: iconColor,
+        textColor: textColor,
+      ),
+      if (_hasUrl)
+        _buildMenuItem(
+          value: 'copy_url',
+          icon: IptvSvgIcons.copy,
+          title: 'Copy Source URL',
+          iconColor: iconColor,
+          textColor: textColor,
+        ),
+      _buildMenuItem(
+        value: 'export_m3u',
+        icon: IptvSvgIcons.download,
+        title: 'Export M3U Playlist',
+        iconColor: iconColor,
+        textColor: textColor,
+      ),
+      _buildMenuItem(
+        value: 'epg',
+        icon: IptvSvgIcons.epg,
+        title: 'TV Guide / EPG',
+        iconColor: accentColor,
+        textColor: textColor,
+      ),
+      _buildMenuItem(
+        value: 'info',
+        icon: IptvSvgIcons.info,
+        title: 'Playlist Info',
+        iconColor: iconColor,
+        textColor: textColor,
+      ),
+      const PopupMenuDivider(height: 12),
+      _buildMenuItem(
+        value: 'delete',
+        icon: IptvSvgIcons.delete,
+        title: 'Delete Playlist',
+        iconColor: GoPlayTheme.error,
+        textColor: GoPlayTheme.error,
+      ),
+    ];
   }
 
   PopupMenuItem<String> _buildMenuItem({
@@ -773,15 +804,57 @@ class _IptvPlaylistCardState extends ConsumerState<IptvPlaylistCard> {
   }
 }
 
+/// Lightweight compact status chip used for SYNCING / SYNC ERROR / STALE / EPG badges.
+class _StatusBadge extends StatelessWidget {
+  final String label;
+  final Color backgroundColor;
+  final Color textColor;
+
+  const _StatusBadge({
+    required this.label,
+    required this.backgroundColor,
+    required this.textColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: backgroundColor,
+        borderRadius: _IptvPlaylistCardState._kBadgeRadius,
+      ),
+      child: Padding(
+        padding: _IptvPlaylistCardState._kBadgePadding,
+        child: Text(
+          label,
+          style: TextStyle(
+            fontFamily: GoPlayType.family,
+            fontSize: GoPlayType.xs,
+            fontWeight: FontWeight.w700,
+            letterSpacing: GoPlayType.trackingMeta,
+            height: GoPlayType.leadingFlat,
+            color: textColor,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Custom painter that draws a 1.5dp left-side accent border wrapping smoothly
 /// around the top-left and bottom-left 12dp corners and fading to 0% alpha
-/// at the top and bottom endpoints.
+/// at the top and bottom endpoints. Caches [Path] and [Paint] per size to avoid
+/// per-frame geometry and shader allocations.
 class _PlaylistCardBorderPainter extends CustomPainter {
   final Color borderColor;
   final double radius;
   final double strokeWidth;
 
-  const _PlaylistCardBorderPainter({
+  Size? _cachedSize;
+  Path? _cachedPath;
+  Paint? _cachedPaint;
+
+  _PlaylistCardBorderPainter({
     required this.borderColor,
     this.radius = 12.0,
     this.strokeWidth = 1.5,
@@ -791,51 +864,54 @@ class _PlaylistCardBorderPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0 || borderColor.a == 0) return;
 
-    final halfStroke = strokeWidth / 2.0;
-    final cornerRadius = (radius - halfStroke).clamp(1.0, radius);
-    final fadeEndX = (radius * 1.75).clamp(radius, size.width);
+    if (_cachedSize != size || _cachedPath == null || _cachedPaint == null) {
+      _cachedSize = size;
+      final halfStroke = strokeWidth / 2.0;
+      final cornerRadius = (radius - halfStroke).clamp(1.0, radius);
+      final fadeEndX = (radius * 1.75).clamp(radius, size.width);
 
-    final leftPath = Path()
-      ..moveTo(fadeEndX, halfStroke)
-      ..lineTo(radius, halfStroke)
-      ..arcToPoint(
-        Offset(halfStroke, radius),
-        radius: Radius.circular(cornerRadius),
-        clockwise: false,
-      )
-      ..lineTo(halfStroke, size.height - radius)
-      ..arcToPoint(
-        Offset(radius, size.height - halfStroke),
-        radius: Radius.circular(cornerRadius),
-        clockwise: false,
-      )
-      ..lineTo(fadeEndX, size.height - halfStroke);
+      _cachedPath = Path()
+        ..moveTo(fadeEndX, halfStroke)
+        ..lineTo(radius, halfStroke)
+        ..arcToPoint(
+          Offset(halfStroke, radius),
+          radius: Radius.circular(cornerRadius),
+          clockwise: false,
+        )
+        ..lineTo(halfStroke, size.height - radius)
+        ..arcToPoint(
+          Offset(radius, size.height - halfStroke),
+          radius: Radius.circular(cornerRadius),
+          clockwise: false,
+        )
+        ..lineTo(fadeEndX, size.height - halfStroke);
 
-    final cornerStop = ((radius * 0.85) / size.width).clamp(0.0, 1.0);
-    final fadeEndStop = (fadeEndX / size.width).clamp(cornerStop, 1.0);
+      final cornerStop = ((radius * 0.85) / size.width).clamp(0.0, 1.0);
+      final fadeEndStop = (fadeEndX / size.width).clamp(cornerStop, 1.0);
 
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..shader = LinearGradient(
-        begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-        colors: [
-          borderColor,
-          borderColor.withValues(alpha: borderColor.a * 0.45),
-          borderColor.withValues(alpha: 0.0),
-          borderColor.withValues(alpha: 0.0),
-        ],
-        stops: [
-          0.0,
-          cornerStop,
-          fadeEndStop,
-          1.0,
-        ],
-      ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
+      _cachedPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeCap = StrokeCap.round
+        ..shader = LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          colors: [
+            borderColor,
+            borderColor.withValues(alpha: borderColor.a * 0.45),
+            borderColor.withValues(alpha: 0.0),
+            borderColor.withValues(alpha: 0.0),
+          ],
+          stops: [
+            0.0,
+            cornerStop,
+            fadeEndStop,
+            1.0,
+          ],
+        ).createShader(Rect.fromLTWH(0, 0, size.width, size.height));
+    }
 
-    canvas.drawPath(leftPath, paint);
+    canvas.drawPath(_cachedPath!, _cachedPaint!);
   }
 
   @override
@@ -844,4 +920,3 @@ class _PlaylistCardBorderPainter extends CustomPainter {
       oldDelegate.radius != radius ||
       oldDelegate.strokeWidth != strokeWidth;
 }
-

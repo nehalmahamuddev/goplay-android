@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../core/constants.dart';
 import '../services/supabase_service.dart';
 import '../services/cache_service.dart';
 import '../services/catalog/catalog_repository.dart';
@@ -17,6 +18,7 @@ import '../models/hero_banner_item.dart';
 import '../models/app_ui_config.dart';
 import '../models/nav_destination.dart';
 import 'theme_provider.dart';
+import 'events_api_providers.dart';
 
 class CatalogRevisions {
   final int channels;
@@ -96,7 +98,10 @@ final remoteCatalogAdapterProvider = Provider<RemoteCatalogAdapter>((ref) {
 
 final categoryM3uSyncServiceProvider = Provider<CategoryM3uSyncService>((ref) {
   final store = ref.watch(catalogStoreProvider);
-  return CategoryM3uSyncService(cache: store);
+  return CategoryM3uSyncService(
+    cache: store,
+    edgeProxyBaseUrl: AppConstants.edgeProxyUrl,
+  );
 });
 
 final catalogRevisionsProvider =
@@ -137,7 +142,8 @@ final analyticsServiceProvider = Provider<AnalyticsService>((ref) {
 
 /// Startup provider to trigger the background synchronization process.
 final appSyncProvider = FutureProvider<void>((ref) async {
-  await ref.watch(catalogRepositoryProvider).sync();
+  final workerEnabled = ref.read(eventsApiConfigProvider).enabled;
+  await ref.watch(catalogRepositoryProvider).sync(includeEvents: !workerEnabled);
 });
 
 /// Dynamic App UI Configuration Provider (cache-first, reactive on sync/reset).
@@ -215,15 +221,21 @@ final channelProvider =
   }
 });
 
-// ─── Events (Direct API via CatalogRepository) ─────────────────
+// ─── Events ─────────────────────────────────────────────────────
 final eventCategoriesProvider = FutureProvider<Map<String, String>>((ref) async {
+  // Worker API events already embed `categoryLogo`, so skip the legacy
+  // `event_cats.txt` fetch when the Worker is enabled.
+  if (ref.watch(eventsApiConfigProvider.select((c) => c.enabled))) {
+    return const <String, String>{};
+  }
   return ref.watch(catalogRepositoryProvider).loadEventCategories();
 });
 
-final eventsProvider = FutureProvider<List<SportEvent>>((ref) async {
-  ref.watch(catalogRevisionsProvider.select((r) => r.events));
-  return ref.watch(catalogRepositoryProvider).loadEvents();
-});
+/// Event feed. Worker API (stale-while-revalidate + polling) by default, with
+/// the legacy direct-PlayZ catalog path as kill-switch/fallback. See
+/// [EventsNotifier].
+final eventsProvider =
+    AsyncNotifierProvider<EventsNotifier, List<SportEvent>>(EventsNotifier.new);
 
 // ─── Active Playback Session Flag ──────────────────────────────
 /// Tracks whether any [PlayerScreen] Playback Session is currently mounted.

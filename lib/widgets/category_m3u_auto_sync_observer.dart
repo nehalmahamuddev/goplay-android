@@ -92,7 +92,7 @@ class _CategoryM3uAutoSyncObserverState
     if (_eventsInFlight || !mounted) return;
     _eventsInFlight = true;
     try {
-      await ref.read(catalogRepositoryProvider).refreshEventsDirectly();
+      await ref.read(eventsProvider.notifier).refreshIfStale();
     } catch (e) {
       debugPrint('CategoryM3uAutoSyncObserver: events poll failed: $e');
     } finally {

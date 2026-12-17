@@ -13,7 +13,6 @@ import '../../../models/iptv_playlist.dart';
 import '../../../providers/iptv_providers.dart';
 import '../../../providers/theme_provider.dart';
 import '../../../services/iptv/iptv_catalog_index.dart';
-import '../../../services/iptv/iptv_epg_index.dart';
 import '../../../services/iptv/iptv_source_engine.dart';
 import '../../../services/playback/iptv_playback_launcher.dart';
 import '../../../services/tv_service.dart';
@@ -24,7 +23,43 @@ import 'iptv_svg_icon.dart';
 import 'iptv_view_settings_sheet.dart';
 
 final DateFormat _kEpgTimeFormat = DateFormat('HH:mm');
-final RegExp _kLogoSplitRegex = RegExp(r'\s+');
+final RegExp _kBadStatePrefixRegex = RegExp(r'^Bad state:\s*');
+
+const BorderRadius _kCardRadius = BorderRadius.all(Radius.circular(10));
+const BorderRadius _kLogoRadius = BorderRadius.all(Radius.circular(8));
+const BorderRadius _kProgressRadius = BorderRadius.all(Radius.circular(2));
+const RoundedRectangleBorder _kCardShape =
+    RoundedRectangleBorder(borderRadius: _kCardRadius);
+const double _kScrollCacheExtent = 1000.0;
+
+/// Fast, Unicode-safe two-word initials computation without RegExp/List allocations.
+String _computeChannelInitials(String name) {
+  final trimmed = name.trim();
+  if (trimmed.isEmpty) return 'TV';
+  var inWord = false;
+  final buf = StringBuffer();
+  var count = 0;
+  for (final rune in trimmed.runes) {
+    final isSpace = rune <= 0x20 || rune == 0xA0;
+    if (isSpace) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      buf.writeCharCode(rune);
+      count++;
+      if (count == 2) break;
+    }
+  }
+  final res = buf.toString().toUpperCase();
+  return res.isEmpty ? 'TV' : res;
+}
+
+String _channelGroupLabel(Channel ch) {
+  final raw = ch.category;
+  if (raw == null || raw.isEmpty) return 'Undefined';
+  final trimmed = raw.trim();
+  return trimmed.isEmpty ? 'Undefined' : trimmed;
+}
 
 /// Full-screen channel browser matching the APK opened playlist activity
 /// (`All (N)` / group tabs, horizontal swipe via TabBarView, 300ms title search,
@@ -54,9 +89,12 @@ class _IptvChannelBrowserSheetState
   final FocusNode _searchFocus = FocusNode();
 
   TabController? _tabController;
+  List<IptvGroupedCategory>? _lastGroups;
   List<String> _tabTitles = const [];
+  List<Widget> _cachedTabs = const [];
   final List<TabController> _staleControllers = [];
 
+  late IptvPlaylist _activePlaylist;
   Timer? _searchDebounce;
   bool _isSearching = false;
   bool _isRefreshing = false;
@@ -65,6 +103,7 @@ class _IptvChannelBrowserSheetState
   @override
   void initState() {
     super.initState();
+    _activePlaylist = widget.playlist;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       ref.read(selectedIptvPlaylistIdProvider.notifier).select(widget.playlist.id);
@@ -112,7 +151,16 @@ class _IptvChannelBrowserSheetState
   }
 
   void _ensureTabController(List<IptvGroupedCategory> groups) {
-    final nextTitles = groups.map((g) => g.title).toList(growable: false);
+    if (identical(groups, _lastGroups) &&
+        (groups.isEmpty || _tabController != null)) {
+      return;
+    }
+    _lastGroups = groups;
+    _cachedTabs = [
+      for (final g in groups) Tab(height: 42, text: g.tabLabel),
+    ];
+
+    final nextTitles = [for (final g in groups) g.title];
     if (_tabController != null && listEquals(_tabTitles, nextTitles)) {
       return;
     }
@@ -207,7 +255,7 @@ class _IptvChannelBrowserSheetState
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Sync failed: ${e.toString().replaceFirst(RegExp(r'^Bad state:\s*'), '')}',
+              'Sync failed: ${e.toString().replaceFirst(_kBadStatePrefixRegex, '')}',
             ),
             backgroundColor: GoPlayTheme.error,
             behavior: SnackBarBehavior.floating,
@@ -351,6 +399,14 @@ class _IptvChannelBrowserSheetState
       );
   }
 
+  Future<void> _handleTabChannelTap(Channel ch, List<Channel> scope) {
+    return _onChannelTap(ch, scope, _activePlaylist);
+  }
+
+  Future<void> _handleTabBookmarkTap(Channel ch, bool currentlyBookmarked) {
+    return _handleBookmarkTap(ch, _activePlaylist, currentlyBookmarked);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -363,6 +419,7 @@ class _IptvChannelBrowserSheetState
         (selectedFromState != null && selectedFromState.id == widget.playlist.id)
             ? selectedFromState
             : widget.playlist;
+    _activePlaylist = activePlaylist;
 
     final catalogAsync = ref.watch(iptvCatalogIndexProvider(activePlaylist.id));
     final catalog = catalogAsync.value ?? IptvChannelCatalogIndex.empty;
@@ -372,12 +429,6 @@ class _IptvChannelBrowserSheetState
     _ensureTabController(groups);
 
     final tc = _tabController;
-    final activeTitle = (tc != null &&
-            groups.isNotEmpty &&
-            tc.index >= 0 &&
-            tc.index < groups.length)
-        ? groups[tc.index].title
-        : 'All';
 
     return PopScope(
       canPop: !_isSearching,
@@ -553,16 +604,22 @@ class _IptvChannelBrowserSheetState
                             onTap: groups.isEmpty
                                 ? null
                                 : () {
+                                    final controller = _tabController;
+                                    final currentTitle = (controller != null &&
+                                            controller.index >= 0 &&
+                                            controller.index < groups.length)
+                                        ? groups[controller.index].title
+                                        : 'All';
                                     IptvTabJumpSheet.show(
                                       context,
                                       categories: groups,
-                                      activeCategoryTitle: activeTitle,
+                                      activeCategoryTitle: currentTitle,
                                       onSelectTabIndex: (idx) {
-                                        final controller = _tabController;
-                                        if (controller != null &&
+                                        final c = _tabController;
+                                        if (c != null &&
                                             idx >= 0 &&
                                             idx < groups.length) {
-                                          controller.animateTo(idx);
+                                          c.animateTo(idx);
                                         }
                                       },
                                     );
@@ -615,10 +672,7 @@ class _IptvChannelBrowserSheetState
                                     fontSize: 13.5,
                                     fontWeight: FontWeight.w500,
                                   ),
-                                  tabs: [
-                                    for (final g in groups)
-                                      Tab(height: 42, text: g.tabLabel),
-                                  ],
+                                  tabs: _cachedTabs,
                                 ),
                               ),
                               if (_isRefreshing)
@@ -672,14 +726,13 @@ class _IptvChannelBrowserSheetState
                     for (var i = 0; i < groups.length; i++)
                       _CategoryTabView(
                         key: ValueKey('${activePlaylist.id}_tab_${groups[i].title}'),
-                        playlist: activePlaylist,
+                        playlistId: activePlaylist.id,
                         tabIndex: i,
                         group: groups[i],
+                        catalog: catalog,
                         onRefresh: _refreshPlaylist,
-                        onTapChannel: (ch, scope) =>
-                            _onChannelTap(ch, scope, activePlaylist),
-                        onBookmarkTap: (ch, isBookmarked) =>
-                            _handleBookmarkTap(ch, activePlaylist, isBookmarked),
+                        onTapChannel: _handleTabChannelTap,
+                        onBookmarkTap: _handleTabBookmarkTap,
                       ),
                   ],
                 ),
@@ -778,58 +831,201 @@ class _IptvChannelBrowserSheetState
   }
 }
 
+/// Hoisted visual tokens computed once per `_CategoryTabView.build()` to avoid
+/// per-row `TextStyle`, `AlwaysStoppedAnimation`, and color allocations during scroll.
+class _CardVisualTokens {
+  final Color cardColor;
+  final Color surfaceContainerHigh;
+  final Color onSurfaceMutedColor;
+  final Color activeHeartColor;
+  final Color inactiveHeartColor;
+  final AlwaysStoppedAnimation<Color> progressValueColor;
+  final TextStyle listTitleStyle;
+  final TextStyle listSubtitleAccentStyle;
+  final TextStyle listSubtitleMutedStyle;
+  final TextStyle gridTitleStyle;
+  final TextStyle gridSubtitleAccentStyle;
+  final TextStyle gridSubtitleMutedStyle;
+  final TextStyle posterSubtitleAccentStyle;
+  final TextStyle squareTitleStyle;
+  final TextStyle squareSubtitleAccentStyle;
+  final TextStyle squareSubtitleMutedStyle;
+  final TextStyle fallbackInitialsStyle;
+
+  static const TextStyle posterTitleStyle = TextStyle(
+    fontFamily: GoPlayType.family,
+    fontSize: 12.5,
+    fontWeight: FontWeight.w700,
+    color: Colors.white,
+  );
+
+  static const TextStyle posterSubtitleMutedStyle = TextStyle(
+    fontFamily: GoPlayType.family,
+    fontSize: 10.5,
+    color: Color(0xFFAEAEBA),
+  );
+
+  _CardVisualTokens({
+    required AppThemeMode themeMode,
+    required AppAccentColor accentColor,
+  })  : cardColor = themeMode.cardColor,
+        surfaceContainerHigh = themeMode.surfaceContainerHigh,
+        onSurfaceMutedColor = themeMode.onSurfaceMutedColor,
+        activeHeartColor = (accentColor.color == Colors.white ||
+                accentColor.color.computeLuminance() > 0.8)
+            ? const Color(0xFFEF4444)
+            : accentColor.color,
+        inactiveHeartColor = themeMode.onSurfaceMutedColor.withAlpha(140),
+        progressValueColor = AlwaysStoppedAnimation<Color>(accentColor.color),
+        listTitleStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+          color: themeMode.onSurfaceColor,
+        ),
+        listSubtitleAccentStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 11.5,
+          color: accentColor.color,
+        ),
+        listSubtitleMutedStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 11.5,
+          color: themeMode.onSurfaceMutedColor,
+        ),
+        gridTitleStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          color: themeMode.onSurfaceColor,
+        ),
+        gridSubtitleAccentStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 11.2,
+          height: 1.22,
+          color: accentColor.color,
+        ),
+        gridSubtitleMutedStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 11.2,
+          height: 1.22,
+          color: themeMode.onSurfaceMutedColor,
+        ),
+        posterSubtitleAccentStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 10.5,
+          color: accentColor.color,
+        ),
+        squareTitleStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: themeMode.onSurfaceColor,
+        ),
+        squareSubtitleAccentStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 10.5,
+          color: accentColor.color,
+        ),
+        squareSubtitleMutedStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 10.5,
+          color: themeMode.onSurfaceMutedColor,
+        ),
+        fallbackInitialsStyle = TextStyle(
+          fontFamily: GoPlayType.family,
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+          color: themeMode.onSurfaceMutedColor,
+        );
+}
+
 /// Dedicated lazy tab child widget mounted by `TabBarView` ONLY for the active
-/// (and adjacent swipe) category tab. Filters only its own tab using the
-/// pre-indexed `Channel.searchIndex` and subscribes to the `autoDispose`
-/// 60-second EPG clock ONLY when the playlist actually has matched EPG data.
-class _CategoryTabView extends ConsumerWidget {
-  final IptvPlaylist playlist;
+/// (and adjacent swipe) category tab. Memoizes filtered results per tab (with
+/// prefix-narrowing on typing), reads bulk O(1) active EPG lookups, and scopes
+/// bookmark reactivity to individual heart buttons so bookmark toggles never
+/// rebuild the channel list.
+class _CategoryTabView extends ConsumerStatefulWidget {
+  final String playlistId;
   final int tabIndex;
   final IptvGroupedCategory group;
+  final IptvChannelCatalogIndex catalog;
   final Future<void> Function() onRefresh;
   final Future<void> Function(Channel ch, List<Channel> scope) onTapChannel;
   final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
 
   const _CategoryTabView({
     super.key,
-    required this.playlist,
+    required this.playlistId,
     required this.tabIndex,
     required this.group,
+    required this.catalog,
     required this.onRefresh,
     required this.onTapChannel,
     required this.onBookmarkTap,
   });
 
-  String _groupLabel(Channel ch) =>
-      (ch.category != null && ch.category!.trim().isNotEmpty)
-          ? ch.category!.trim()
-          : 'Undefined';
+  @override
+  ConsumerState<_CategoryTabView> createState() => _CategoryTabViewState();
+}
+
+class _CategoryTabViewState extends ConsumerState<_CategoryTabView> {
+  List<Channel>? _lastSource;
+  String _lastQuery = '';
+  List<Channel> _filteredChannels = const [];
+
+  List<Channel> _resolveFilteredChannels(String rawQuery) {
+    final source = widget.group.channels;
+    final normalized = rawQuery.trim().toLowerCase();
+    if (identical(source, _lastSource) && normalized == _lastQuery) {
+      return _filteredChannels;
+    }
+
+    final List<Channel> next;
+    if (normalized.isEmpty) {
+      next = source;
+    } else if (identical(source, _lastSource) &&
+        _lastQuery.isNotEmpty &&
+        normalized.startsWith(_lastQuery)) {
+      next = [
+        for (final ch in _filteredChannels)
+          if (ch.searchIndex.contains(normalized)) ch,
+      ];
+    } else {
+      next = widget.catalog.filterTab(widget.tabIndex, normalized);
+    }
+
+    _lastSource = source;
+    _lastQuery = normalized;
+    _filteredChannels = next;
+    return next;
+  }
+
+  void _showChannelEpgSheet(Channel ch, List<Channel> scope) {
+    final programmes =
+        ref.read(iptvEpgIndexProvider(widget.playlistId)).programmesFor(ch);
+    IptvEpgInfoBottomSheet.show(
+      context,
+      channel: ch,
+      programmes: programmes,
+      onPlay: () => widget.onTapChannel(ch, scope),
+    );
+  }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
     final searchQuery = ref.watch(iptvSearchQueryProvider);
     final viewConfig = ref.watch(
-      iptvViewConfigsProvider.select(
-        (m) => m[playlist.id] ?? m['default'] ?? const IptvViewConfig(),
-      ),
+      iptvViewConfigForPlaylistProvider(widget.playlistId),
     );
-    final bookmarks = ref.watch(iptvBookmarksProvider);
-    final epgIndex = ref.watch(iptvEpgIndexProvider(playlist.id));
+    // Bulk O(1) active EPG map (ticks every 60s ONLY when this playlist has
+    // matched EPG programmes). Never triggers per-row binary search on scroll.
+    final activeEpgMap = ref.watch(iptvActiveEpgMapProvider(widget.playlistId));
+    final now = activeEpgMap.isNotEmpty ? DateTime.now() : null;
 
-    // Only activate the autoDispose 60s clock when this playlist has EPG data.
-    final DateTime now;
-    if (epgIndex.isNotEmpty) {
-      now = ref.watch(iptvEpgClockProvider).value ?? DateTime.now();
-    } else {
-      now = DateTime.now();
-    }
-
-    final channels = IptvChannelCatalogIndex.filterChannels(
-      group.channels,
-      searchQuery,
-    );
+    final channels = _resolveFilteredChannels(searchQuery);
 
     if (channels.isEmpty) {
       return Center(
@@ -869,24 +1065,47 @@ class _CategoryTabView extends ConsumerWidget {
       );
     }
 
+    final tokens = _CardVisualTokens(
+      themeMode: themeMode,
+      accentColor: accentColor,
+    );
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final storageKey = PageStorageKey<String>(
+      'iptv_tab_${widget.playlistId}_${widget.group.title}_${viewConfig.mode.name}',
+    );
+
     final Widget content;
     switch (viewConfig.mode) {
       case IptvDisplayMode.list:
-        content = ListView.separated(
+        final textScale =
+            MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+        final listItemExtent =
+            textScale <= 1.15 ? 80.0 : (80.0 * textScale).ceilToDouble();
+        final logoCacheW = (74 * dpr).round().clamp(64, 256);
+        final logoCacheH = (54 * dpr).round().clamp(48, 256);
+        content = ListView.builder(
+          key: storageKey,
           padding: const EdgeInsets.fromLTRB(10, 10, 10, 24),
+          itemExtent: listItemExtent,
+          cacheExtent: _kScrollCacheExtent,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: true,
           itemCount: channels.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 8),
           itemBuilder: (context, index) {
             final ch = channels[index];
-            return _buildListCard(
-              context: context,
+            return _ListChannelCard(
+              key: ValueKey(ch.id),
               ch: ch,
               scope: channels,
-              isBookmarked: bookmarks.containsKey(ch.id),
-              epgIndex: epgIndex,
+              liveProg: activeEpgMap.isNotEmpty ? activeEpgMap[ch.id] : null,
               now: now,
-              themeMode: themeMode,
-              accentColor: accentColor,
+              tokens: tokens,
+              logoCacheWidth: logoCacheW,
+              logoCacheHeight: logoCacheH,
+              onTapChannel: widget.onTapChannel,
+              onLongPressChannel: _showChannelEpgSheet,
+              onBookmarkTap: widget.onBookmarkTap,
             );
           },
         );
@@ -897,8 +1116,16 @@ class _CategoryTabView extends ConsumerWidget {
         final ratio =
             IptvPosterRatioPreset.byIndex(viewConfig.posterRatioIndex)
                 .aspectRatio;
+        final tileWidth = (screenWidth - 16 - (cols - 1) * 8) / cols;
+        final tileHeight = tileWidth / ratio;
+        final logoCacheW = (tileWidth * dpr).round().clamp(96, 512);
+        final logoCacheH = (tileHeight * dpr).round().clamp(96, 640);
         content = GridView.builder(
+          key: storageKey,
           padding: const EdgeInsets.fromLTRB(8, 8, 8, 24),
+          cacheExtent: _kScrollCacheExtent,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: true,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cols,
             crossAxisSpacing: 8,
@@ -908,15 +1135,17 @@ class _CategoryTabView extends ConsumerWidget {
           itemCount: channels.length,
           itemBuilder: (context, index) {
             final ch = channels[index];
-            return _buildPosterCard(
-              context: context,
+            return _PosterChannelCard(
+              key: ValueKey(ch.id),
               ch: ch,
               scope: channels,
-              isBookmarked: bookmarks.containsKey(ch.id),
-              epgIndex: epgIndex,
-              now: now,
-              themeMode: themeMode,
-              accentColor: accentColor,
+              liveProg: activeEpgMap.isNotEmpty ? activeEpgMap[ch.id] : null,
+              tokens: tokens,
+              logoCacheWidth: logoCacheW,
+              logoCacheHeight: logoCacheH,
+              onTapChannel: widget.onTapChannel,
+              onLongPressChannel: _showChannelEpgSheet,
+              onBookmarkTap: widget.onBookmarkTap,
             );
           },
         );
@@ -924,8 +1153,14 @@ class _CategoryTabView extends ConsumerWidget {
 
       case IptvDisplayMode.square:
         final cols = viewConfig.spanCount.clamp(1, 12);
+        final tileWidth = (screenWidth - 16 - (cols - 1) * 8) / cols;
+        final logoCachePx = (tileWidth * dpr).round().clamp(96, 512);
         content = GridView.builder(
+          key: storageKey,
           padding: const EdgeInsets.fromLTRB(8, 8, 8, 24),
+          cacheExtent: _kScrollCacheExtent,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: true,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cols,
             crossAxisSpacing: 8,
@@ -935,15 +1170,16 @@ class _CategoryTabView extends ConsumerWidget {
           itemCount: channels.length,
           itemBuilder: (context, index) {
             final ch = channels[index];
-            return _buildSquareCard(
-              context: context,
+            return _SquareChannelCard(
+              key: ValueKey(ch.id),
               ch: ch,
               scope: channels,
-              isBookmarked: bookmarks.containsKey(ch.id),
-              epgIndex: epgIndex,
-              now: now,
-              themeMode: themeMode,
-              accentColor: accentColor,
+              liveProg: activeEpgMap.isNotEmpty ? activeEpgMap[ch.id] : null,
+              tokens: tokens,
+              logoCacheSize: logoCachePx,
+              onTapChannel: widget.onTapChannel,
+              onLongPressChannel: _showChannelEpgSheet,
+              onBookmarkTap: widget.onBookmarkTap,
             );
           },
         );
@@ -951,26 +1187,38 @@ class _CategoryTabView extends ConsumerWidget {
 
       case IptvDisplayMode.grid:
         final cols = viewConfig.spanCount.clamp(1, 12);
+        final aspectRatio = cols <= 2 ? 0.96 : 0.85;
+        final tileWidth = (screenWidth - 16 - (cols - 1) * 8) / cols;
+        final logoHeight = (tileWidth / aspectRatio) * (11 / 18);
+        final logoCacheW = (tileWidth * dpr).round().clamp(96, 512);
+        final logoCacheH = (logoHeight * dpr).round().clamp(64, 512);
         content = GridView.builder(
+          key: storageKey,
           padding: const EdgeInsets.fromLTRB(8, 8, 8, 24),
+          cacheExtent: _kScrollCacheExtent,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: true,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cols,
             crossAxisSpacing: 8,
             mainAxisSpacing: 8,
-            childAspectRatio: cols <= 2 ? 0.96 : 0.85,
+            childAspectRatio: aspectRatio,
           ),
           itemCount: channels.length,
           itemBuilder: (context, index) {
             final ch = channels[index];
-            return _buildGridCard(
-              context: context,
+            return _GridChannelCard(
+              key: ValueKey(ch.id),
               ch: ch,
               scope: channels,
-              isBookmarked: bookmarks.containsKey(ch.id),
-              epgIndex: epgIndex,
+              liveProg: activeEpgMap.isNotEmpty ? activeEpgMap[ch.id] : null,
               now: now,
-              themeMode: themeMode,
-              accentColor: accentColor,
+              tokens: tokens,
+              logoCacheWidth: logoCacheW,
+              logoCacheHeight: logoCacheH,
+              onTapChannel: widget.onTapChannel,
+              onLongPressChannel: _showChannelEpgSheet,
+              onBookmarkTap: widget.onBookmarkTap,
             );
           },
         );
@@ -978,44 +1226,57 @@ class _CategoryTabView extends ConsumerWidget {
     }
 
     return RefreshIndicator(
-      onRefresh: onRefresh,
+      onRefresh: widget.onRefresh,
       color: accentColor.color,
       child: content,
     );
   }
+}
 
-  Widget _buildGridCard({
-    required BuildContext context,
-    required Channel ch,
-    required List<Channel> scope,
-    required bool isBookmarked,
-    required IptvEpgIndex epgIndex,
-    required DateTime now,
-    required AppThemeMode themeMode,
-    required AppAccentColor accentColor,
-  }) {
-    final liveProg = epgIndex.liveProgrammeAt(ch, now);
-    final groupLabel = _groupLabel(ch);
-    final isSeries = isXtreamSeriesChannel(ch);
-    final subtitle = liveProg != null
-        ? liveProg.title
-        : (isSeries ? 'Series • Tap for episodes' : 'No TV guide available | $groupLabel');
+class _GridChannelCard extends StatelessWidget {
+  final Channel ch;
+  final List<Channel> scope;
+  final IptvEpgProgramme? liveProg;
+  final DateTime? now;
+  final _CardVisualTokens tokens;
+  final int logoCacheWidth;
+  final int logoCacheHeight;
+  final Future<void> Function(Channel ch, List<Channel> scope) onTapChannel;
+  final void Function(Channel ch, List<Channel> scope) onLongPressChannel;
+  final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
+
+  const _GridChannelCard({
+    super.key,
+    required this.ch,
+    required this.scope,
+    required this.liveProg,
+    required this.now,
+    required this.tokens,
+    required this.logoCacheWidth,
+    required this.logoCacheHeight,
+    required this.onTapChannel,
+    required this.onLongPressChannel,
+    required this.onBookmarkTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final prog = liveProg;
+    final isSeries = prog == null && isXtreamSeriesChannel(ch);
+    final subtitle = prog != null
+        ? prog.title
+        : (isSeries
+            ? 'Series • Tap for episodes'
+            : 'No TV guide available | ${_channelGroupLabel(ch)}');
 
     return TvFocusable(
       excludeChildFocus: true,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: _kCardRadius,
       onTap: () => onTapChannel(ch, scope),
-      onLongPress: () => IptvEpgInfoBottomSheet.show(
-        context,
-        channel: ch,
-        programmes: epgIndex.programmesFor(ch),
-        onPlay: () => onTapChannel(ch, scope),
-      ),
+      onLongPress: () => onLongPressChannel(ch, scope),
       child: Material(
-        color: themeMode.cardColor,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-        ),
+        color: tokens.cardColor,
+        shape: _kCardShape,
         clipBehavior: Clip.antiAlias,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1025,13 +1286,22 @@ class _CategoryTabView extends ConsumerWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  _ChannelLogoView(channel: ch, fit: BoxFit.cover),
+                  _ChannelLogoView(
+                    channel: ch,
+                    fit: BoxFit.cover,
+                    cacheWidth: logoCacheWidth,
+                    cacheHeight: logoCacheHeight,
+                    backgroundColor: tokens.surfaceContainerHigh,
+                    initialsStyle: tokens.fallbackInitialsStyle,
+                  ),
                   Positioned(
                     top: 2,
                     right: 2,
                     child: _BookmarkHeartButton(
-                      isBookmarked: isBookmarked,
-                      onTap: () => onBookmarkTap(ch, isBookmarked),
+                      channel: ch,
+                      activeHeartColor: tokens.activeHeartColor,
+                      inactiveHeartColor: tokens.inactiveHeartColor,
+                      onBookmarkTap: onBookmarkTap,
                     ),
                   ),
                 ],
@@ -1049,40 +1319,28 @@ class _CategoryTabView extends ConsumerWidget {
                       ch.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: themeMode.onSurfaceColor,
-                      ),
+                      style: tokens.gridTitleStyle,
                     ),
                     const SizedBox(height: 2),
                     Flexible(
                       child: Text(
                         subtitle,
-                        maxLines: liveProg != null ? 1 : 2,
+                        maxLines: prog != null ? 1 : 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: GoPlayType.family,
-                          fontSize: 11.2,
-                          height: 1.22,
-                          color: (liveProg != null || isSeries)
-                              ? accentColor.color
-                              : themeMode.onSurfaceMutedColor,
-                        ),
+                        style: (prog != null || isSeries)
+                            ? tokens.gridSubtitleAccentStyle
+                            : tokens.gridSubtitleMutedStyle,
                       ),
                     ),
-                    if (liveProg != null) ...[
+                    if (prog != null && now != null) ...[
                       const SizedBox(height: 4),
                       ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
+                        borderRadius: _kProgressRadius,
                         child: LinearProgressIndicator(
-                          value: liveProg.progressAt(now),
+                          value: prog.progressAt(now!),
                           minHeight: 2.5,
-                          backgroundColor: themeMode.surfaceContainerHigh,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            accentColor.color,
-                          ),
+                          backgroundColor: tokens.surfaceContainerHigh,
+                          valueColor: tokens.progressValueColor,
                         ),
                       ),
                     ],
@@ -1095,152 +1353,181 @@ class _CategoryTabView extends ConsumerWidget {
       ),
     );
   }
+}
 
-  Widget _buildListCard({
-    required BuildContext context,
-    required Channel ch,
-    required List<Channel> scope,
-    required bool isBookmarked,
-    required IptvEpgIndex epgIndex,
-    required DateTime now,
-    required AppThemeMode themeMode,
-    required AppAccentColor accentColor,
-  }) {
-    final liveProg = epgIndex.liveProgrammeAt(ch, now);
-    final groupLabel = _groupLabel(ch);
-    final isSeries = isXtreamSeriesChannel(ch);
-    final subtitle = liveProg != null
-        ? '${_kEpgTimeFormat.format(liveProg.startTime)}-${_kEpgTimeFormat.format(liveProg.stopTime)} ${liveProg.title}'
-        : (isSeries ? 'Series • Tap for seasons & episodes' : 'No TV guide available | $groupLabel');
+class _ListChannelCard extends StatelessWidget {
+  final Channel ch;
+  final List<Channel> scope;
+  final IptvEpgProgramme? liveProg;
+  final DateTime? now;
+  final _CardVisualTokens tokens;
+  final int logoCacheWidth;
+  final int logoCacheHeight;
+  final Future<void> Function(Channel ch, List<Channel> scope) onTapChannel;
+  final void Function(Channel ch, List<Channel> scope) onLongPressChannel;
+  final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
 
-    return TvFocusable(
-      excludeChildFocus: true,
-      borderRadius: BorderRadius.circular(10),
-      onTap: () => onTapChannel(ch, scope),
-      onLongPress: () => IptvEpgInfoBottomSheet.show(
-        context,
-        channel: ch,
-        programmes: epgIndex.programmesFor(ch),
-        onPlay: () => onTapChannel(ch, scope),
-      ),
-      child: Material(
-        color: themeMode.cardColor,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: SizedBox(
-                  width: 74,
-                  height: 54,
-                  child: _ChannelLogoView(channel: ch, fit: BoxFit.cover),
+  const _ListChannelCard({
+    super.key,
+    required this.ch,
+    required this.scope,
+    required this.liveProg,
+    required this.now,
+    required this.tokens,
+    required this.logoCacheWidth,
+    required this.logoCacheHeight,
+    required this.onTapChannel,
+    required this.onLongPressChannel,
+    required this.onBookmarkTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final prog = liveProg;
+    final isSeries = prog == null && isXtreamSeriesChannel(ch);
+    final subtitle = prog != null
+        ? '${_kEpgTimeFormat.format(prog.startTime)}-${_kEpgTimeFormat.format(prog.stopTime)} ${prog.title}'
+        : (isSeries
+            ? 'Series • Tap for seasons & episodes'
+            : 'No TV guide available | ${_channelGroupLabel(ch)}');
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: TvFocusable(
+        excludeChildFocus: true,
+        borderRadius: _kCardRadius,
+        onTap: () => onTapChannel(ch, scope),
+        onLongPress: () => onLongPressChannel(ch, scope),
+        child: Material(
+          color: tokens.cardColor,
+          shape: _kCardShape,
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: _kLogoRadius,
+                  child: SizedBox(
+                    width: 74,
+                    height: 54,
+                    child: _ChannelLogoView(
+                      channel: ch,
+                      fit: BoxFit.cover,
+                      cacheWidth: logoCacheWidth,
+                      cacheHeight: logoCacheHeight,
+                      backgroundColor: tokens.surfaceContainerHigh,
+                      initialsStyle: tokens.fallbackInitialsStyle,
+                    ),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      ch.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: themeMode.onSurfaceColor,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        ch.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tokens.listTitleStyle,
                       ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        fontSize: 11.5,
-                        color: (liveProg != null || isSeries)
-                            ? accentColor.color
-                            : themeMode.onSurfaceMutedColor,
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: (prog != null || isSeries)
+                            ? tokens.listSubtitleAccentStyle
+                            : tokens.listSubtitleMutedStyle,
                       ),
-                    ),
-                    if (liveProg != null) ...[
-                      const SizedBox(height: 5),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
-                        child: LinearProgressIndicator(
-                          value: liveProg.progressAt(now),
-                          minHeight: 2.5,
-                          backgroundColor: themeMode.surfaceContainerHigh,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            accentColor.color,
+                      if (prog != null && now != null) ...[
+                        const SizedBox(height: 5),
+                        ClipRRect(
+                          borderRadius: _kProgressRadius,
+                          child: LinearProgressIndicator(
+                            value: prog.progressAt(now!),
+                            minHeight: 2.5,
+                            backgroundColor: tokens.surfaceContainerHigh,
+                            valueColor: tokens.progressValueColor,
                           ),
                         ),
-                      ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-              IconButton(
-                icon: Icon(
-                  Icons.info_outline_rounded,
-                  color: themeMode.onSurfaceMutedColor,
-                  size: 20,
+                IconButton(
+                  icon: Icon(
+                    Icons.info_outline_rounded,
+                    color: tokens.onSurfaceMutedColor,
+                    size: 20,
+                  ),
+                  tooltip: 'Channel info',
+                  onPressed: () => IptvChannelInfoListSheet.show(context, ch),
                 ),
-                tooltip: 'Channel info',
-                onPressed: () => IptvChannelInfoListSheet.show(context, ch),
-              ),
-              _BookmarkHeartButton(
-                isBookmarked: isBookmarked,
-                onTap: () => onBookmarkTap(ch, isBookmarked),
-              ),
-            ],
+                _BookmarkHeartButton(
+                  channel: ch,
+                  activeHeartColor: tokens.activeHeartColor,
+                  inactiveHeartColor: tokens.inactiveHeartColor,
+                  onBookmarkTap: onBookmarkTap,
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
+}
 
-  Widget _buildPosterCard({
-    required BuildContext context,
-    required Channel ch,
-    required List<Channel> scope,
-    required bool isBookmarked,
-    required IptvEpgIndex epgIndex,
-    required DateTime now,
-    required AppThemeMode themeMode,
-    required AppAccentColor accentColor,
-  }) {
-    final liveProg = epgIndex.liveProgrammeAt(ch, now);
-    final groupLabel = _groupLabel(ch);
+class _PosterChannelCard extends StatelessWidget {
+  final Channel ch;
+  final List<Channel> scope;
+  final IptvEpgProgramme? liveProg;
+  final _CardVisualTokens tokens;
+  final int logoCacheWidth;
+  final int logoCacheHeight;
+  final Future<void> Function(Channel ch, List<Channel> scope) onTapChannel;
+  final void Function(Channel ch, List<Channel> scope) onLongPressChannel;
+  final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
 
+  const _PosterChannelCard({
+    super.key,
+    required this.ch,
+    required this.scope,
+    required this.liveProg,
+    required this.tokens,
+    required this.logoCacheWidth,
+    required this.logoCacheHeight,
+    required this.onTapChannel,
+    required this.onLongPressChannel,
+    required this.onBookmarkTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final prog = liveProg;
     return TvFocusable(
       excludeChildFocus: true,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: _kCardRadius,
       onTap: () => onTapChannel(ch, scope),
-      onLongPress: () => IptvEpgInfoBottomSheet.show(
-        context,
-        channel: ch,
-        programmes: epgIndex.programmesFor(ch),
-        onPlay: () => onTapChannel(ch, scope),
-      ),
+      onLongPress: () => onLongPressChannel(ch, scope),
       child: Material(
-        color: themeMode.cardColor,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-        ),
+        color: tokens.cardColor,
+        shape: _kCardShape,
         clipBehavior: Clip.antiAlias,
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _ChannelLogoView(channel: ch, fit: BoxFit.cover),
+            _ChannelLogoView(
+              channel: ch,
+              fit: BoxFit.cover,
+              cacheWidth: logoCacheWidth,
+              cacheHeight: logoCacheHeight,
+              backgroundColor: tokens.surfaceContainerHigh,
+              initialsStyle: tokens.fallbackInitialsStyle,
+            ),
             const Positioned.fill(
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -1261,8 +1548,10 @@ class _CategoryTabView extends ConsumerWidget {
               top: 2,
               right: 2,
               child: _BookmarkHeartButton(
-                isBookmarked: isBookmarked,
-                onTap: () => onBookmarkTap(ch, isBookmarked),
+                channel: ch,
+                activeHeartColor: tokens.activeHeartColor,
+                inactiveHeartColor: tokens.inactiveHeartColor,
+                onBookmarkTap: onBookmarkTap,
               ),
             ),
             Positioned(
@@ -1277,25 +1566,16 @@ class _CategoryTabView extends ConsumerWidget {
                     ch.name,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontFamily: GoPlayType.family,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
-                    ),
+                    style: _CardVisualTokens.posterTitleStyle,
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    liveProg != null ? liveProg.title : groupLabel,
+                    prog != null ? prog.title : _channelGroupLabel(ch),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontFamily: GoPlayType.family,
-                      fontSize: 10.5,
-                      color: liveProg != null
-                          ? accentColor.color
-                          : const Color(0xFFAEAEBA),
-                    ),
+                    style: prog != null
+                        ? tokens.posterSubtitleAccentStyle
+                        : _CardVisualTokens.posterSubtitleMutedStyle,
                   ),
                 ],
               ),
@@ -1305,35 +1585,41 @@ class _CategoryTabView extends ConsumerWidget {
       ),
     );
   }
+}
 
-  Widget _buildSquareCard({
-    required BuildContext context,
-    required Channel ch,
-    required List<Channel> scope,
-    required bool isBookmarked,
-    required IptvEpgIndex epgIndex,
-    required DateTime now,
-    required AppThemeMode themeMode,
-    required AppAccentColor accentColor,
-  }) {
-    final liveProg = epgIndex.liveProgrammeAt(ch, now);
-    final groupLabel = _groupLabel(ch);
+class _SquareChannelCard extends StatelessWidget {
+  final Channel ch;
+  final List<Channel> scope;
+  final IptvEpgProgramme? liveProg;
+  final _CardVisualTokens tokens;
+  final int logoCacheSize;
+  final Future<void> Function(Channel ch, List<Channel> scope) onTapChannel;
+  final void Function(Channel ch, List<Channel> scope) onLongPressChannel;
+  final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
 
+  const _SquareChannelCard({
+    super.key,
+    required this.ch,
+    required this.scope,
+    required this.liveProg,
+    required this.tokens,
+    required this.logoCacheSize,
+    required this.onTapChannel,
+    required this.onLongPressChannel,
+    required this.onBookmarkTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final prog = liveProg;
     return TvFocusable(
       excludeChildFocus: true,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: _kCardRadius,
       onTap: () => onTapChannel(ch, scope),
-      onLongPress: () => IptvEpgInfoBottomSheet.show(
-        context,
-        channel: ch,
-        programmes: epgIndex.programmesFor(ch),
-        onPlay: () => onTapChannel(ch, scope),
-      ),
+      onLongPress: () => onLongPressChannel(ch, scope),
       child: Material(
-        color: themeMode.cardColor,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-        ),
+        color: tokens.cardColor,
+        shape: _kCardShape,
         clipBehavior: Clip.antiAlias,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1343,13 +1629,22 @@ class _CategoryTabView extends ConsumerWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  _ChannelLogoView(channel: ch, fit: BoxFit.cover),
+                  _ChannelLogoView(
+                    channel: ch,
+                    fit: BoxFit.cover,
+                    cacheWidth: logoCacheSize,
+                    cacheHeight: logoCacheSize,
+                    backgroundColor: tokens.surfaceContainerHigh,
+                    initialsStyle: tokens.fallbackInitialsStyle,
+                  ),
                   Positioned(
                     top: 2,
                     right: 2,
                     child: _BookmarkHeartButton(
-                      isBookmarked: isBookmarked,
-                      onTap: () => onBookmarkTap(ch, isBookmarked),
+                      channel: ch,
+                      activeHeartColor: tokens.activeHeartColor,
+                      inactiveHeartColor: tokens.inactiveHeartColor,
+                      onBookmarkTap: onBookmarkTap,
                     ),
                   ),
                 ],
@@ -1366,25 +1661,16 @@ class _CategoryTabView extends ConsumerWidget {
                       ch.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: themeMode.onSurfaceColor,
-                      ),
+                      style: tokens.squareTitleStyle,
                     ),
                     const SizedBox(height: 1),
                     Text(
-                      liveProg != null ? liveProg.title : groupLabel,
+                      prog != null ? prog.title : _channelGroupLabel(ch),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        fontSize: 10.5,
-                        color: liveProg != null
-                            ? accentColor.color
-                            : themeMode.onSurfaceMutedColor,
-                      ),
+                      style: prog != null
+                          ? tokens.squareSubtitleAccentStyle
+                          : tokens.squareSubtitleMutedStyle,
                     ),
                   ],
                 ),
@@ -1397,36 +1683,36 @@ class _CategoryTabView extends ConsumerWidget {
   }
 }
 
+/// Scoped bookmark heart button subscribing ONLY to this channel's O(1)
+/// bookmarked boolean so toggling a bookmark rebuilds only this button.
 class _BookmarkHeartButton extends ConsumerWidget {
-  final bool isBookmarked;
-  final VoidCallback onTap;
+  final Channel channel;
+  final Color activeHeartColor;
+  final Color inactiveHeartColor;
+  final Future<void> Function(Channel ch, bool isBookmarked) onBookmarkTap;
 
   const _BookmarkHeartButton({
-    required this.isBookmarked,
-    required this.onTap,
+    required this.channel,
+    required this.activeHeartColor,
+    required this.inactiveHeartColor,
+    required this.onBookmarkTap,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final accentColor = ref.watch(activeAccentColorProvider);
-    final themeMode = ref.watch(activeThemeModeProvider);
-    final activeHeartColor = (accentColor.color == Colors.white || accentColor.color.computeLuminance() > 0.8)
-        ? const Color(0xFFEF4444)
-        : accentColor.color;
+    final isBookmarked = ref.watch(iptvIsChannelBookmarkedProvider(channel.id));
 
     return Material(
       type: MaterialType.transparency,
       child: InkResponse(
-        onTap: onTap,
+        onTap: () => onBookmarkTap(channel, isBookmarked),
         radius: 18,
         child: Padding(
           padding: const EdgeInsets.all(6),
           child: IptvSvgIcon(
             isBookmarked ? IptvSvgIcons.heartFilled : IptvSvgIcons.heart,
             size: 20,
-            color: isBookmarked
-                ? activeHeartColor
-                : themeMode.onSurfaceMutedColor.withAlpha(140),
+            color: isBookmarked ? activeHeartColor : inactiveHeartColor,
           ),
         ),
       ),
@@ -1434,64 +1720,73 @@ class _BookmarkHeartButton extends ConsumerWidget {
   }
 }
 
-class _ChannelLogoView extends ConsumerWidget {
+/// Stateless exact-size logo view using DPR-scaled `memCacheWidth` /
+/// `memCacheHeight`, zero fade animation overhead on fast flings, and shared
+/// fallback rendering with zero per-card Riverpod subscriptions.
+class _ChannelLogoView extends StatelessWidget {
   final Channel channel;
   final BoxFit fit;
+  final int cacheWidth;
+  final int cacheHeight;
+  final Color backgroundColor;
+  final TextStyle initialsStyle;
 
   const _ChannelLogoView({
     required this.channel,
     required this.fit,
+    required this.cacheWidth,
+    required this.cacheHeight,
+    required this.backgroundColor,
+    required this.initialsStyle,
   });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode = ref.watch(activeThemeModeProvider);
+  Widget build(BuildContext context) {
     final logoUrl = channel.logo?.trim() ?? '';
+    final fallback = _FallbackLogo(
+      name: channel.name,
+      backgroundColor: backgroundColor,
+      initialsStyle: initialsStyle,
+    );
     if (logoUrl.isEmpty) {
-      return _FallbackLogo(name: channel.name);
+      return fallback;
     }
 
-    return Container(
-      color: themeMode.surfaceContainerHigh,
+    return ColoredBox(
+      color: backgroundColor,
       child: CachedNetworkImage(
         imageUrl: logoUrl,
         fit: fit,
-        memCacheWidth: 160,
-        memCacheHeight: 160,
-        placeholder: (_, _) => _FallbackLogo(name: channel.name),
-        errorWidget: (_, _, _) => _FallbackLogo(name: channel.name),
+        memCacheWidth: cacheWidth,
+        memCacheHeight: cacheHeight,
+        fadeInDuration: Duration.zero,
+        fadeOutDuration: Duration.zero,
+        placeholder: (_, _) => fallback,
+        errorWidget: (_, _, _) => fallback,
       ),
     );
   }
 }
 
-class _FallbackLogo extends ConsumerWidget {
+class _FallbackLogo extends StatelessWidget {
   final String name;
+  final Color backgroundColor;
+  final TextStyle initialsStyle;
 
-  const _FallbackLogo({required this.name});
+  const _FallbackLogo({
+    required this.name,
+    required this.backgroundColor,
+    required this.initialsStyle,
+  });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode = ref.watch(activeThemeModeProvider);
-    final clean = name.trim();
-    final initials = clean.isEmpty
-        ? 'TV'
-        : clean
-            .split(_kLogoSplitRegex)
-            .where((w) => w.isNotEmpty)
-            .take(2)
-            .map((w) => w[0].toUpperCase())
-            .join();
-    return Container(
-      color: themeMode.surfaceContainerHigh,
-      alignment: Alignment.center,
-      child: Text(
-        initials,
-        style: TextStyle(
-          fontFamily: GoPlayType.family,
-          fontSize: 18,
-          fontWeight: FontWeight.w700,
-          color: themeMode.onSurfaceMutedColor,
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: backgroundColor,
+      child: Center(
+        child: Text(
+          _computeChannelInitials(name),
+          style: initialsStyle,
         ),
       ),
     );

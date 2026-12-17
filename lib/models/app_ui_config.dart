@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import 'events_api_config.dart';
+
 /// Recursively normalizes any Map / dynamic data into strongly-typed `Map<String, dynamic>`.
 /// Completely eliminates Hive binary `_Map<dynamic, dynamic>` TypeError crashes on cold starts.
 dynamic _deepCastValue(dynamic value) {
@@ -36,6 +38,7 @@ class AppUiConfig {
   final OtaUpdatesConfig otaUpdates;
   final BroadcastsConfig broadcasts;
   final ComponentStylesConfig componentStyles;
+  final EventsApiConfig eventsApi;
 
   const AppUiConfig({
     required this.theme,
@@ -53,6 +56,7 @@ class AppUiConfig {
     required this.otaUpdates,
     required this.broadcasts,
     required this.componentStyles,
+    this.eventsApi = const EventsApiConfig.defaults(),
   });
 
   AppUiConfig copyWith({
@@ -71,6 +75,7 @@ class AppUiConfig {
     OtaUpdatesConfig? otaUpdates,
     BroadcastsConfig? broadcasts,
     ComponentStylesConfig? componentStyles,
+    EventsApiConfig? eventsApi,
   }) {
     return AppUiConfig(
       theme: theme ?? this.theme,
@@ -88,6 +93,7 @@ class AppUiConfig {
       otaUpdates: otaUpdates ?? this.otaUpdates,
       broadcasts: broadcasts ?? this.broadcasts,
       componentStyles: componentStyles ?? this.componentStyles,
+      eventsApi: eventsApi ?? this.eventsApi,
     );
   }
 
@@ -107,6 +113,7 @@ class AppUiConfig {
         otaUpdates: OtaUpdatesConfig.defaults(),
         broadcasts: BroadcastsConfig.defaults(),
         componentStyles: ComponentStylesConfig.defaults(),
+        eventsApi: EventsApiConfig.defaults(),
       );
 
   factory AppUiConfig.fromJson(dynamic raw) {
@@ -130,6 +137,7 @@ class AppUiConfig {
         otaUpdates: OtaUpdatesConfig.fromJson(_deepCastMap(json['ota_updates'])),
         broadcasts: BroadcastsConfig.fromJson(_deepCastMap(json['broadcasts'])),
         componentStyles: ComponentStylesConfig.fromJson(_deepCastMap(json['component_styles'])),
+        eventsApi: EventsApiConfig.fromJson(_deepCastMap(json['events_api'])),
       );
     } catch (e, stack) {
       debugPrint('AppUiConfig.fromJson error, falling back to defaults: $e\n$stack');
@@ -153,6 +161,7 @@ class AppUiConfig {
         'ota_updates': otaUpdates.toJson(),
         'broadcasts': broadcasts.toJson(),
         'component_styles': componentStyles.toJson(),
+        'events_api': eventsApi.toJson(),
       };
 
   // ─── Inheritance Resolvers (Theme Fallback Engine) ─────────────

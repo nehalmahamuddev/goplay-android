@@ -388,12 +388,12 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
   Future<void> _handleRefresh({bool force = true}) async {
     if (!mounted) return;
     try {
-      final repo = ref.read(catalogRepositoryProvider);
+      final notifier = ref.read(eventsProvider.notifier);
       if (force) {
-        await repo.refreshEventsDirectly(force: true);
+        await notifier.refresh();
         if (mounted) ref.invalidate(eventCategoriesProvider);
       } else {
-        await repo.refreshEventsIfStale();
+        await notifier.refreshIfStale();
       }
     } catch (_) {}
   }

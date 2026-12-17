@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart' show compute, debugPrint;
 import 'package:hive_flutter/hive_flutter.dart';
@@ -12,7 +13,9 @@ const int _kIsolateEncodeChannelThreshold = 120;
 
 List<Channel> _decodeChannelsJson(String rawJson) {
   final decoded = jsonDecode(rawJson);
-  if (decoded is! List) return const <Channel>[];
+  if (decoded is! List) {
+    throw const FormatException('Expected JSON array for cached channels');
+  }
   final out = <Channel>[];
   for (final item in decoded) {
     if (item is Map) {
@@ -92,11 +95,14 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
   HiveIptvStorageAdapter({
     String metadataBoxName = 'iptv_playlists',
     String channelsBoxName = 'iptv_playlist_channels',
+    Directory? channelCacheDirectory,
   })  : _metadataBoxName = metadataBoxName,
-        _channelsBoxName = channelsBoxName;
+        _channelsBoxName = channelsBoxName,
+        _explicitCacheDir = channelCacheDirectory;
 
   final String _metadataBoxName;
   final String _channelsBoxName;
+  final Directory? _explicitCacheDir;
 
   static const String _metaPrefix = 'meta:';
   static const String _schemaVersionKey = '__schema_v2__';
@@ -114,11 +120,82 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
 
   Box? _metaBox;
   LazyBox? _channelsBox;
+  Directory? _resolvedCacheDir;
   Future<void>? _initFuture;
   bool _initialized = false;
+  final Set<String> _corruptedPlaylistIds = {};
 
   @override
   bool get isInitialized => _initialized && (_metaBox?.isOpen ?? false);
+
+  /// Returns `true` once if the last [loadPlaylistChannels] call for
+  /// [playlistId] encountered and auto-deleted a corrupt disk cache payload.
+  bool consumeCorruptCacheFlag(String playlistId) =>
+      _corruptedPlaylistIds.remove(playlistId);
+
+  /// Returns the on-disk modification timestamp of the pre-parsed `.json`
+  /// channel cache file for [playlistId], or `null` if not cached on disk.
+  Future<DateTime?> getChannelCacheLastModified(String playlistId) async {
+    await ensureInitialized();
+    final file = _cacheFileFor(playlistId);
+    if (file == null) return null;
+    try {
+      if (await file.exists()) {
+        return await file.lastModified();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  File? _cacheFileFor(String playlistId) {
+    final dir = _resolvedCacheDir;
+    if (dir == null) return null;
+    final safeName =
+        base64Url.encode(utf8.encode(playlistId)).replaceAll('=', '');
+    return File('${dir.path}${Platform.pathSeparator}$safeName.json');
+  }
+
+  Future<void> _writeAtomicFile(File target, String content) async {
+    final dir = target.parent;
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final tmpFile = File('${target.path}.tmp');
+    try {
+      await tmpFile.writeAsString(content, flush: true);
+      try {
+        await tmpFile.rename(target.path);
+      } on FileSystemException {
+        if (await target.exists()) {
+          await target.delete();
+        }
+        await tmpFile.rename(target.path);
+      }
+    } catch (_) {
+      try {
+        if (await tmpFile.exists()) {
+          await tmpFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<void> _deleteCacheFileIfExists(String playlistId) async {
+    final file = _cacheFileFor(playlistId);
+    if (file == null) return;
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+    try {
+      final tmp = File('${file.path}.tmp');
+      if (await tmp.exists()) {
+        await tmp.delete();
+      }
+    } catch (_) {}
+  }
 
   @override
   Future<void> ensureInitialized() {
@@ -137,6 +214,18 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
     _channelsBox = Hive.isBoxOpen(_channelsBoxName)
         ? Hive.lazyBox(_channelsBoxName)
         : await Hive.openLazyBox(_channelsBoxName);
+
+    if (_explicitCacheDir != null) {
+      _resolvedCacheDir = _explicitCacheDir;
+    } else {
+      final boxPath = _metaBox?.path;
+      if (boxPath != null && boxPath.isNotEmpty) {
+        final parent = File(boxPath).parent;
+        _resolvedCacheDir = Directory(
+          '${parent.path}${Platform.pathSeparator}iptv_channel_cache',
+        );
+      }
+    }
 
     await _migrateV1IfNeeded(_metaBox!, _channelsBox!);
     _initialized = true;
@@ -284,6 +373,26 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
     final encoded = channels.length >= _kIsolateEncodeChannelThreshold
         ? await compute(_encodeChannelsJson, channels)
         : _encodeChannelsJson(channels);
+
+    // Prefer atomic `.tmp -> rename` per-playlist JSON disk cache to avoid
+    // Hive append-only compaction bloat and partial writes on crash.
+    final cacheFile = _cacheFileFor(playlistId);
+    if (cacheFile != null) {
+      try {
+        await _writeAtomicFile(cacheFile, encoded);
+        _corruptedPlaylistIds.remove(playlistId);
+        // Clean any legacy Hive blob for this playlist to save disk space.
+        if (box.containsKey(playlistId)) {
+          await box.delete(playlistId);
+        }
+        return;
+      } catch (e) {
+        debugPrint(
+          '[IptvStorage] Atomic cache write failed for $playlistId, falling back to Hive: $e',
+        );
+      }
+    }
+
     await box.put(playlistId, encoded);
   }
 
@@ -352,12 +461,55 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
   Future<List<Channel>> loadPlaylistChannels(String playlistId) async {
     try {
       await ensureInitialized();
+
+      // 1. Primary: atomic per-playlist `.json` disk cache with corrupt-cache
+      //    auto-delete and seamless fallback.
+      final cacheFile = _cacheFileFor(playlistId);
+      if (cacheFile != null && await cacheFile.exists()) {
+        try {
+          final raw = await cacheFile.readAsString();
+          if (raw.length >= 2) {
+            final channels = raw.length >= _kIsolateDecodeCharThreshold
+                ? await compute(_decodeChannelsJson, raw)
+                : _decodeChannelsJson(raw);
+            _corruptedPlaylistIds.remove(playlistId);
+            return channels;
+          }
+          // Truncated/empty file -> treat as corrupt and delete.
+          throw const FormatException('Truncated playlist disk cache');
+        } catch (e) {
+          debugPrint(
+            '[IptvStorage] Corrupt disk cache for $playlistId, deleting: $e',
+          );
+          _corruptedPlaylistIds.add(playlistId);
+          await _deleteCacheFileIfExists(playlistId);
+        }
+      }
+
+      // 2. Fallback / migration: legacy Hive LazyBox channel payload.
       final raw = await _channelsBox!.get(playlistId);
       if (raw is String && raw.isNotEmpty) {
-        if (raw.length >= _kIsolateDecodeCharThreshold) {
-          return await compute(_decodeChannelsJson, raw);
+        try {
+          final channels = raw.length >= _kIsolateDecodeCharThreshold
+              ? await compute(_decodeChannelsJson, raw)
+              : _decodeChannelsJson(raw);
+          _corruptedPlaylistIds.remove(playlistId);
+          // Opportunistically migrate legacy blob to atomic `.json` file.
+          if (cacheFile != null) {
+            try {
+              await _writeAtomicFile(cacheFile, raw);
+              await _channelsBox!.delete(playlistId);
+            } catch (_) {}
+          }
+          return channels;
+        } catch (e) {
+          debugPrint(
+            '[IptvStorage] Corrupt Hive channel blob for $playlistId, deleting: $e',
+          );
+          _corruptedPlaylistIds.add(playlistId);
+          await _channelsBox!.delete(playlistId);
+          return const <Channel>[];
         }
-        return _decodeChannelsJson(raw);
       }
       if (raw is List) {
         return raw
@@ -418,6 +570,8 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
     await metaBox.delete('$_metaPrefix$id');
     await metaBox.delete(id); // Clean any stray legacy key if present.
     await _channelsBox!.delete(id);
+    await _deleteCacheFileIfExists(id);
+    _corruptedPlaylistIds.remove(id);
 
     final order = _readOrderList(metaBox)..removeWhere((e) => e == id);
     await metaBox.put(_orderKey, jsonEncode(order));
@@ -438,6 +592,23 @@ class HiveIptvStorageAdapter implements IptvStorageAdapter {
     }
     await metaBox.put(_orderKey, jsonEncode(const <String>[]));
     await _channelsBox!.clear();
+    _corruptedPlaylistIds.clear();
+    final dir = _resolvedCacheDir;
+    if (dir != null) {
+      try {
+        if (await dir.exists()) {
+          await for (final entity in dir.list()) {
+            if (entity is File &&
+                (entity.path.endsWith('.json') ||
+                    entity.path.endsWith('.json.tmp'))) {
+              await entity.delete();
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('[IptvStorage] Error clearing disk cache dir: $e');
+      }
+    }
   }
 
   IptvGlobalSettings _parseGlobalSettings(dynamic raw) {

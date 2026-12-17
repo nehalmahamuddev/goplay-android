@@ -102,27 +102,35 @@ class IptvViewSettingsSheet extends ConsumerWidget {
     }
   }
 
+  static const _sheetRadius = BorderRadius.vertical(top: Radius.circular(20));
+  static const _handleRadius = BorderRadius.all(Radius.circular(2));
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
-    final configs = ref.watch(iptvViewConfigsProvider);
-    final config =
-        configs[playlistId] ?? configs['default'] ?? const IptvViewConfig();
+    final config = ref.watch(iptvViewConfigForPlaylistProvider(playlistId));
     final widthDp = MediaQuery.sizeOf(context).width;
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final maxCols = _maxColumnsForWidth(widthDp);
     final clampedSpan = config.spanCount.clamp(1, maxCols);
-    final ratioPreset = IptvPosterRatioPreset.byIndex(config.posterRatioIndex);
+    final clampedRatioIndex = config.posterRatioIndex.clamp(0, 8);
+    final ratioPreset = IptvPosterRatioPreset.byIndex(clampedRatioIndex);
 
     final columnsEnabled = config.mode == IptvDisplayMode.poster ||
         config.mode == IptvDisplayMode.square;
     final ratioEnabled = config.mode == IptvDisplayMode.poster;
+    final sliderTheme = SliderTheme.of(context).copyWith(
+      activeTrackColor: accentColor.color,
+      inactiveTrackColor: themeMode.dividerColor,
+      thumbColor: accentColor.color,
+      overlayColor: accentColor.color.withValues(alpha: 0.2),
+    );
 
     return Container(
       decoration: BoxDecoration(
         color: themeMode.surfaceContainerHigh,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: _sheetRadius,
         border: Border(
           top: BorderSide(color: themeMode.dividerColor, width: 1),
         ),
@@ -139,7 +147,7 @@ class IptvViewSettingsSheet extends ConsumerWidget {
               margin: const EdgeInsets.only(bottom: 16),
               decoration: BoxDecoration(
                 color: themeMode.dividerColor,
-                borderRadius: BorderRadius.circular(2),
+                borderRadius: _handleRadius,
               ),
             ),
           ),
@@ -264,12 +272,7 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                   ],
                 ),
                 SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    activeTrackColor: accentColor.color,
-                    inactiveTrackColor: themeMode.dividerColor,
-                    thumbColor: accentColor.color,
-                    overlayColor: accentColor.color.withValues(alpha: 0.2),
-                  ),
+                  data: sliderTheme,
                   child: Slider(
                     min: 1.0,
                     max: maxCols.toDouble(),
@@ -277,10 +280,12 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                     value: clampedSpan.toDouble(),
                     onChanged: columnsEnabled
                         ? (v) {
+                            final nextSpan = v.round();
+                            if (nextSpan == clampedSpan) return;
                             HapticFeedback.selectionClick();
                             ref.read(iptvViewConfigsProvider.notifier).setConfig(
                                   playlistId,
-                                  config.copyWith(spanCount: v.round()),
+                                  config.copyWith(spanCount: nextSpan),
                                 );
                           }
                         : null,
@@ -319,23 +324,20 @@ class IptvViewSettingsSheet extends ConsumerWidget {
                   ],
                 ),
                 SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    activeTrackColor: accentColor.color,
-                    inactiveTrackColor: themeMode.dividerColor,
-                    thumbColor: accentColor.color,
-                    overlayColor: accentColor.color.withValues(alpha: 0.2),
-                  ),
+                  data: sliderTheme,
                   child: Slider(
                     min: 0.0,
                     max: 8.0,
                     divisions: 8,
-                    value: config.posterRatioIndex.clamp(0, 8).toDouble(),
+                    value: clampedRatioIndex.toDouble(),
                     onChanged: ratioEnabled
                         ? (v) {
+                            final nextRatio = v.round();
+                            if (nextRatio == clampedRatioIndex) return;
                             HapticFeedback.selectionClick();
                             ref.read(iptvViewConfigsProvider.notifier).setConfig(
                                   playlistId,
-                                  config.copyWith(posterRatioIndex: v.round()),
+                                  config.copyWith(posterRatioIndex: nextRatio),
                                 );
                           }
                         : null,
@@ -354,6 +356,7 @@ class IptvViewSettingsSheet extends ConsumerWidget {
     IptvViewConfig current,
     IptvDisplayMode mode,
   ) {
+    if (current.mode == mode) return;
     HapticFeedback.selectionClick();
     final defaultSpan = switch (mode) {
       IptvDisplayMode.list => 1,
@@ -369,6 +372,8 @@ class IptvViewSettingsSheet extends ConsumerWidget {
 }
 
 class _ModeChip extends StatelessWidget {
+  static const _chipRadius = BorderRadius.all(Radius.circular(10));
+
   final IconData icon;
   final String label;
   final bool selected;
@@ -390,7 +395,7 @@ class _ModeChip extends StatelessWidget {
     return Expanded(
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: _chipRadius,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
           padding: const EdgeInsets.symmetric(vertical: 10),
@@ -398,7 +403,7 @@ class _ModeChip extends StatelessWidget {
             color: selected
                 ? accentColor.color.withValues(alpha: 0.14)
                 : themeMode.cardColor,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: _chipRadius,
             border: Border.all(
               color: selected ? accentColor.color : themeMode.dividerColor,
               width: selected ? 1.4 : 1,

@@ -258,6 +258,12 @@ final RegExp _kXmltvTimestampRegex = RegExp(
   r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(?:\s*([+-]\d{2}:?\d{2}|Z))?',
 );
 
+/// Single-pass `#EXTINF` / `#EXTM3U` attribute scanner extracting `key="val"`
+/// or `key='val'` pairs without running 10 separate regexes per line.
+final RegExp _kSinglePassAttrRegex = RegExp(
+  r'''([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')''',
+);
+
 final Map<String, ({RegExp dbl, RegExp sgl})> _kAttrRegexCache = {
   for (final name in const [
     'url-tvg',
@@ -333,6 +339,10 @@ void _mergeKodiHeaderPairs(String raw, Map<String, String> target) {
 
 /// Parses either a M3U/M3U8 text playlist or a JSON playlist (`M3U8Entry` array
 /// or flat channel array) purely in memory (safe for background isolates).
+///
+/// Uses zero-copy index line scanning (avoiding `LineSplitter().convert`
+/// double-buffering), a single pre-compiled attribute regex pass per `#EXTINF`,
+/// and copy-on-write header sharing to minimize GC churn on 50k+ channel feeds.
 ParsedPlaylistResult parseM3uOrJsonContent(
   String content,
   String playlistId, {
@@ -340,14 +350,40 @@ ParsedPlaylistResult parseM3uOrJsonContent(
   DrmConfig? defaultDrm,
   String? defaultManifestType,
 }) {
-  final trimmed = content.trim();
-  if (trimmed.isEmpty) {
+  final contentLen = content.length;
+  var firstNonWs = 0;
+  while (firstNonWs < contentLen && content.codeUnitAt(firstNonWs) <= 0x20) {
+    firstNonWs++;
+  }
+  if (firstNonWs >= contentLen) {
     return const ParsedPlaylistResult(channels: []);
   }
 
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+  // Immutable shared headers reused across all channels that do not override
+  // per-channel HTTP headers or manifest hints (avoids 4-5 Map copies/channel).
+  final Map<String, String> sharedBaseHeaders = baseHeaders.isEmpty
+      ? const <String, String>{}
+      : Map<String, String>.unmodifiable(baseHeaders);
+  final String? normalizedDefaultManifest =
+      (defaultManifestType != null &&
+              defaultManifestType.trim().isNotEmpty &&
+              defaultManifestType.trim().toLowerCase() != 'auto')
+          ? defaultManifestType.trim()
+          : null;
+  final Map<String, String> sharedDefaultFinalHeaders =
+      (defaultDrm == null && normalizedDefaultManifest != null)
+          ? Map<String, String>.unmodifiable({
+              ...sharedBaseHeaders,
+              'X-Manifest-Type': normalizedDefaultManifest,
+            })
+          : sharedBaseHeaders;
+
+  final firstChar = content.codeUnitAt(firstNonWs);
+  if (firstChar == 0x5B /* [ */ || firstChar == 0x7B /* { */) {
     try {
-      final decoded = jsonDecode(trimmed);
+      final decoded = jsonDecode(
+        firstNonWs == 0 ? content : content.substring(firstNonWs),
+      );
       final List rawList;
       if (decoded is List) {
         rawList = decoded;
@@ -369,19 +405,13 @@ ParsedPlaylistResult parseM3uOrJsonContent(
       var index = 0;
       for (final row in rawList) {
         if (row is! Map) continue;
-        final map = Map<String, dynamic>.from(row);
 
-        final extInf = map['EXTINF'] is Map
-            ? Map<String, dynamic>.from(map['EXTINF'] as Map)
-            : null;
-        final kodiProp = map['KODIPROP'] is Map
-            ? Map<String, dynamic>.from(map['KODIPROP'] as Map)
-            : null;
-        final extVlcOpt = map['EXTVLCOPT'] is Map
-            ? Map<String, dynamic>.from(map['EXTVLCOPT'] as Map)
-            : null;
+        final extInf = row['EXTINF'] is Map ? row['EXTINF'] as Map : null;
+        final kodiProp = row['KODIPROP'] is Map ? row['KODIPROP'] as Map : null;
+        final extVlcOpt =
+            row['EXTVLCOPT'] is Map ? row['EXTVLCOPT'] as Map : null;
 
-        final rawUrl = (map['url'] ?? map['stream_url'] ?? map['streamUrl'] ?? '')
+        final rawUrl = (row['url'] ?? row['stream_url'] ?? row['streamUrl'] ?? '')
             .toString()
             .trim();
         if (rawUrl.isEmpty) continue;
@@ -390,49 +420,53 @@ ParsedPlaylistResult parseM3uOrJsonContent(
         final name = (extInf?['title'] ??
                 extInf?['tvgName'] ??
                 extInf?['tvg_name'] ??
-                map['name'] ??
-                map['title'] ??
+                row['name'] ??
+                row['title'] ??
                 'Channel $index')
             .toString()
             .trim();
         final logo = (extInf?['tvgLogo'] ??
                 extInf?['tvg_logo'] ??
                 extInf?['logo'] ??
-                map['logo'] ??
-                map['tvg-logo'])
+                row['logo'] ??
+                row['tvg-logo'])
             ?.toString();
         final group = (extInf?['groupTitle'] ??
                 extInf?['group_title'] ??
                 extInf?['group-title'] ??
-                map['group'] ??
-                map['category'])
+                row['group'] ??
+                row['category'])
             ?.toString();
         final tvgId = (extInf?['tvgId'] ??
                 extInf?['tvg_id'] ??
                 extInf?['tvg-id'] ??
-                map['tvgId'] ??
-                map['tvg_id'])
+                row['tvgId'] ??
+                row['tvg_id'])
             ?.toString();
         final tvgUrl = (extInf?['tvgUrl'] ??
                 extInf?['tvg_url'] ??
                 extInf?['tvg-url'] ??
-                map['tvgUrl'] ??
-                map['tvg_url'])
+                row['tvgUrl'] ??
+                row['tvg_url'])
             ?.toString();
 
-        final entryHeaders = Map<String, String>.from(baseHeaders);
-        if (map['headers'] is Map) {
-          for (final h in (map['headers'] as Map).entries) {
-            entryHeaders[h.key.toString()] = h.value.toString();
+        Map<String, String>? customHeaders;
+        Map<String, String> ensureEntryHeaders() =>
+            customHeaders ??= Map<String, String>.from(sharedBaseHeaders);
+
+        if (row['headers'] is Map && (row['headers'] as Map).isNotEmpty) {
+          final target = ensureEntryHeaders();
+          for (final h in (row['headers'] as Map).entries) {
+            target[h.key.toString()] = h.value.toString();
           }
         }
-        final exthttpRaw = map['exthttp']?.toString();
+        final exthttpRaw = row['exthttp']?.toString();
         if (exthttpRaw != null && exthttpRaw.trim().isNotEmpty) {
-          StreamUrlParser.mergeExtHttpHeaders(exthttpRaw, entryHeaders);
+          StreamUrlParser.mergeExtHttpHeaders(exthttpRaw, ensureEntryHeaders());
         }
-        final authRaw = map['authorization']?.toString();
+        final authRaw = row['authorization']?.toString();
         if (authRaw != null && authRaw.trim().isNotEmpty) {
-          entryHeaders['Authorization'] = authRaw.trim();
+          ensureEntryHeaders()['Authorization'] = authRaw.trim();
         }
         if (extVlcOpt != null) {
           final ua = extVlcOpt['httpUserAgent'] ?? extVlcOpt['http-user-agent'];
@@ -440,21 +474,21 @@ ParsedPlaylistResult parseM3uOrJsonContent(
           final cookie = extVlcOpt['cookie'];
           final origin = extVlcOpt['httpOrigin'] ?? extVlcOpt['http-origin'];
           if (ua != null && ua.toString().isNotEmpty) {
-            entryHeaders['User-Agent'] = ua.toString();
+            ensureEntryHeaders()['User-Agent'] = ua.toString();
           }
           if (ref != null && ref.toString().isNotEmpty) {
-            entryHeaders['Referer'] = ref.toString();
+            ensureEntryHeaders()['Referer'] = ref.toString();
           }
           if (cookie != null && cookie.toString().isNotEmpty) {
-            entryHeaders['Cookie'] = cookie.toString();
+            ensureEntryHeaders()['Cookie'] = cookie.toString();
           }
           if (origin != null && origin.toString().isNotEmpty) {
-            entryHeaders['Origin'] = origin.toString();
+            ensureEntryHeaders()['Origin'] = origin.toString();
           }
         }
 
         String? entryManifest = defaultManifestType;
-        DrmConfig? entryDrm = DrmConfig.fromJson(map['drm']) ?? defaultDrm;
+        DrmConfig? entryDrm = DrmConfig.fromJson(row['drm']) ?? defaultDrm;
         if (kodiProp != null) {
           final licType =
               (kodiProp['licenseType'] ?? kodiProp['license_type'])?.toString();
@@ -471,43 +505,78 @@ ParsedPlaylistResult parseM3uOrJsonContent(
                 licenseKey: licKey,
                 manifestType: entryManifest,
                 keyEncoding: defaultDrm?.keyEncoding,
-                headers: entryHeaders,
+                headers: customHeaders ?? sharedBaseHeaders,
               ) ??
               entryDrm;
         }
 
-        final parsedUrl = StreamUrlParser.parseUrlWithParams(
-          rawUrl,
-          baseHeaders: entryHeaders,
-          baseDrm: entryDrm,
-          baseManifestType: entryManifest,
-        );
+        final String finalStreamUrl;
+        final Map<String, String> finalHeaders;
+        final DrmConfig? finalDrm;
 
-        final finalHeaders = Map<String, String>.from(parsedUrl.headers);
-        if (parsedUrl.drm == null &&
-            entryManifest != null &&
-            entryManifest.isNotEmpty &&
-            entryManifest != 'auto') {
-          finalHeaders['X-Manifest-Type'] = entryManifest;
+        if (!rawUrl.contains('|')) {
+          finalStreamUrl = rawUrl;
+          finalDrm = entryDrm;
+          if (customHeaders == null &&
+              entryManifest == defaultManifestType &&
+              finalDrm == defaultDrm) {
+            finalHeaders = sharedDefaultFinalHeaders;
+          } else {
+            final baseMap = customHeaders ?? sharedBaseHeaders;
+            if (finalDrm == null &&
+                entryManifest != null &&
+                entryManifest.isNotEmpty &&
+                entryManifest != 'auto') {
+              finalHeaders = Map<String, String>.from(baseMap)
+                ..['X-Manifest-Type'] = entryManifest;
+            } else {
+              finalHeaders = baseMap;
+            }
+          }
+        } else {
+          final parsedUrl = StreamUrlParser.parseUrlWithParams(
+            rawUrl,
+            baseHeaders: customHeaders ?? sharedBaseHeaders,
+            baseDrm: entryDrm,
+            baseManifestType: entryManifest,
+          );
+          finalStreamUrl = parsedUrl.url;
+          finalDrm = parsedUrl.drm;
+          if (finalDrm == null &&
+              entryManifest != null &&
+              entryManifest.isNotEmpty &&
+              entryManifest != 'auto') {
+            finalHeaders = Map<String, String>.from(parsedUrl.headers)
+              ..['X-Manifest-Type'] = entryManifest;
+          } else {
+            finalHeaders = parsedUrl.headers;
+          }
         }
+
+        final trimmedTvgId = tvgId?.trim();
+        final trimmedLogo = logo?.trim();
+        final trimmedGroup = group?.trim();
+        final trimmedTvgUrl = tvgUrl?.trim();
 
         channels.add(
           Channel(
-            id: '${playlistId}_j_${(tvgId != null && tvgId.isNotEmpty) ? tvgId : index}_$index',
+            id: '${playlistId}_j_${(trimmedTvgId != null && trimmedTvgId.isNotEmpty) ? trimmedTvgId : index}_$index',
             name: name.isEmpty ? 'Channel $index' : name,
-            logo: (logo != null && logo.trim().isNotEmpty) ? logo.trim() : null,
-            category: (group != null && group.trim().isNotEmpty)
-                ? group.trim()
+            logo: (trimmedLogo != null && trimmedLogo.isNotEmpty)
+                ? trimmedLogo
+                : null,
+            category: (trimmedGroup != null && trimmedGroup.isNotEmpty)
+                ? trimmedGroup
                 : 'Undefined',
-            tvgId: (tvgId != null && tvgId.trim().isNotEmpty)
-                ? tvgId.trim()
+            tvgId: (trimmedTvgId != null && trimmedTvgId.isNotEmpty)
+                ? trimmedTvgId
                 : null,
-            tvgUrl: (tvgUrl != null && tvgUrl.trim().isNotEmpty)
-                ? tvgUrl.trim()
+            tvgUrl: (trimmedTvgUrl != null && trimmedTvgUrl.isNotEmpty)
+                ? trimmedTvgUrl
                 : null,
-            streamUrl: parsedUrl.url,
+            streamUrl: finalStreamUrl,
             headers: finalHeaders,
-            drm: parsedUrl.drm,
+            drm: finalDrm,
             isLive: true,
             quality: _inferQualityBadge(name),
             sortOrder: index,
@@ -523,7 +592,6 @@ ParsedPlaylistResult parseM3uOrJsonContent(
     }
   }
 
-  final lines = const LineSplitter().convert(content);
   final channels = <Channel>[];
 
   String? detectedEpgUrl;
@@ -532,12 +600,17 @@ ParsedPlaylistResult parseM3uOrJsonContent(
   String? currentGroup;
   String? currentTvgId;
   String? currentTvgUrl;
-  var currentHeaders = Map<String, String>.from(baseHeaders);
-  var currentLicenseHeaders = <String, String>{};
+  Map<String, String>? currentHeaders;
+  Map<String, String>? currentLicenseHeaders;
   String? currentLicenseType;
   String? currentLicenseKey;
   var currentManifestType = defaultManifestType;
   var hasExtInf = false;
+
+  Map<String, String> ensureHeaders() =>
+      currentHeaders ??= Map<String, String>.from(sharedBaseHeaders);
+  Map<String, String> ensureLicenseHeaders() =>
+      currentLicenseHeaders ??= <String, String>{};
 
   void resetItemState() {
     currentName = null;
@@ -545,8 +618,8 @@ ParsedPlaylistResult parseM3uOrJsonContent(
     currentGroup = null;
     currentTvgId = null;
     currentTvgUrl = null;
-    currentHeaders = Map<String, String>.from(baseHeaders);
-    currentLicenseHeaders = <String, String>{};
+    currentHeaders = null;
+    currentLicenseHeaders = null;
     currentLicenseType = null;
     currentLicenseKey = null;
     currentManifestType = defaultManifestType;
@@ -554,171 +627,260 @@ ParsedPlaylistResult parseM3uOrJsonContent(
   }
 
   var index = 0;
+  var lineStart = firstNonWs;
 
-  for (var i = 0; i < lines.length; i++) {
-    final line = lines[i].trim();
-    if (line.isEmpty) continue;
-
-    if (line.startsWith('#EXTM3U')) {
-      final epgAttr = _extractAttr(line, const ['url-tvg', 'x-tvg-url', 'tvg-url']);
-      if (epgAttr != null && epgAttr.isNotEmpty) {
-        detectedEpgUrl = epgAttr;
-      }
-      continue;
+  while (lineStart < contentLen) {
+    var lineEnd = content.indexOf('\n', lineStart);
+    if (lineEnd == -1) lineEnd = contentLen;
+    final nextLineStart = lineEnd + 1;
+    if (lineEnd > lineStart &&
+        content.codeUnitAt(lineEnd - 1) == 0x0D /* \r */) {
+      lineEnd--;
     }
 
-    if (line.startsWith('#EXTINF:')) {
-      resetItemState();
-      hasExtInf = true;
-
-      currentLogo = _extractAttr(line, const ['tvg-logo']);
-      currentGroup = _extractAttr(line, const ['group-title']);
-      currentTvgId = _extractAttr(line, const ['tvg-id']);
-      currentTvgUrl = _extractAttr(line, const ['tvg-url']);
-      final tvgName = _extractAttr(line, const ['tvg-name']);
-
-      final commaIndex = _findExtInfTitleComma(line);
-      if (commaIndex != -1 && commaIndex < line.length - 1) {
-        final titlePart = line.substring(commaIndex + 1).trim();
-        currentName = titlePart.isNotEmpty ? titlePart : tvgName;
-      } else {
-        currentName = tvgName;
-      }
-      continue;
+    var trimStart = lineStart;
+    var trimEnd = lineEnd;
+    while (trimStart < trimEnd && content.codeUnitAt(trimStart) <= 0x20) {
+      trimStart++;
     }
+    while (trimEnd > trimStart && content.codeUnitAt(trimEnd - 1) <= 0x20) {
+      trimEnd--;
+    }
+    lineStart = nextLineStart;
+    if (trimStart >= trimEnd) continue;
 
-    if (line.startsWith('#EXTVLCOPT:')) {
-      final opt = line.substring('#EXTVLCOPT:'.length).trim();
-      final eqIdx = opt.indexOf('=');
-      if (eqIdx > 0) {
-        final k = opt.substring(0, eqIdx).trim().toLowerCase();
-        final v = opt.substring(eqIdx + 1).trim();
-        if (v.isNotEmpty) {
-          switch (k) {
-            case 'http-user-agent':
-              currentHeaders['User-Agent'] = v;
-              break;
-            case 'http-referrer':
-            case 'http-referer':
-              currentHeaders['Referer'] = v;
-              break;
-            case 'cookie':
-              currentHeaders['Cookie'] = v;
-              break;
-            case 'http-origin':
-              currentHeaders['Origin'] = v;
-              break;
+    final line = content.substring(trimStart, trimEnd);
+    final firstUnit = line.codeUnitAt(0);
+
+    if (firstUnit == 0x23 /* # */) {
+      if (line.startsWith('#EXTINF:')) {
+        resetItemState();
+        hasExtInf = true;
+
+        final commaIndex = _findExtInfTitleComma(line);
+        final attrSlice = commaIndex != -1
+            ? line.substring('#EXTINF:'.length, commaIndex)
+            : line.substring('#EXTINF:'.length);
+
+        String? tvgName;
+        if (attrSlice.contains('=')) {
+          for (final m in _kSinglePassAttrRegex.allMatches(attrSlice)) {
+            final key = m.group(1)!.toLowerCase();
+            final rawVal = m.group(2) ?? m.group(3);
+            if (rawVal == null) continue;
+            final val = rawVal.trim();
+            switch (key) {
+              case 'tvg-logo':
+                currentLogo ??= val;
+                break;
+              case 'group-title':
+                currentGroup ??= val;
+                break;
+              case 'tvg-id':
+                currentTvgId ??= val;
+                break;
+              case 'tvg-url':
+                currentTvgUrl ??= val;
+                break;
+              case 'tvg-name':
+                tvgName ??= val;
+                break;
+            }
           }
         }
-      }
-      continue;
-    }
 
-    if (line.startsWith('#EXTHTTP:')) {
-      final rawHttp = line.substring('#EXTHTTP:'.length).trim();
-      if (rawHttp.isNotEmpty) {
-        StreamUrlParser.mergeExtHttpHeaders(rawHttp, currentHeaders);
-      }
-      continue;
-    }
-
-    if (line.startsWith('#KODIPROP:')) {
-      final prop = line.substring('#KODIPROP:'.length).trim();
-      final eqIdx = prop.indexOf('=');
-      if (eqIdx > 0) {
-        final k = prop.substring(0, eqIdx).trim().toLowerCase();
-        final v = prop.substring(eqIdx + 1).trim();
-        if (k.contains('license_type') || k == 'licensetype') {
-          currentLicenseType = v.toLowerCase();
-        } else if (k.contains('license_key') || k == 'licensekey') {
-          currentLicenseKey = v;
-        } else if (k.contains('manifest_type') || k == 'manifesttype') {
-          currentManifestType = v.toLowerCase();
-        } else if (k.contains('stream_headers') || k == 'streamheaders') {
-          _mergeKodiHeaderPairs(v, currentHeaders);
-        } else if (k.contains('license_headers') || k == 'licenseheaders') {
-          _mergeKodiHeaderPairs(v, currentLicenseHeaders);
+        if (commaIndex != -1 && commaIndex < line.length - 1) {
+          final titlePart = line.substring(commaIndex + 1).trim();
+          currentName = titlePart.isNotEmpty ? titlePart : tvgName;
+        } else {
+          currentName = tvgName;
         }
+        continue;
       }
-      continue;
+
+      if (line.startsWith('#EXTM3U')) {
+        final epgAttr =
+            _extractAttr(line, const ['url-tvg', 'x-tvg-url', 'tvg-url']);
+        if (epgAttr != null && epgAttr.isNotEmpty) {
+          detectedEpgUrl = epgAttr;
+        }
+        continue;
+      }
+
+      if (line.startsWith('#EXTVLCOPT:')) {
+        final opt = line.substring('#EXTVLCOPT:'.length).trim();
+        final eqIdx = opt.indexOf('=');
+        if (eqIdx > 0) {
+          final k = opt.substring(0, eqIdx).trim().toLowerCase();
+          final v = opt.substring(eqIdx + 1).trim();
+          if (v.isNotEmpty) {
+            switch (k) {
+              case 'http-user-agent':
+                ensureHeaders()['User-Agent'] = v;
+                break;
+              case 'http-referrer':
+              case 'http-referer':
+                ensureHeaders()['Referer'] = v;
+                break;
+              case 'cookie':
+                ensureHeaders()['Cookie'] = v;
+                break;
+              case 'http-origin':
+                ensureHeaders()['Origin'] = v;
+                break;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (line.startsWith('#EXTHTTP:')) {
+        final rawHttp = line.substring('#EXTHTTP:'.length).trim();
+        if (rawHttp.isNotEmpty) {
+          StreamUrlParser.mergeExtHttpHeaders(rawHttp, ensureHeaders());
+        }
+        continue;
+      }
+
+      if (line.startsWith('#KODIPROP:')) {
+        final prop = line.substring('#KODIPROP:'.length).trim();
+        final eqIdx = prop.indexOf('=');
+        if (eqIdx > 0) {
+          final k = prop.substring(0, eqIdx).trim().toLowerCase();
+          final v = prop.substring(eqIdx + 1).trim();
+          if (k.contains('license_type') || k == 'licensetype') {
+            currentLicenseType = v.toLowerCase();
+          } else if (k.contains('license_key') || k == 'licensekey') {
+            currentLicenseKey = v;
+          } else if (k.contains('manifest_type') || k == 'manifesttype') {
+            currentManifestType = v.toLowerCase();
+          } else if (k.contains('stream_headers') || k == 'streamheaders') {
+            _mergeKodiHeaderPairs(v, ensureHeaders());
+          } else if (k.contains('license_headers') || k == 'licenseheaders') {
+            _mergeKodiHeaderPairs(v, ensureLicenseHeaders());
+          }
+        }
+        continue;
+      }
+
+      // Commented-out stream URL fallback (only lowercases `#`-prefixed lines).
+      final lower = line.toLowerCase();
+      if (!(lower.startsWith('#http://') ||
+          lower.startsWith('#https://') ||
+          lower.startsWith('#rtmp://') ||
+          lower.startsWith('#rtsp://'))) {
+        continue;
+      }
     }
 
-    String? candidateStream;
-    final lower = line.toLowerCase();
-    if (!line.startsWith('#')) {
-      candidateStream = line;
-    } else if (lower.startsWith('#http://') ||
-        lower.startsWith('#https://') ||
-        lower.startsWith('#rtmp://') ||
-        lower.startsWith('#rtsp://')) {
-      candidateStream = line.substring(1).trim();
-    }
-
-    if (candidateStream == null) continue;
+    final candidateStream =
+        firstUnit == 0x23 /* # */ ? line.substring(1).trim() : line;
 
     final isSupportedProtocol =
-        _kSupportedProtocolRegex.hasMatch(candidateStream) || hasExtInf;
+        hasExtInf || _kSupportedProtocolRegex.hasMatch(candidateStream);
     if (!isSupportedProtocol) {
       continue;
     }
 
-    final mergedLicHeaders = <String, String>{
-      ...currentHeaders,
-      ...currentLicenseHeaders,
-    };
+    final hasCustomDrmOrManifest = currentLicenseType != null ||
+        currentLicenseKey != null ||
+        currentLicenseHeaders != null ||
+        currentManifestType != defaultManifestType;
+    final hasPipeParams = candidateStream.contains('|');
 
-    final baseDrm = StreamUrlParser.buildDrmFromKodiProps(
-          licenseType: currentLicenseType,
-          licenseKey: currentLicenseKey,
-          manifestType: currentManifestType,
-          keyEncoding: defaultDrm?.keyEncoding,
-          headers: mergedLicHeaders,
-        ) ??
-        defaultDrm;
+    final String finalStreamUrl;
+    final Map<String, String> finalHeaders;
+    final DrmConfig? finalDrm;
 
-    final parsedUrl = StreamUrlParser.parseUrlWithParams(
-      candidateStream,
-      baseHeaders: currentHeaders,
-      baseDrm: baseDrm,
-      baseManifestType: currentManifestType,
-    );
+    if (!hasCustomDrmOrManifest && !hasPipeParams && currentHeaders == null) {
+      // Zero-allocation fast path for standard M3U entries.
+      finalStreamUrl = candidateStream;
+      finalHeaders = sharedDefaultFinalHeaders;
+      finalDrm = defaultDrm;
+    } else {
+      final effectiveHeaders = currentHeaders ?? sharedBaseHeaders;
+      final Map<String, String> mergedLicHeaders;
+      if (currentLicenseHeaders != null && currentLicenseHeaders!.isNotEmpty) {
+        mergedLicHeaders = <String, String>{
+          ...effectiveHeaders,
+          ...currentLicenseHeaders!,
+        };
+      } else {
+        mergedLicHeaders = effectiveHeaders;
+      }
 
-    final finalHeaders = Map<String, String>.from(parsedUrl.headers);
-    if (parsedUrl.drm == null &&
-        currentManifestType != null &&
-        currentManifestType!.trim().isNotEmpty &&
-        currentManifestType!.trim().toLowerCase() != 'auto') {
-      finalHeaders['X-Manifest-Type'] = currentManifestType!.trim();
+      final baseDrm = hasCustomDrmOrManifest
+          ? (StreamUrlParser.buildDrmFromKodiProps(
+                licenseType: currentLicenseType,
+                licenseKey: currentLicenseKey,
+                manifestType: currentManifestType,
+                keyEncoding: defaultDrm?.keyEncoding,
+                headers: mergedLicHeaders,
+              ) ??
+              defaultDrm)
+          : defaultDrm;
+
+      if (hasPipeParams) {
+        final parsedUrl = StreamUrlParser.parseUrlWithParams(
+          candidateStream,
+          baseHeaders: effectiveHeaders,
+          baseDrm: baseDrm,
+          baseManifestType: currentManifestType,
+        );
+        finalStreamUrl = parsedUrl.url;
+        finalDrm = parsedUrl.drm;
+        if (finalDrm == null &&
+            currentManifestType != null &&
+            currentManifestType!.trim().isNotEmpty &&
+            currentManifestType!.trim().toLowerCase() != 'auto') {
+          finalHeaders = Map<String, String>.from(parsedUrl.headers)
+            ..['X-Manifest-Type'] = currentManifestType!.trim();
+        } else {
+          finalHeaders = parsedUrl.headers;
+        }
+      } else {
+        finalStreamUrl = candidateStream;
+        finalDrm = baseDrm;
+        if (finalDrm == null &&
+            currentManifestType != null &&
+            currentManifestType!.trim().isNotEmpty &&
+            currentManifestType!.trim().toLowerCase() != 'auto') {
+          finalHeaders = Map<String, String>.from(effectiveHeaders)
+            ..['X-Manifest-Type'] = currentManifestType!.trim();
+        } else {
+          finalHeaders = effectiveHeaders;
+        }
+      }
     }
 
     index++;
-    final displayTitle = (currentName != null && currentName!.trim().isNotEmpty)
-        ? currentName!.trim()
+    final displayTitle = (currentName != null && currentName!.isNotEmpty)
+        ? currentName!
         : 'Channel $index';
     final safeIdPart =
-        (currentTvgId != null && currentTvgId!.trim().isNotEmpty)
-            ? currentTvgId!.trim()
+        (currentTvgId != null && currentTvgId!.isNotEmpty)
+            ? currentTvgId!
             : '$index';
 
     channels.add(
       Channel(
         id: '${playlistId}_c_${safeIdPart}_$index',
         name: displayTitle,
-        logo: (currentLogo != null && currentLogo!.trim().isNotEmpty)
-            ? currentLogo!.trim()
+        logo: (currentLogo != null && currentLogo!.isNotEmpty)
+            ? currentLogo
             : null,
-        category: (currentGroup != null && currentGroup!.trim().isNotEmpty)
-            ? currentGroup!.trim()
+        category: (currentGroup != null && currentGroup!.isNotEmpty)
+            ? currentGroup!
             : 'Undefined',
-        tvgId: (currentTvgId != null && currentTvgId!.trim().isNotEmpty)
-            ? currentTvgId!.trim()
+        tvgId: (currentTvgId != null && currentTvgId!.isNotEmpty)
+            ? currentTvgId
             : null,
-        tvgUrl: (currentTvgUrl != null && currentTvgUrl!.trim().isNotEmpty)
-            ? currentTvgUrl!.trim()
+        tvgUrl: (currentTvgUrl != null && currentTvgUrl!.isNotEmpty)
+            ? currentTvgUrl
             : null,
-        streamUrl: parsedUrl.url,
+        streamUrl: finalStreamUrl,
         headers: finalHeaders,
-        drm: parsedUrl.drm,
+        drm: finalDrm,
         isLive: true,
         quality: _inferQualityBadge(displayTitle),
         sortOrder: index,

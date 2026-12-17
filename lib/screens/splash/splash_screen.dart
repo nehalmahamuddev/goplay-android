@@ -7,6 +7,7 @@ import '../../core/typography.dart';
 import '../../main.dart' show appInitFuture;
 import '../../models/nav_destination.dart';
 import '../../providers/app_providers.dart';
+import '../../providers/events_api_providers.dart';
 
 class SplashScreen extends ConsumerStatefulWidget {
   const SplashScreen({super.key});
@@ -66,9 +67,10 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
     ];
 
     // First install: download initial database while splash animates so Home is never empty
+    final workerEventsEnabled = ref.read(eventsApiConfigProvider).enabled;
     if (!hasInitialData) {
       waitList.add(
-        catalog.sync().catchError((e) {
+        catalog.sync(includeEvents: !workerEventsEnabled).catchError((e) {
           debugPrint('Initial sync in splash error: $e');
         }),
       );
@@ -79,7 +81,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
 
       // Returning user: trigger silent background sync without blocking Home
       if (hasInitialData) {
-        unawaited(catalog.sync().catchError((e) {
+        unawaited(catalog.sync(includeEvents: !workerEventsEnabled).catchError((e) {
           debugPrint('Silent background sync error: $e');
         }));
       }

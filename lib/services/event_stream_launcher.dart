@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/theme.dart';
 import '../models/event.dart';
+import '../providers/playback_providers.dart';
 import 'playback/playback_session.dart';
 
 /// Convenience launcher delegating Live Event launch prep to [PlaybackSessionCoordinator].
@@ -12,11 +14,26 @@ import 'playback/playback_session.dart';
 class EventStreamLauncher {
   EventStreamLauncher._();
 
-  static const PlaybackSessionCoordinator _coordinator = PlaybackSessionCoordinator();
+  static const PlaybackSessionCoordinator _fallbackCoordinator =
+      PlaybackSessionCoordinator();
+
+  static PlaybackSessionCoordinator _resolveCoordinator(BuildContext context) {
+    try {
+      return ProviderScope.containerOf(context, listen: false)
+          .read(playbackSessionCoordinatorProvider);
+    } catch (_) {
+      return _fallbackCoordinator;
+    }
+  }
 
   /// Resolves event streams and pushes `PlayerScreen` directly on tap.
-  static Future<void> launch(BuildContext context, SportEvent event) async {
-    final args = _coordinator.buildEventLaunch(event);
+  static Future<void> launch(
+    BuildContext context,
+    SportEvent event, {
+    PlaybackSessionCoordinator? coordinator,
+  }) async {
+    final activeCoordinator = coordinator ?? _resolveCoordinator(context);
+    final args = activeCoordinator.buildEventLaunch(event);
     if (args == null) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

@@ -18,6 +18,8 @@ class IptvEpgIndex {
   final Map<String, List<IptvEpgProgramme>> _playlistMap;
   final List<Map<String, List<IptvEpgProgramme>>> _globalMaps;
   final Map<String, List<IptvEpgProgramme>> _channelMemo = {};
+  Iterable<Channel>? _lastMatchCheckChannels;
+  bool? _lastMatchCheckResult;
 
   bool get isEmpty =>
       _playlistMap.isEmpty && _globalMaps.every((m) => m.isEmpty);
@@ -54,10 +56,39 @@ class IptvEpgIndex {
   /// (used to decide whether the scoped 60-second live EPG ticker should run).
   bool hasAnyMatchFor(Iterable<Channel> channels) {
     if (isEmpty) return false;
-    for (final ch in channels) {
-      if (programmesFor(ch).isNotEmpty) return true;
+    if (identical(channels, _lastMatchCheckChannels) &&
+        _lastMatchCheckResult != null) {
+      return _lastMatchCheckResult!;
     }
-    return false;
+    var found = false;
+    for (final ch in channels) {
+      if (programmesFor(ch).isNotEmpty) {
+        found = true;
+        break;
+      }
+    }
+    _lastMatchCheckChannels = channels;
+    _lastMatchCheckResult = found;
+    return found;
+  }
+
+  /// Pre-maps all currently airing programmes for [channels] at [now] in a
+  /// single bulk pass (`channelId -> live IptvEpgProgramme`), so UI list/grid
+  /// `itemBuilder`s only perform an O(1) map lookup with zero per-row search.
+  Map<String, IptvEpgProgramme> buildActiveProgrammesMap(
+    Iterable<Channel> channels,
+    DateTime now,
+  ) {
+    if (isEmpty) return const <String, IptvEpgProgramme>{};
+    final active = <String, IptvEpgProgramme>{};
+    for (final ch in channels) {
+      final live = liveProgrammeAt(ch, now);
+      if (live != null) {
+        active[ch.id] = live;
+      }
+    }
+    if (active.isEmpty) return const <String, IptvEpgProgramme>{};
+    return Map<String, IptvEpgProgramme>.unmodifiable(active);
   }
 
   /// Binary-searches the sorted programme list for the broadcast live at [now].

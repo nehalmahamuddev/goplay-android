@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,15 @@ import '../../../providers/theme_provider.dart';
 import '../../../services/playback/iptv_playback_launcher.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../../../widgets/tv_modal.dart';
+
+final DateFormat _kEpgTimeFmt = DateFormat('HH:mm');
+final RegExp _kBadStatePrefixRegex = RegExp(r'^Bad state:\s*');
+const BorderRadius _kSheetTopRadius =
+    BorderRadius.vertical(top: Radius.circular(20));
+const BorderRadius _kCardRadius = BorderRadius.all(Radius.circular(10));
+const BorderRadius _kSmallRadius = BorderRadius.all(Radius.circular(8));
+const BorderRadius _kHandleRadius = BorderRadius.all(Radius.circular(2));
+const BorderRadius _kBadgeRadius = BorderRadius.all(Radius.circular(4));
 
 /// Quick 3-column category jump bottom sheet replicating `action_tab` (`res/F4.xml`, `context.md` §7.2).
 class IptvTabJumpSheet extends ConsumerWidget {
@@ -48,15 +58,62 @@ class IptvTabJumpSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
-    final settings = ref.watch(iptvSettingsProvider);
+    final sortByCount = ref.watch(
+      iptvSettingsProvider.select((s) => s.sortCategoriesByCount),
+    );
     final size = MediaQuery.sizeOf(context);
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final activeTitleLower = activeCategoryTitle.toLowerCase();
+
+    const mainAxisExtent = 62.0;
+    const mainAxisSpacing = 8.0;
+    final rowCount = (categories.length + 2) ~/ 3;
+    final naturalGridHeight = rowCount > 0
+        ? rowCount * mainAxisExtent + (rowCount - 1) * mainAxisSpacing
+        : 0.0;
+    final maxGridHeight = math.max(120.0, size.height * 0.78 - 104.0 - bottomPadding);
+    final gridHeight = math.min(naturalGridHeight, maxGridHeight);
+
+    final selectedDecoration = BoxDecoration(
+      color: accentColor.color.withAlpha(28),
+      borderRadius: _kCardRadius,
+      border: Border.all(color: accentColor.color, width: 1.4),
+    );
+    final defaultDecoration = BoxDecoration(
+      color: themeMode.cardColor,
+      borderRadius: _kCardRadius,
+      border: Border.all(color: themeMode.dividerColor, width: 1),
+    );
+    final selectedTitleStyle = TextStyle(
+      fontFamily: GoPlayType.family,
+      fontSize: 12,
+      fontWeight: FontWeight.w700,
+      color: accentColor.color,
+    );
+    final defaultTitleStyle = TextStyle(
+      fontFamily: GoPlayType.family,
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
+      color: themeMode.onSurfaceColor,
+    );
+    final selectedCountStyle = TextStyle(
+      fontFamily: GoPlayType.family,
+      fontSize: 10.5,
+      fontWeight: FontWeight.w600,
+      color: accentColor.color,
+    );
+    final defaultCountStyle = TextStyle(
+      fontFamily: GoPlayType.family,
+      fontSize: 10.5,
+      fontWeight: FontWeight.w600,
+      color: themeMode.onSurfaceMutedColor,
+    );
 
     return Container(
       constraints: BoxConstraints(maxHeight: size.height * 0.78),
       decoration: BoxDecoration(
         color: themeMode.surfaceContainerHigh,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: _kSheetTopRadius,
         border: Border(top: BorderSide(color: themeMode.dividerColor)),
       ),
       padding: EdgeInsets.fromLTRB(16, 10, 16, 16 + bottomPadding),
@@ -69,7 +126,7 @@ class IptvTabJumpSheet extends ConsumerWidget {
             margin: const EdgeInsets.only(bottom: 14),
             decoration: BoxDecoration(
               color: themeMode.dividerColor,
-              borderRadius: BorderRadius.circular(2),
+              borderRadius: _kHandleRadius,
             ),
           ),
           Row(
@@ -90,16 +147,16 @@ class IptvTabJumpSheet extends ConsumerWidget {
                   HapticFeedback.selectionClick();
                   ref.read(iptvSettingsProvider.notifier).toggleSortCategoriesByCount();
                 },
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: _kSmallRadius,
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   decoration: BoxDecoration(
-                    color: settings.sortCategoriesByCount
+                    color: sortByCount
                         ? accentColor.color.withAlpha(30)
                         : themeMode.cardColor,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: _kSmallRadius,
                     border: Border.all(
-                      color: settings.sortCategoriesByCount
+                      color: sortByCount
                           ? accentColor.color
                           : themeMode.dividerColor,
                     ),
@@ -110,18 +167,18 @@ class IptvTabJumpSheet extends ConsumerWidget {
                       Icon(
                         Icons.sort_rounded,
                         size: 15,
-                        color: settings.sortCategoriesByCount
+                        color: sortByCount
                             ? accentColor.color
                             : themeMode.onSurfaceMutedColor,
                       ),
                       const SizedBox(width: 5),
                       Text(
-                        settings.sortCategoriesByCount ? 'By Count' : 'Default Order',
+                        sortByCount ? 'By Count' : 'Default Order',
                         style: TextStyle(
                           fontFamily: GoPlayType.family,
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
-                          color: settings.sortCategoriesByCount
+                          color: sortByCount
                               ? accentColor.color
                               : themeMode.onSurfaceMutedColor,
                         ),
@@ -133,24 +190,27 @@ class IptvTabJumpSheet extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 12),
-          Flexible(
+          SizedBox(
+            height: gridHeight,
             child: GridView.builder(
-              shrinkWrap: true,
+              cacheExtent: 600,
+              addAutomaticKeepAlives: false,
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
-                mainAxisSpacing: 8,
+                mainAxisSpacing: mainAxisSpacing,
                 crossAxisSpacing: 8,
-                mainAxisExtent: 62,
+                mainAxisExtent: mainAxisExtent,
               ),
               itemCount: categories.length,
               itemBuilder: (context, index) {
                 final group = categories[index];
                 final isSelected =
-                    group.title.toLowerCase() == activeCategoryTitle.toLowerCase();
+                    group.title.toLowerCase() == activeTitleLower;
                 return TvFocusable(
+                  key: ValueKey(group.title),
                   autoFocus: isSelected,
                   excludeChildFocus: true,
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: _kCardRadius,
                   onTap: () {
                     HapticFeedback.selectionClick();
                     Navigator.of(context).pop();
@@ -158,18 +218,8 @@ class IptvTabJumpSheet extends ConsumerWidget {
                   },
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: isSelected
-                          ? accentColor.color.withAlpha(28)
-                          : themeMode.cardColor,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: isSelected
-                            ? accentColor.color
-                            : themeMode.dividerColor,
-                        width: isSelected ? 1.4 : 1,
-                      ),
-                    ),
+                    decoration:
+                        isSelected ? selectedDecoration : defaultDecoration,
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -178,23 +228,15 @@ class IptvTabJumpSheet extends ConsumerWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontFamily: GoPlayType.family,
-                            fontSize: 12,
-                            fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
-                            color: isSelected ? accentColor.color : themeMode.onSurfaceColor,
-                          ),
+                          style: isSelected
+                              ? selectedTitleStyle
+                              : defaultTitleStyle,
                         ),
                         Text(
                           '${group.count}',
-                          style: TextStyle(
-                            fontFamily: GoPlayType.family,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
-                            color: isSelected
-                                ? accentColor.color
-                                : themeMode.onSurfaceMutedColor,
-                          ),
+                          style: isSelected
+                              ? selectedCountStyle
+                              : defaultCountStyle,
                         ),
                       ],
                     ),
@@ -329,7 +371,9 @@ class _IptvCategorySelectorBodyState
       context: context,
       builder: (ctx) => Consumer(
         builder: (context, ref, _) {
-          final cats = ref.watch(iptvSettingsProvider).bookmarkCategories;
+          final cats = ref.watch(
+            iptvSettingsProvider.select((s) => s.bookmarkCategories),
+          );
           return AlertDialog(
             backgroundColor: themeMode.surfaceContainerHigh,
             shape: RoundedRectangleBorder(
@@ -382,11 +426,13 @@ class _IptvCategorySelectorBodyState
                     constraints: const BoxConstraints(maxHeight: 220),
                     child: ListView.builder(
                       shrinkWrap: true,
+                      addAutomaticKeepAlives: false,
                       itemCount: cats.length,
                       itemBuilder: (c, i) {
                         final cat = cats[i];
                         final isAll = cat.toLowerCase() == 'all';
                         return ListTile(
+                          key: ValueKey(cat),
                           dense: true,
                           contentPadding: EdgeInsets.zero,
                           title: Text(cat, style: TextStyle(color: themeMode.onSurfaceColor, fontSize: 13.5)),
@@ -423,7 +469,9 @@ class _IptvCategorySelectorBodyState
   Widget build(BuildContext context) {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
-    final categories = ref.watch(iptvSettingsProvider).bookmarkCategories;
+    final categories = ref.watch(
+      iptvSettingsProvider.select((s) => s.bookmarkCategories),
+    );
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
@@ -467,12 +515,14 @@ class _IptvCategorySelectorBodyState
             constraints: const BoxConstraints(maxHeight: 240),
             child: ListView.builder(
               shrinkWrap: true,
+              addAutomaticKeepAlives: false,
               itemCount: categories.length,
               itemBuilder: (context, i) {
                 final cat = categories[i];
                 final isAll = cat.toLowerCase() == 'all';
                 final checked = isAll || _selected.contains(cat);
                 return CheckboxListTile(
+                  key: ValueKey(cat),
                   value: checked,
                   dense: true,
                   contentPadding: EdgeInsets.zero,
@@ -586,20 +636,65 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
     final now = DateTime.now();
-    final timeFmt = DateFormat('HH:mm');
     final size = MediaQuery.sizeOf(context);
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final logoCachePx = (36 * dpr).round().clamp(36, 256);
 
-    // Partition upcoming/live programmes before past programmes (`context.md` §8.2)
-    final upcoming = programmes.where((p) => p.isUpcomingAt(now)).toList();
-    final past = programmes.where((p) => !p.isUpcomingAt(now)).toList();
-    final ordered = [...upcoming, ...past];
+    // Single-pass partition: upcoming/live programmes before past programmes (`context.md` §8.2)
+    final upcoming = <IptvEpgProgramme>[];
+    final past = <IptvEpgProgramme>[];
+    for (final p in programmes) {
+      if (p.isUpcomingAt(now)) {
+        upcoming.add(p);
+      } else {
+        past.add(p);
+      }
+    }
+    final ordered = upcoming.isEmpty
+        ? past
+        : (past.isEmpty ? upcoming : [...upcoming, ...past]);
+
+    final logoUrl = channel.logo?.trim();
+    final initialsFallback = Center(
+      child: Text(
+        channel.initials,
+        style: const TextStyle(
+          fontWeight: FontWeight.w800,
+          color: Colors.black87,
+        ),
+      ),
+    );
+    final titleStyle = TextStyle(
+      fontFamily: GoPlayType.family,
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      color: themeMode.onSurfaceColor,
+    );
+    final descStyle = TextStyle(
+      fontSize: 11.5,
+      color: themeMode.onSurfaceMutedColor,
+    );
+    final liveDecoration = BoxDecoration(
+      color: const Color(0xFF1A2622),
+      borderRadius: _kCardRadius,
+      border: Border.all(color: const Color(0xFF32D74B)),
+    );
+    final normalDecoration = BoxDecoration(
+      color: themeMode.cardColor,
+      borderRadius: _kCardRadius,
+      border: Border.all(color: themeMode.dividerColor),
+    );
+    final pastBadgeDecoration = BoxDecoration(
+      color: themeMode.dividerColor.withAlpha(80),
+      borderRadius: _kBadgeRadius,
+    );
 
     return Container(
       constraints: BoxConstraints(maxHeight: size.height * 0.70),
       decoration: BoxDecoration(
         color: themeMode.surfaceContainerHigh,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: _kSheetTopRadius,
         border: Border(top: BorderSide(color: themeMode.dividerColor)),
       ),
       padding: EdgeInsets.fromLTRB(16, 10, 16, 16 + bottomPadding),
@@ -614,7 +709,7 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
               margin: const EdgeInsets.only(bottom: 12),
               decoration: BoxDecoration(
                 color: themeMode.dividerColor,
-                borderRadius: BorderRadius.circular(2),
+                borderRadius: _kHandleRadius,
               ),
             ),
           ),
@@ -624,34 +719,23 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
               Container(
                 width: 44,
                 height: 44,
-                decoration: BoxDecoration(
+                decoration: const BoxDecoration(
                   color: Colors.white,
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: _kSmallRadius,
                 ),
                 padding: const EdgeInsets.all(4),
-                child: channel.logo != null && channel.logo!.isNotEmpty
+                child: logoUrl != null && logoUrl.isNotEmpty
                     ? CachedNetworkImage(
-                        imageUrl: channel.logo!,
+                        imageUrl: logoUrl,
                         fit: BoxFit.contain,
-                        errorWidget: (_, _, _) => Center(
-                          child: Text(
-                            channel.initials,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: Colors.black87,
-                            ),
-                          ),
-                        ),
+                        memCacheWidth: logoCachePx,
+                        memCacheHeight: logoCachePx,
+                        fadeInDuration: Duration.zero,
+                        fadeOutDuration: Duration.zero,
+                        placeholder: (_, _) => initialsFallback,
+                        errorWidget: (_, _, _) => initialsFallback,
                       )
-                    : Center(
-                        child: Text(
-                          channel.initials,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w800,
-                            color: Colors.black87,
-                          ),
-                        ),
-                      ),
+                    : initialsFallback,
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -730,6 +814,8 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
                   )
                 : ListView.separated(
                     shrinkWrap: true,
+                    cacheExtent: 600,
+                    addAutomaticKeepAlives: false,
                     itemCount: ordered.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (context, idx) {
@@ -737,18 +823,11 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
                       final isLive = p.isLiveAt(now);
                       final isUpcoming = !isLive && p.isUpcomingAt(now);
                       return Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: isLive
-                              ? const Color(0xFF1A2622)
-                              : themeMode.cardColor,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: isLive
-                                ? const Color(0xFF32D74B)
-                                : themeMode.dividerColor,
-                          ),
+                        key: ValueKey(
+                          '${p.startTime.millisecondsSinceEpoch}_${p.title}',
                         ),
+                        padding: const EdgeInsets.all(10),
+                        decoration: isLive ? liveDecoration : normalDecoration,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -757,16 +836,19 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                       horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: isLive
-                                        ? const Color(0x2232D74B)
-                                        : isUpcoming
-                                            ? const Color(0x22FFD54F)
-                                            : themeMode.dividerColor.withAlpha(80),
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
+                                  decoration: isLive
+                                      ? const BoxDecoration(
+                                          color: Color(0x2232D74B),
+                                          borderRadius: _kBadgeRadius,
+                                        )
+                                      : isUpcoming
+                                          ? const BoxDecoration(
+                                              color: Color(0x22FFD54F),
+                                              borderRadius: _kBadgeRadius,
+                                            )
+                                          : pastBadgeDecoration,
                                   child: Text(
-                                    '${timeFmt.format(p.startTime)} - ${timeFmt.format(p.stopTime)}',
+                                    '${_kEpgTimeFmt.format(p.startTime)} - ${_kEpgTimeFmt.format(p.stopTime)}',
                                     style: TextStyle(
                                       fontFamily: GoPlayType.family,
                                       fontSize: 10.5,
@@ -792,31 +874,20 @@ class IptvEpgInfoBottomSheet extends ConsumerWidget {
                               ],
                             ),
                             const SizedBox(height: 5),
-                            Text(
-                              p.title,
-                              style: TextStyle(
-                                fontFamily: GoPlayType.family,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: themeMode.onSurfaceColor,
-                              ),
-                            ),
+                            Text(p.title, style: titleStyle),
                             if (p.description != null && p.description!.isNotEmpty) ...[
                               const SizedBox(height: 3),
                               Text(
                                 p.description!,
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: themeMode.onSurfaceMutedColor,
-                                ),
+                                style: descStyle,
                               ),
                             ],
                             if (isLive) ...[
                               const SizedBox(height: 6),
                               ClipRRect(
-                                borderRadius: BorderRadius.circular(2),
+                                borderRadius: _kHandleRadius,
                                 child: LinearProgressIndicator(
                                   value: p.progressAt(now),
                                   minHeight: 3,
@@ -965,6 +1036,7 @@ class IptvChannelInfoListSheet extends ConsumerWidget {
           Flexible(
             child: ListView.separated(
               shrinkWrap: true,
+              addAutomaticKeepAlives: false,
               itemCount: entries.length,
               separatorBuilder: (_, _) =>
                   Divider(height: 1, color: themeMode.dividerColor),
@@ -1050,27 +1122,73 @@ class IptvBookmarksSheet extends ConsumerStatefulWidget {
 
 class _IptvBookmarksSheetState extends ConsumerState<IptvBookmarksSheet> {
   String _selectedCat = 'All';
+  Map<String, IptvBookmarkItem>? _cachedSourceMap;
+  String? _cachedSelectedCat;
+  List<IptvBookmarkItem> _cachedItems = const [];
+  List<Channel> _cachedScope = const [];
+
+  void _syncFilteredCache(Map<String, IptvBookmarkItem> bookmarksMap) {
+    if (identical(_cachedSourceMap, bookmarksMap) &&
+        _cachedSelectedCat == _selectedCat) {
+      return;
+    }
+    _cachedSourceMap = bookmarksMap;
+    _cachedSelectedCat = _selectedCat;
+
+    final selectedLower = _selectedCat.toLowerCase();
+    final isAll = selectedLower == 'all';
+    final filtered = <IptvBookmarkItem>[
+      for (final b in bookmarksMap.values)
+        if (isAll || b.categories.any((c) => c.toLowerCase() == selectedLower))
+          b,
+    ]..sort((a, b) => b.savedAt.compareTo(a.savedAt));
+
+    _cachedItems = filtered;
+    _cachedScope = [for (final e in filtered) e.channel];
+  }
 
   @override
   Widget build(BuildContext context) {
     final themeMode = ref.watch(activeThemeModeProvider);
     final accentColor = ref.watch(activeAccentColorProvider);
     final bookmarksMap = ref.watch(iptvBookmarksProvider);
-    final categories = ref.watch(iptvSettingsProvider).bookmarkCategories;
-    final items = bookmarksMap.values.where((b) {
-      if (_selectedCat.toLowerCase() == 'all') return true;
-      return b.categories.any((c) => c.toLowerCase() == _selectedCat.toLowerCase());
-    }).toList()
-      ..sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    final categories = ref.watch(
+      iptvSettingsProvider.select((s) => s.bookmarkCategories),
+    );
+    _syncFilteredCache(bookmarksMap);
+    final items = _cachedItems;
+    final scope = _cachedScope;
 
     final size = MediaQuery.sizeOf(context);
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final logoCachePx = (34 * dpr).round().clamp(34, 256);
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
+    final rowExtent = textScale <= 1.15 ? 80.0 : (80.0 * textScale).ceilToDouble();
+    final maxListHeight = math.max(140.0, size.height * 0.80 - 150.0 - bottomPadding);
+    final listHeight = math.min(items.length * rowExtent, maxListHeight);
+    final selectedCatLower = _selectedCat.toLowerCase();
+
+    final cardDecoration = BoxDecoration(
+      color: themeMode.cardColor,
+      borderRadius: _kCardRadius,
+      border: Border.all(color: themeMode.dividerColor),
+    );
+    final titleStyle = TextStyle(
+      color: themeMode.onSurfaceColor,
+      fontWeight: FontWeight.w700,
+      fontSize: 13.5,
+    );
+    final subtitleStyle = TextStyle(
+      color: themeMode.onSurfaceMutedColor,
+      fontSize: 11.5,
+    );
 
     return Container(
       constraints: BoxConstraints(maxHeight: size.height * 0.80),
       decoration: BoxDecoration(
         color: themeMode.surfaceContainerHigh,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: _kSheetTopRadius,
         border: Border(top: BorderSide(color: themeMode.dividerColor)),
       ),
       padding: EdgeInsets.fromLTRB(16, 10, 16, 16 + bottomPadding),
@@ -1085,7 +1203,7 @@ class _IptvBookmarksSheetState extends ConsumerState<IptvBookmarksSheet> {
               margin: const EdgeInsets.only(bottom: 14),
               decoration: BoxDecoration(
                 color: themeMode.dividerColor,
-                borderRadius: BorderRadius.circular(2),
+                borderRadius: _kHandleRadius,
               ),
             ),
           ),
@@ -1111,15 +1229,21 @@ class _IptvBookmarksSheetState extends ConsumerState<IptvBookmarksSheet> {
             height: 34,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
+              addAutomaticKeepAlives: false,
               itemCount: categories.length,
               separatorBuilder: (_, _) => const SizedBox(width: 8),
               itemBuilder: (context, idx) {
                 final cat = categories[idx];
-                final selected = cat.toLowerCase() == _selectedCat.toLowerCase();
+                final selected = cat.toLowerCase() == selectedCatLower;
                 return ChoiceChip(
+                  key: ValueKey(cat),
                   label: Text(cat),
                   selected: selected,
-                  onSelected: (_) => setState(() => _selectedCat = cat),
+                  onSelected: (_) {
+                    if (_selectedCat != cat) {
+                      setState(() => _selectedCat = cat);
+                    }
+                  },
                   selectedColor: accentColor.color,
                   backgroundColor: themeMode.cardColor,
                   labelStyle: TextStyle(
@@ -1135,119 +1259,120 @@ class _IptvBookmarksSheetState extends ConsumerState<IptvBookmarksSheet> {
             ),
           ),
           const SizedBox(height: 12),
-          Flexible(
-            child: items.isEmpty
-                ? Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 36),
-                    child: Center(
-                      child: Text(
-                        'No bookmarked IPTV channels yet.\nTap the heart icon on any channel to save it here.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: themeMode.onSurfaceMutedColor, fontSize: 13),
+          if (items.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 36),
+              child: Center(
+                child: Text(
+                  'No bookmarked IPTV channels yet.\nTap the heart icon on any channel to save it here.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: themeMode.onSurfaceMutedColor, fontSize: 13),
+                ),
+              ),
+            )
+          else
+            SizedBox(
+              height: listHeight,
+              child: ListView.builder(
+                key: PageStorageKey<String>('iptv_bookmarks_$_selectedCat'),
+                itemExtent: rowExtent,
+                cacheExtent: 800,
+                addAutomaticKeepAlives: false,
+                itemCount: items.length,
+                itemBuilder: (context, idx) {
+                  final bm = items[idx];
+                  final ch = bm.channel;
+                  final logoUrl = ch.logo?.trim();
+                  final fallback = Center(
+                    child: Text(
+                      ch.initials,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: Colors.black87,
                       ),
                     ),
-                  )
-                : ListView.separated(
-                    shrinkWrap: true,
-                    itemCount: items.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 8),
-                    itemBuilder: (context, idx) {
-                      final bm = items[idx];
-                      final ch = bm.channel;
-                      final scope = items.map((e) => e.channel).toList();
-                      return InkWell(
-                        onTap: () {
-                          Navigator.of(context).pop();
-                          widget.onPlayChannel(ch, scope);
-                        },
-                        borderRadius: BorderRadius.circular(10),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 10),
-                          decoration: BoxDecoration(
-                            color: themeMode.cardColor,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: themeMode.dividerColor),
-                          ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 42,
-                                height: 42,
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                padding: const EdgeInsets.all(4),
-                                child: ch.logo != null && ch.logo!.isNotEmpty
-                                    ? CachedNetworkImage(
-                                        imageUrl: ch.logo!,
-                                        fit: BoxFit.contain,
-                                        errorWidget: (_, _, _) => Center(
-                                          child: Text(
-                                            ch.initials,
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.w800,
-                                              color: Colors.black87,
-                                            ),
-                                          ),
-                                        ),
-                                      )
-                                    : Center(
-                                        child: Text(
-                                          ch.initials,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w800,
-                                            color: Colors.black87,
-                                          ),
-                                        ),
-                                      ),
+                  );
+                  return Padding(
+                    key: ValueKey(ch.id),
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: InkWell(
+                      onTap: () {
+                        Navigator.of(context).pop();
+                        widget.onPlayChannel(ch, scope);
+                      },
+                      borderRadius: _kCardRadius,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        decoration: cardDecoration,
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: const BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: _kSmallRadius,
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      ch.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: themeMode.onSurfaceColor,
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 13.5,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      '${bm.playlistName} • ${bm.categories.join(", ")}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: themeMode.onSurfaceMutedColor,
-                                        fontSize: 11.5,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                              padding: const EdgeInsets.all(4),
+                              child: logoUrl != null && logoUrl.isNotEmpty
+                                  ? CachedNetworkImage(
+                                      imageUrl: logoUrl,
+                                      fit: BoxFit.contain,
+                                      memCacheWidth: logoCachePx,
+                                      memCacheHeight: logoCachePx,
+                                      fadeInDuration: Duration.zero,
+                                      fadeOutDuration: Duration.zero,
+                                      placeholder: (_, _) => fallback,
+                                      errorWidget: (_, _, _) => fallback,
+                                    )
+                                  : fallback,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    ch.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: titleStyle,
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${bm.playlistName} • ${bm.categories.join(", ")}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: subtitleStyle,
+                                  ),
+                                ],
                               ),
-                              IconButton(
-                                icon: const Icon(
-                                  Icons.delete_outline_rounded,
-                                  color: Color(0xFFFF6B6B),
-                                  size: 20,
-                                ),
-                                onPressed: () => ref
-                                    .read(iptvBookmarksProvider.notifier)
-                                    .removeBookmark(ch.id),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints(
+                                minWidth: 40,
+                                minHeight: 40,
                               ),
-                            ],
-                          ),
+                              icon: const Icon(
+                                Icons.delete_outline_rounded,
+                                color: Color(0xFFFF6B6B),
+                                size: 20,
+                              ),
+                              onPressed: () => ref
+                                  .read(iptvBookmarksProvider.notifier)
+                                  .removeBookmark(ch.id),
+                            ),
+                          ],
                         ),
-                      );
-                    },
-                  ),
-          ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
         ],
       ),
     );
@@ -1412,7 +1537,7 @@ class _IptvSeriesEpisodesSheetState
                         Text(
                           snapshot.error
                               .toString()
-                              .replaceFirst(RegExp(r'^Bad state:\s*'), ''),
+                              .replaceFirst(_kBadStatePrefixRegex, ''),
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: themeMode.onSurfaceMutedColor,
@@ -1490,13 +1615,16 @@ class _IptvSeriesEpisodesSheetState
                     Flexible(
                       child: ListView.separated(
                         shrinkWrap: true,
+                        cacheExtent: 600,
+                        addAutomaticKeepAlives: false,
                         itemCount: activeSeason.episodes.length,
                         separatorBuilder: (_, _) => const SizedBox(height: 6),
                         itemBuilder: (ctx, idx) {
                           final ep = activeSeason.episodes[idx];
                           return TvFocusable(
+                            key: ValueKey(ep.playableChannel.id),
                             excludeChildFocus: true,
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: _kCardRadius,
                             onTap: () async {
                               Navigator.of(ctx).pop();
                               await launchIptvChannelPlayback(

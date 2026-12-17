@@ -126,6 +126,17 @@ class IptvViewConfig {
       posterRatioIndex: (json['posterRatioIndex'] as num?)?.toInt() ?? 0,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IptvViewConfig &&
+          mode == other.mode &&
+          spanCount == other.spanCount &&
+          posterRatioIndex == other.posterRatioIndex;
+
+  @override
+  int get hashCode => Object.hash(mode, spanCount, posterRatioIndex);
 }
 
 /// Global IPTV preferences mirrored from the source APK's SharedPreferences.
@@ -221,6 +232,40 @@ class IptvGlobalSettings {
       backgroundImagePath: json['backgroundImagePath'] as String?,
     );
   }
+
+  static bool _stringListEquals(List<String> a, List<String> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IptvGlobalSettings &&
+          sortCategoriesByCount == other.sortCategoriesByCount &&
+          hideAllCategory == other.hideAllCategory &&
+          cacheEnabled == other.cacheEnabled &&
+          rememberBookmarkChoice == other.rememberBookmarkChoice &&
+          backgroundMode == other.backgroundMode &&
+          backgroundImagePath == other.backgroundImagePath &&
+          _stringListEquals(rememberedCategories, other.rememberedCategories) &&
+          _stringListEquals(bookmarkCategories, other.bookmarkCategories);
+
+  @override
+  int get hashCode => Object.hash(
+        sortCategoriesByCount,
+        hideAllCategory,
+        cacheEnabled,
+        rememberBookmarkChoice,
+        backgroundMode,
+        backgroundImagePath,
+        Object.hashAll(rememberedCategories),
+        Object.hashAll(bookmarkCategories),
+      );
 }
 
 /// XMLTV Electronic Programme Guide slot matched to a channel.
@@ -270,6 +315,20 @@ class IptvEpgProgramme {
           DateTime.fromMillisecondsSinceEpoch(0),
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IptvEpgProgramme &&
+          channelKey == other.channelKey &&
+          title == other.title &&
+          description == other.description &&
+          startTime == other.startTime &&
+          stopTime == other.stopTime;
+
+  @override
+  int get hashCode =>
+      Object.hash(channelKey, title, description, startTime, stopTime);
 }
 
 /// User-saved global XMLTV EPG source managed in "Manage TV Guide" (`ManageEpgActivity`).
@@ -337,16 +396,20 @@ class IptvGroupedCategory {
   final String title;
   final List<Channel> channels;
   final bool isAllTab;
+  final String? _tabLabel;
 
   const IptvGroupedCategory({
     required this.title,
     required this.channels,
     this.isAllTab = false,
-  });
+    String? tabLabel,
+  }) : _tabLabel = tabLabel;
 
   int get count => channels.length;
 
-  String get tabLabel => '$title (${channels.length})';
+  /// Pre-computed tab label when created via [IptvChannelCatalogIndex],
+  /// eliminating repeated string interpolation during widget builds.
+  String get tabLabel => _tabLabel ?? '$title (${channels.length})';
 }
 
 /// Persisted IPTV bookmark storing full playable Channel data + categories.
@@ -523,6 +586,9 @@ class IptvPlaylist {
     this.channels = const [],
   });
 
+  static final RegExp _kWindowsDriveRegex = RegExp(r'^[a-zA-Z]:[/\\]');
+  static final RegExp _kPathSepRegex = RegExp(r'[/\\]');
+
   bool get isRemoteSource =>
       sourceType == IptvSourceType.m3uUrl ||
       sourceType == IptvSourceType.xtream ||
@@ -540,9 +606,28 @@ class IptvPlaylist {
       if (trimmed.isEmpty || trimmed.contains('\n')) return false;
       return trimmed.startsWith('/') ||
           trimmed.startsWith('file://') ||
-          RegExp(r'^[a-zA-Z]:[/\\]').hasMatch(trimmed);
+          _kWindowsDriveRegex.hasMatch(trimmed);
     }
     return false;
+  }
+
+  /// Normalized local filesystem path for file-backed [IptvSourceType.m3uFile]
+  /// playlists, or `null` for remote / pasted / built-in playlists.
+  String? get localFilePath {
+    if (sourceType != IptvSourceType.m3uFile) return null;
+    final trimmed = url.trim();
+    if (trimmed.isEmpty || trimmed.contains('\n')) return null;
+    if (trimmed.startsWith('file://')) {
+      try {
+        return Uri.parse(trimmed).toFilePath();
+      } catch (_) {
+        return null;
+      }
+    }
+    if (trimmed.startsWith('/') || _kWindowsDriveRegex.hasMatch(trimmed)) {
+      return trimmed;
+    }
+    return null;
   }
 
   /// Human-readable source subtitle suitable for cards and info dialogs
@@ -556,7 +641,7 @@ class IptvPlaylist {
       if (trimmed.isEmpty || trimmed.contains('\n') || trimmed.startsWith('#')) {
         return 'Local M3U / JSON Playlist';
       }
-      final sep = trimmed.lastIndexOf(RegExp(r'[/\\]'));
+      final sep = trimmed.lastIndexOf(_kPathSepRegex);
       return sep >= 0 && sep < trimmed.length - 1
           ? trimmed.substring(sep + 1)
           : trimmed;
@@ -777,4 +862,137 @@ class IptvPlaylist {
       channels: parsedChannels,
     );
   }
+}
+
+/// Memoized lightweight Home card summary for an [IptvPlaylist].
+///
+/// Pre-computes procedural avatar initials, color index, formatted date,
+/// display source label, EPG flag, and lowercase search haystack once per
+/// playlist update so Home cards never run RegExp/Date/String allocations or
+/// touch Channel blobs during scrolling.
+class IptvPlaylistSummary {
+  final String id;
+  final String name;
+  final String initials;
+  final int avatarColorIndex;
+  final String displaySourceLabel;
+  final String formattedAddedDate;
+  final int channelCount;
+  final IptvSourceType sourceType;
+  final bool canResync;
+  final bool hasRemoteEndpoint;
+  final bool hasEpg;
+  final bool isCacheFresh;
+  final String searchIndex;
+  final DateTime addedAt;
+  final DateTime? lastSync;
+  final String? xtreamExpiry;
+  final String? stalkerExpiry;
+  final IptvPlaylist playlist;
+
+  const IptvPlaylistSummary({
+    required this.id,
+    required this.name,
+    required this.initials,
+    required this.avatarColorIndex,
+    required this.displaySourceLabel,
+    required this.formattedAddedDate,
+    required this.channelCount,
+    required this.sourceType,
+    required this.canResync,
+    required this.hasRemoteEndpoint,
+    required this.hasEpg,
+    required this.isCacheFresh,
+    required this.searchIndex,
+    required this.addedAt,
+    required this.lastSync,
+    required this.xtreamExpiry,
+    required this.stalkerExpiry,
+    required this.playlist,
+  });
+
+  static final RegExp _kWhitespaceRegex = RegExp(r'\s+');
+
+  static String computeInitials(String name) {
+    final clean = name.trim();
+    if (clean.isEmpty) return 'P';
+    final parts = clean.split(_kWhitespaceRegex);
+    if (parts.length >= 2 && parts[0].isNotEmpty && parts[1].isNotEmpty) {
+      return '${parts[0][0]}${parts[1][0]}'.toUpperCase();
+    }
+    return clean.substring(0, 1).toUpperCase();
+  }
+
+  static String formatShortDate(DateTime dt) {
+    final day = dt.day.toString().padLeft(2, '0');
+    final month = dt.month.toString().padLeft(2, '0');
+    final year = dt.year.toString();
+    return '$day/$month/$year';
+  }
+
+  factory IptvPlaylistSummary.fromPlaylist(
+    IptvPlaylist playlist, {
+    bool hasLoadedEpg = false,
+  }) {
+    final sourceLabel = playlist.displaySourceLabel;
+    final hasEpgUrl =
+        playlist.epgUrl != null && playlist.epgUrl!.trim().isNotEmpty;
+    return IptvPlaylistSummary(
+      id: playlist.id,
+      name: playlist.name,
+      initials: computeInitials(playlist.name),
+      avatarColorIndex: playlist.name.hashCode.abs(),
+      displaySourceLabel: sourceLabel,
+      formattedAddedDate: formatShortDate(playlist.addedAt),
+      channelCount: playlist.effectiveChannelCount,
+      sourceType: playlist.sourceType,
+      canResync: playlist.canResync,
+      hasRemoteEndpoint: playlist.hasRemoteEndpoint,
+      hasEpg: hasEpgUrl || hasLoadedEpg,
+      isCacheFresh: playlist.isCacheFresh,
+      searchIndex:
+          '${playlist.name}\u0000$sourceLabel\u0000${playlist.sourceType.label}'
+              .toLowerCase(),
+      addedAt: playlist.addedAt,
+      lastSync: playlist.lastSync,
+      xtreamExpiry: playlist.xtreamExpiry,
+      stalkerExpiry: playlist.stalkerExpiry,
+      playlist: playlist,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IptvPlaylistSummary &&
+          id == other.id &&
+          name == other.name &&
+          displaySourceLabel == other.displaySourceLabel &&
+          channelCount == other.channelCount &&
+          sourceType == other.sourceType &&
+          canResync == other.canResync &&
+          hasRemoteEndpoint == other.hasRemoteEndpoint &&
+          hasEpg == other.hasEpg &&
+          isCacheFresh == other.isCacheFresh &&
+          addedAt == other.addedAt &&
+          lastSync == other.lastSync &&
+          xtreamExpiry == other.xtreamExpiry &&
+          stalkerExpiry == other.stalkerExpiry;
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        name,
+        displaySourceLabel,
+        channelCount,
+        sourceType,
+        canResync,
+        hasRemoteEndpoint,
+        hasEpg,
+        isCacheFresh,
+        addedAt,
+        lastSync,
+        xtreamExpiry,
+        stalkerExpiry,
+      );
 }

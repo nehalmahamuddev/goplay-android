@@ -36,6 +36,7 @@ class CategoryM3uSyncService {
   final CatalogStore _cache;
   final CategoryM3uFetcher _fetcher;
   final DateTime Function() _now;
+  final String? _edgeProxyBaseUrl;
   final Map<(String, String), Future<bool>> _inFlight = {};
 
   CategoryM3uSyncService({
@@ -43,8 +44,12 @@ class CategoryM3uSyncService {
     Dio? dio,
     CategoryM3uFetcher? fetcher,
     DateTime Function()? now,
+    String? edgeProxyBaseUrl,
   })  : _cache = cache,
         _now = now ?? (() => DateTime.now().toUtc()),
+        _edgeProxyBaseUrl = (edgeProxyBaseUrl != null && edgeProxyBaseUrl.trim().isNotEmpty)
+            ? edgeProxyBaseUrl.trim().replaceAll(RegExp(r'/+$'), '')
+            : null,
         _fetcher = fetcher ?? _defaultFetcher(dio ?? _createDefaultDio());
 
   static Dio _createDefaultDio() {
@@ -125,15 +130,45 @@ class CategoryM3uSyncService {
     final urlChanged = prevMeta == null || prevMeta.m3uUrl != url;
 
     try {
-      final response = await _fetcher(
-        url,
-        ifNoneMatch: (!force && !urlChanged && cachedChannels.isNotEmpty)
-            ? prevMeta.etag
-            : null,
-        ifModifiedSince: (!force && !urlChanged && cachedChannels.isNotEmpty)
-            ? prevMeta.lastModified
-            : null,
-      );
+      final ifNoneMatch = (!force && !urlChanged && cachedChannels.isNotEmpty)
+          ? prevMeta.etag
+          : null;
+      final ifModifiedSince = (!force && !urlChanged && cachedChannels.isNotEmpty)
+          ? prevMeta.lastModified
+          : null;
+
+      CategoryM3uHttpResponse response;
+      if (_edgeProxyBaseUrl != null) {
+        final proxyUrl =
+            '$_edgeProxyBaseUrl/api/m3u/${Uri.encodeComponent(category.id)}';
+        try {
+          response = await _fetcher(
+            proxyUrl,
+            ifNoneMatch: ifNoneMatch,
+            ifModifiedSince: ifModifiedSince,
+          );
+          if (response.statusCode != 200 && response.statusCode != 304) {
+            response = await _fetcher(
+              url,
+              ifNoneMatch: ifNoneMatch,
+              ifModifiedSince: ifModifiedSince,
+            );
+          }
+        } catch (_) {
+          // Graceful fallback to direct M3U URL if edge proxy is unreachable
+          response = await _fetcher(
+            url,
+            ifNoneMatch: ifNoneMatch,
+            ifModifiedSince: ifModifiedSince,
+          );
+        }
+      } else {
+        response = await _fetcher(
+          url,
+          ifNoneMatch: ifNoneMatch,
+          ifModifiedSince: ifModifiedSince,
+        );
+      }
 
       final syncedAt = _now();
 

@@ -2,8 +2,15 @@
 class AppConstants {
   AppConstants._();
 
-  // Supabase
+  // Supabase & Cloudflare Edge Reverse Proxy (Blue-Green switchable)
   static const String supabaseUrl = 'https://hqmhuvsjlykrdusfkmeg.supabase.co';
+  static const String edgeProxyUrl = String.fromEnvironment(
+    'GOPLAY_EDGE_PROXY_URL',
+    defaultValue: 'https://goplay-edge-proxy.nehaldiu.workers.dev',
+  );
+  static bool get hasEdgeProxy => edgeProxyUrl.trim().isNotEmpty;
+  static String get effectiveSupabaseUrl =>
+      hasEdgeProxy ? edgeProxyUrl.trim().replaceAll(RegExp(r'/+$'), '') : supabaseUrl;
   static const String supabaseAnonKey =
       'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhxbWh1dnNqbHlrcmR1c2ZrbWVnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI4MjI3OTEsImV4cCI6MjA5ODM5ODc5MX0.sfNEW7QG0idyVVRHlDtYjITDfIbsFQQm2u9a3ffoNoA';
 
@@ -42,7 +49,7 @@ class AppConstants {
 
   // App Info
   static const String appName = 'GoPlay';
-  static const String appVersion = '2.4.1';
+  static const String appVersion = '2.6.2';
   
   // Community & Social Links
   static const String telegramCommunityUrl = 'https://t.me/goplaycommunity';

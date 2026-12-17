@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.2] - 2026-12-17
+
+• Updated Live Events: Improved live events feed so matches load properly and every event server works reliably.
+• Home Page Performance Boost: Optimized the Home screen for faster loading and smoother scrolling.
+• Improved Playlists: Refined the Playlists page layout, spacing, and overall experience.
+
+---
+
 ## [2.6.1] - 2026-12-06
 
 • Fixed Live Sports Events: Updated the live events and sport category feed to the new V2 endpoint with automatic fallback.

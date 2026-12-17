@@ -544,13 +544,19 @@ class CatalogRepository {
   /// Runs a coalesced version check against remote settings and refreshes any
   /// stale channels, categories, M3U playlists, events, announcements, banners,
   /// and UI config, notifying observers once for changed sections.
-  Future<void> sync({bool forceM3uRefresh = false}) {
+  Future<void> sync({
+    bool forceM3uRefresh = false,
+    bool includeEvents = true,
+  }) {
     final existing = _activeSync;
     if (existing != null && !forceM3uRefresh) {
       return existing;
     }
 
-    final run = _runSync(forceM3uRefresh: forceM3uRefresh);
+    final run = _runSync(
+      forceM3uRefresh: forceM3uRefresh,
+      includeEvents: includeEvents,
+    );
     _activeSync = run;
     return run.whenComplete(() {
       if (identical(_activeSync, run)) {
@@ -559,7 +565,10 @@ class CatalogRepository {
     });
   }
 
-  Future<void> _runSync({required bool forceM3uRefresh}) async {
+  Future<void> _runSync({
+    required bool forceM3uRefresh,
+    required bool includeEvents,
+  }) async {
     debugPrint('CatalogRepository: Starting background sync...');
     final changedSections = <CatalogSection>{};
 
@@ -579,12 +588,14 @@ class CatalogRepository {
             CatalogSection.categories,
           ]);
         }
-        try {
-          if (await _syncDirectEvents(force: forceM3uRefresh)) {
-            changedSections.add(CatalogSection.events);
+        if (includeEvents) {
+          try {
+            if (await _syncDirectEvents(force: forceM3uRefresh)) {
+              changedSections.add(CatalogSection.events);
+            }
+          } catch (e) {
+            debugPrint('CatalogRepository: Live events sync non-fatal error: $e');
           }
-        } catch (e) {
-          debugPrint('CatalogRepository: Live events sync non-fatal error: $e');
         }
         if (changedSections.isNotEmpty) {
           _notify(changedSections);
@@ -662,13 +673,15 @@ class CatalogRepository {
         }
       }
 
-      try {
-        debugPrint('CatalogRepository: Syncing live events directly...');
-        if (await _syncDirectEvents(force: forceM3uRefresh)) {
-          changedSections.add(CatalogSection.events);
+      if (includeEvents) {
+        try {
+          debugPrint('CatalogRepository: Syncing live events directly...');
+          if (await _syncDirectEvents(force: forceM3uRefresh)) {
+            changedSections.add(CatalogSection.events);
+          }
+        } catch (e) {
+          debugPrint('CatalogRepository: Live events sync non-fatal error: $e');
         }
-      } catch (e) {
-        debugPrint('CatalogRepository: Live events sync non-fatal error: $e');
       }
 
       try {

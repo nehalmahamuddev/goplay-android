@@ -72,6 +72,7 @@ class PlatformIptvFilePickerAdapter implements IptvFilePickerAdapter {
   const PlatformIptvFilePickerAdapter();
 
   static const MethodChannel _channel = MethodChannel('com.goplay/file_picker');
+  static final RegExp _kPathSepRegex = RegExp(r'[/\\]');
 
   static int _countLines(String text) {
     if (text.isEmpty) return 0;
@@ -160,7 +161,7 @@ class PlatformIptvFilePickerAdapter implements IptvFilePickerAdapter {
     final file = File(path);
     if (await file.exists()) {
       final content = await file.readAsString();
-      final sep = path.lastIndexOf(RegExp(r'[/\\]'));
+      final sep = path.lastIndexOf(_kPathSepRegex);
       final inferred = sep >= 0 ? path.substring(sep + 1) : path;
       return _buildPicked(
         name: displayName ?? inferred,

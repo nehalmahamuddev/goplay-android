@@ -1,5 +1,6 @@
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart' show compute;
 
@@ -87,12 +88,27 @@ class IptvRepository {
     return List<IptvPlaylist>.unmodifiable(_metadataCache!);
   }
 
-  /// Lazily loads [Channel]s for a single [playlistId] (LRU -> lazy Hive box).
+  /// Lazily loads [Channel]s for a single [playlistId] (LRU -> atomic disk
+  /// cache / lazy Hive box). If the disk cache was corrupt and auto-deleted,
+  /// transparently falls back to re-fetching the playlist when possible.
   Future<List<Channel>> getChannels(String playlistId) async {
     final cached = _getChannelCache(playlistId);
     if (cached != null) return cached;
 
     final loaded = await _storage.loadPlaylistChannels(playlistId);
+    if (loaded.isEmpty &&
+        _storage is HiveIptvStorageAdapter &&
+        _storage.consumeCorruptCacheFlag(playlistId)) {
+      try {
+        final playlists = await getPlaylists();
+        final owner = playlists.where((p) => p.id == playlistId).firstOrNull;
+        if (owner != null && owner.canResync) {
+          await refreshPlaylist(playlistId, force: true);
+          final recovered = _getChannelCache(playlistId);
+          if (recovered != null) return recovered;
+        }
+      } catch (_) {}
+    }
     _putChannelCache(playlistId, loaded);
     return _channelCache[playlistId]!;
   }
@@ -264,6 +280,35 @@ class IptvRepository {
     return future;
   }
 
+  /// Checks whether a file-backed local playlist's source file has been
+  /// modified more recently than its cached copy (`source.mtime > cache.mtime`).
+  Future<bool> _isLocalFileStale(
+    IptvPlaylist playlist, {
+    required bool cacheEnabled,
+  }) async {
+    final localPath = playlist.localFilePath;
+    if (localPath == null) return false;
+    if (playlist.effectiveChannelCount == 0 || !cacheEnabled) return true;
+
+    DateTime? sourceMtime;
+    try {
+      final file = File(localPath);
+      if (!await file.exists()) return false;
+      sourceMtime = await file.lastModified();
+    } catch (_) {
+      return false;
+    }
+
+    DateTime? cacheMtime;
+    if (_storage is HiveIptvStorageAdapter) {
+      cacheMtime = await _storage.getChannelCacheLastModified(playlist.id);
+    }
+    cacheMtime ??= playlist.lastSync;
+    if (cacheMtime == null) return true;
+
+    return sourceMtime.isAfter(cacheMtime);
+  }
+
   Future<IptvPlaylist?> _performRefresh(
     String id, {
     required bool force,
@@ -274,9 +319,20 @@ class IptvRepository {
     if (idx == -1) return null;
     final target = list[idx];
 
-    if (!force &&
-        !target.needsBackgroundRevalidation(cacheEnabled: cacheEnabled)) {
-      return target;
+    if (!force) {
+      if (target.hasRemoteEndpoint) {
+        if (!target.needsBackgroundRevalidation(cacheEnabled: cacheEnabled)) {
+          return target;
+        }
+      } else if (target.localFilePath != null) {
+        final localStale = await _isLocalFileStale(
+          target,
+          cacheEnabled: cacheEnabled,
+        );
+        if (!localStale) return target;
+      } else {
+        return target;
+      }
     }
 
     final fetchResult = await _source.fetchPlaylist(
@@ -337,8 +393,9 @@ class IptvRepository {
     }
   }
 
-  /// Revalidates stale remote playlists with bounded concurrency (max 3 in
-  /// flight) while strictly honoring [cacheEnabled].
+  /// Revalidates stale remote playlists (24h TTL) and modified local file
+  /// playlists (mtime check) with bounded concurrency (max 3 in flight) while
+  /// strictly honoring [cacheEnabled].
   Future<void> syncStalePlaylists({
     required bool cacheEnabled,
     int maxConcurrency = 3,
@@ -347,9 +404,15 @@ class IptvRepository {
     void Function(String id, String error)? onError,
   }) async {
     final list = await getPlaylists();
-    final stale = list
-        .where((p) => p.needsBackgroundRevalidation(cacheEnabled: cacheEnabled))
-        .toList();
+    final stale = <IptvPlaylist>[];
+    for (final p in list) {
+      if (p.needsBackgroundRevalidation(cacheEnabled: cacheEnabled)) {
+        stale.add(p);
+      } else if (p.localFilePath != null &&
+          await _isLocalFileStale(p, cacheEnabled: cacheEnabled)) {
+        stale.add(p);
+      }
+    }
     if (stale.isEmpty) return;
 
     await _runBounded(stale, maxConcurrency, (p) async {

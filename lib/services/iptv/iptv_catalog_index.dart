@@ -11,19 +11,24 @@ class IptvChannelCatalogIndex {
   final List<IptvGroupedCategory> categories;
   final Map<String, Channel> byId;
   final Map<String, int> categoryIndexByLowerTitle;
+  final Map<String, List<Channel>> channelsByCategory;
+  final Map<String, List<Channel>>? _tabFilterCache;
 
   const IptvChannelCatalogIndex._({
     required this.allChannels,
     required this.categories,
     required this.byId,
     required this.categoryIndexByLowerTitle,
-  });
+    required this.channelsByCategory,
+    Map<String, List<Channel>>? tabFilterCache,
+  }) : _tabFilterCache = tabFilterCache;
 
   static const IptvChannelCatalogIndex empty = IptvChannelCatalogIndex._(
     allChannels: <Channel>[],
     categories: <IptvGroupedCategory>[],
     byId: <String, Channel>{},
     categoryIndexByLowerTitle: <String, int>{},
+    channelsByCategory: <String, List<Channel>>{},
   );
 
   /// Builds an immutable [IptvChannelCatalogIndex] using GoPlay's canonical
@@ -45,9 +50,8 @@ class IptvChannelCatalogIndex {
       if (ch.streamUrl.trim().isEmpty) continue;
       valid.add(ch);
       byId.putIfAbsent(ch.id, () => ch);
-      final key = (ch.category != null && ch.category!.trim().isNotEmpty)
-          ? ch.category!.trim()
-          : 'Undefined';
+      final rawCat = ch.category?.trim();
+      final key = (rawCat != null && rawCat.isNotEmpty) ? rawCat : 'Undefined';
       groupedMap.putIfAbsent(key, () => <Channel>[]).add(ch);
     }
 
@@ -56,6 +60,7 @@ class IptvChannelCatalogIndex {
         IptvGroupedCategory(
           title: entry.key,
           channels: List<Channel>.unmodifiable(entry.value),
+          tabLabel: '${entry.key} (${entry.value.length})',
         ),
     ];
 
@@ -71,14 +76,18 @@ class IptvChannelCatalogIndex {
           title: 'All',
           channels: unmodifiableValid,
           isAllTab: true,
+          tabLabel: 'All (${unmodifiableValid.length})',
         ),
       );
     }
 
     final unmodifiableGroups = List<IptvGroupedCategory>.unmodifiable(groups);
     final indexMap = <String, int>{};
+    final byCategory = <String, List<Channel>>{};
     for (var i = 0; i < unmodifiableGroups.length; i++) {
-      indexMap[unmodifiableGroups[i].title.toLowerCase()] = i;
+      final group = unmodifiableGroups[i];
+      indexMap[group.title.toLowerCase()] = i;
+      byCategory[group.title] = group.channels;
     }
 
     return IptvChannelCatalogIndex._(
@@ -86,20 +95,54 @@ class IptvChannelCatalogIndex {
       categories: unmodifiableGroups,
       byId: Map<String, Channel>.unmodifiable(byId),
       categoryIndexByLowerTitle: Map<String, int>.unmodifiable(indexMap),
+      channelsByCategory: Map<String, List<Channel>>.unmodifiable(byCategory),
+      tabFilterCache: <String, List<Channel>>{},
     );
   }
 
   bool get isEmpty => allChannels.isEmpty;
   int get totalChannels => allChannels.length;
 
+  /// O(1) lookup for pre-sliced immutable channels in a category by [title].
+  List<Channel> channelsForCategory(String title) {
+    final exact = channelsByCategory[title];
+    if (exact != null) return exact;
+    final idx = categoryIndexByLowerTitle[title.toLowerCase()];
+    if (idx != null && idx >= 0 && idx < categories.length) {
+      return categories[idx].channels;
+    }
+    return const <Channel>[];
+  }
+
   /// Filters channels for a single mounted category tab [tabIndex] without
-  /// touching any other tab, reusing cached `Channel.searchIndex` (zero
-  /// per-keystroke `toLowerCase()` allocations).
+  /// touching any other tab, reusing cached `Channel.searchIndex` and memoizing
+  /// recent `(tabIndex, query)` results so unrelated widget rebuilds stay O(1).
   List<Channel> filterTab(int tabIndex, String rawQuery) {
     if (tabIndex < 0 || tabIndex >= categories.length) {
       return const <Channel>[];
     }
-    return filterChannels(categories[tabIndex].channels, rawQuery);
+    final query = rawQuery.trim().toLowerCase();
+    final source = categories[tabIndex].channels;
+    if (query.isEmpty) return source;
+
+    final cache = _tabFilterCache;
+    if (cache != null) {
+      final cacheKey = '$tabIndex\u0000$query';
+      final hit = cache[cacheKey];
+      if (hit != null) return hit;
+
+      final filtered = List<Channel>.unmodifiable([
+        for (final ch in source)
+          if (ch.searchIndex.contains(query)) ch,
+      ]);
+      if (cache.length >= 16) {
+        cache.remove(cache.keys.first);
+      }
+      cache[cacheKey] = filtered;
+      return filtered;
+    }
+
+    return filterChannels(source, query);
   }
 
   /// Fast title/category filter reusing `Channel.searchIndex`.

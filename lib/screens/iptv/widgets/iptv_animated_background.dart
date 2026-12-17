@@ -1,11 +1,16 @@
 import 'dart:io' show Platform;
 import 'dart:math' as math;
-import 'dart:ui';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-/// Shader-type blurred animated background with GPU-accelerated chromatic mesh diffusion,
-/// organic fluid orbs, undulating color ribbons, and heavy Gaussian blur.
+/// Lightweight GPU-friendly animated chromatic mesh background.
+///
+/// Renders soft, Gaussian-curve diffused radial gradients in a single
+/// `CustomPaint` driven directly by `repaint: _controller` (zero per-frame
+/// widget rebuilds, zero offscreen `ImageFilter.blur` saveLayers). The animated
+/// canvas is isolated inside its own [RepaintBoundary] so background ticks
+/// never dirty or re-rasterize [child] (e.g. a scrolling playlist list).
 class IptvAnimatedBackground extends StatefulWidget {
   final bool animate;
   final Widget? child;
@@ -21,20 +26,65 @@ class IptvAnimatedBackground extends StatefulWidget {
 }
 
 class _IptvAnimatedBackgroundState extends State<IptvAnimatedBackground>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static const BoxDecoration _kBaseCanvasDecoration = BoxDecoration(
+    gradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.50, 1.0],
+      colors: [
+        Color(0xFF030318),
+        Color(0xFF02020E),
+        Color(0xFF000000),
+      ],
+    ),
+  );
+
+  /// Single-pass composite of the ambient 19% dark wash (`0x30000000`) and
+  /// bottom vignette depth (`Alignment(0, 0.1)` -> `bottomCenter`) to eliminate
+  /// a full-screen alpha-blended overdraw layer.
+  static const BoxDecoration _kVignetteOverlayDecoration = BoxDecoration(
+    gradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.55, 0.80, 1.0],
+      colors: [
+        Color(0x30000000),
+        Color(0x30000000),
+        Color(0xD6000000),
+        Color(0xFF000000),
+      ],
+    ),
+  );
+
   late final AnimationController _controller;
+  late final _IptvAmbientMeshPainter _painter;
   late final bool _isTest;
+  bool _appResumed = true;
+  bool _isAnimating = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 24),
     );
+    _painter = _IptvAmbientMeshPainter(animation: _controller);
 
     // Suppress infinite repeating loop in widget test environment to prevent pumpAndSettle timeouts
     _isTest = !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (_appResumed == resumed) return;
+    _appResumed = resumed;
+    if (mounted) {
+      _syncTickerState(allowSetState: true);
+    }
   }
 
   @override
@@ -51,14 +101,18 @@ class _IptvAnimatedBackgroundState extends State<IptvAnimatedBackground>
     }
   }
 
-  /// Pauses the heavy dual-Gaussian-blur animation as soon as another route
-  /// (such as Full View playback) covers this screen, avoiding GPU contention
-  /// during player startup and route transitions.
-  void _syncTickerState() {
+  /// Pauses the ambient animation whenever the route is covered, the app is
+  /// backgrounded, tickers are disabled, or the user prefers reduced motion.
+  void _syncTickerState({bool allowSetState = false}) {
     final routeIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     final tickerEnabled = TickerMode.valuesOf(context).enabled;
-    final shouldAnimate =
-        widget.animate && !_isTest && routeIsCurrent && tickerEnabled;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final shouldAnimate = widget.animate &&
+        !_isTest &&
+        _appResumed &&
+        routeIsCurrent &&
+        tickerEnabled &&
+        !disableAnimations;
 
     if (shouldAnimate) {
       if (!_controller.isAnimating) {
@@ -67,114 +121,149 @@ class _IptvAnimatedBackgroundState extends State<IptvAnimatedBackground>
     } else if (_controller.isAnimating) {
       _controller.stop(canceled: false);
     }
+
+    if (_isAnimating != shouldAnimate) {
+      if (allowSetState && mounted) {
+        setState(() => _isAnimating = shouldAnimate);
+      } else {
+        _isAnimating = shouldAnimate;
+      }
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
+    final backgroundLayer = RepaintBoundary(
       child: Stack(
         fit: StackFit.expand,
         children: [
           // 1. Deep Midnight Base Canvas (#030318 -> #02020E -> #000000)
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                stops: [0.0, 0.50, 1.0],
-                colors: [
-                  Color(0xFF030318),
-                  Color(0xFF02020E),
-                  Color(0xFF000000),
-                ],
-              ),
-            ),
-          ),
+          const DecoratedBox(decoration: _kBaseCanvasDecoration),
 
-          // 2. Chromatic Shader Mesh Layer with Heavy Gaussian Blur Diffusion
+          // 2. Unified Blur-Free Diffused Chromatic Mesh & Ambient Glow
           Positioned.fill(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(
-                sigmaX: 75,
-                sigmaY: 75,
-                tileMode: TileMode.decal,
-              ),
-              child: AnimatedBuilder(
-                animation: _controller,
-                builder: (context, _) {
-                  return CustomPaint(
-                    painter: _IptvShaderMeshPainter(progress: _controller.value),
-                    size: Size.infinite,
-                  );
-                },
-              ),
+            child: CustomPaint(
+              painter: _painter,
+              isComplex: true,
+              willChange: _isAnimating,
+              size: Size.infinite,
             ),
           ),
 
-          // 3. Secondary Micro-Glow Layer for Extra Fluid Luster
-          Positioned.fill(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(
-                sigmaX: 95,
-                sigmaY: 95,
-                tileMode: TileMode.decal,
-              ),
-              child: AnimatedBuilder(
-                animation: _controller,
-                builder: (context, _) {
-                  return CustomPaint(
-                    painter: _IptvSecondaryGlowPainter(progress: _controller.value),
-                    size: Size.infinite,
-                  );
-                },
-              ),
-            ),
-          ),
-
-          // 4. Bottom Vignette Depth (Fades from transparent at 50% to deep black at bottom)
+          // 3. Merged Ambient Dark Tint + Bottom Vignette Depth
           const Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment(0, 0.1),
-                  end: Alignment.bottomCenter,
-                  stops: [0.0, 0.55, 1.0],
-                  colors: [
-                    Colors.transparent,
-                    Color(0xCC000000), // 80% black
-                    Color(0xFF000000), // Pure black
-                  ],
-                ),
-              ),
-            ),
+            child: DecoratedBox(decoration: _kVignetteOverlayDecoration),
           ),
-
-          // 5. Ambient dark tint for high-contrast card & text legibility
-          const Positioned.fill(
-            child: ColoredBox(
-              color: Color(0x30000000), // 19% black wash
-            ),
-          ),
-
-          // Optional child widget
-          if (widget.child != null) widget.child!,
         ],
       ),
     );
+
+    if (widget.child == null) return backgroundLayer;
+
+    // Keep foreground child outside the animated background's RepaintBoundary
+    // so 60/120fps ticks never invalidate the scrollable playlist UI.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Positioned.fill(child: backgroundLayer),
+        widget.child!,
+      ],
+    );
   }
 }
 
-/// Primary shader-mesh painter rendering fluid, diffused chromatic gradients
-class _IptvShaderMeshPainter extends CustomPainter {
-  final double progress;
+/// Single-pass shader-mesh painter rendering diffused chromatic orbs, a soft
+/// undulating wave luster, and ambient center glow with pre-tuned Gaussian
+/// radial falloffs (zero `ImageFilter.blur` offscreen render targets).
+class _IptvAmbientMeshPainter extends CustomPainter {
+  final Animation<double> _animation;
+  final Paint _paint = Paint();
 
-  _IptvShaderMeshPainter({required this.progress});
+  _IptvAmbientMeshPainter({required Animation<double> animation})
+      : _animation = animation,
+        super(repaint: animation);
+
+  // Pre-allocated Gaussian-like radial gradient stops & color ramps
+  static const List<double> _kSoftStops = [0.0, 0.28, 0.56, 0.80, 1.0];
+  static const List<double> _kGlowStops = [0.0, 0.35, 0.70, 1.0];
+
+  static const List<Color> _kPurpleColors = [
+    Color(0xAD6B11A8), // ~68%
+    Color(0x704B0880), // ~44%
+    Color(0x362C0052), // ~21%
+    Color(0x121A0032), // ~7%
+    Color(0x00000000),
+  ];
+
+  static const List<Color> _kCyanColors = [
+    Color(0x9900B4D8), // ~60%
+    Color(0x660077B6), // ~40%
+    Color(0x2E023E8A), // ~18%
+    Color(0x0F01265C), // ~6%
+    Color(0x00000000),
+  ];
+
+  static const List<Color> _kMagentaColors = [
+    Color(0x8FD81B60), // ~56%
+    Color(0x5C8E0050), // ~36%
+    Color(0x264A0033), // ~15%
+    Color(0x0D2E0020), // ~5%
+    Color(0x00000000),
+  ];
+
+  static const List<Color> _kBlueColors = [
+    Color(0x851A237E), // ~52%
+    Color(0x4D0D1248), // ~30%
+    Color(0x1F080C33), // ~12%
+    Color(0x0804061A), // ~3%
+    Color(0x00000000),
+  ];
+
+  static const List<Color> _kWaveColors = [
+    Color(0x66007799), // ~40%
+    Color(0x527B1FA2), // ~32%
+    Color(0x244A148C), // ~14%
+    Color(0x00000000),
+  ];
+
+  static const List<Color> _kCenterGlowColors = [
+    Color(0x4700E5FF), // ~28%
+    Color(0x29AA00FF), // ~16%
+    Color(0x0D6200EA), // ~5%
+    Color(0x00000000),
+  ];
+
+  static const RadialGradient _kPurpleGradient = RadialGradient(
+    colors: _kPurpleColors,
+    stops: _kSoftStops,
+  );
+  static const RadialGradient _kCyanGradient = RadialGradient(
+    colors: _kCyanColors,
+    stops: _kSoftStops,
+  );
+  static const RadialGradient _kMagentaGradient = RadialGradient(
+    colors: _kMagentaColors,
+    stops: _kSoftStops,
+  );
+  static const RadialGradient _kBlueGradient = RadialGradient(
+    colors: _kBlueColors,
+    stops: _kSoftStops,
+  );
+  static const RadialGradient _kWaveGradient = RadialGradient(
+    colors: _kWaveColors,
+    stops: _kGlowStops,
+  );
+  static const RadialGradient _kCenterGlowGradient = RadialGradient(
+    colors: _kCenterGlowColors,
+    stops: _kGlowStops,
+  );
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -182,175 +271,91 @@ class _IptvShaderMeshPainter extends CustomPainter {
 
     final w = size.width;
     final h = size.height;
+    final progress = _animation.value;
 
     // Harmonic timers for organic fluid motion
-    final t1 = progress * 2 * math.pi;
-    final t2 = progress * 3 * math.pi;
+    final t1 = progress * 2.0 * math.pi;
+    final t2 = progress * 3.0 * math.pi;
     final t3 = progress * 1.5 * math.pi;
     final t4 = progress * 2.5 * math.pi;
 
-    // -------------------------------------------------------------
-    // 1. Neon Purple / Royal Violet Shader Well (top-right drift)
-    // -------------------------------------------------------------
-    final pX = w * 0.72 + math.sin(t1) * (w * 0.14);
-    final pY = h * 0.22 + math.cos(t2) * (h * 0.08);
-    final pRadius = w * 0.65;
+    // 1. Neon Purple / Royal Violet Well (top-right drift)
+    _drawOrb(
+      canvas,
+      w * 0.72 + math.sin(t1) * (w * 0.14),
+      h * 0.22 + math.cos(t2) * (h * 0.08),
+      w * 0.80,
+      _kPurpleGradient,
+    );
 
-    final purplePaint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          const Color(0xFF6B11A8).withValues(alpha: 0.85),
-          const Color(0xFF3B0066).withValues(alpha: 0.55),
-          const Color(0xFF1E0038).withValues(alpha: 0.20),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.40, 0.70, 1.0],
-      ).createShader(Rect.fromCircle(center: Offset(pX, pY), radius: pRadius));
+    // 2. Cyan / Electric Teal Orb (mid-left floating toward center)
+    _drawOrb(
+      canvas,
+      w * 0.22 + math.cos(t3) * (w * 0.16),
+      h * 0.40 + math.sin(t1) * (h * 0.10),
+      w * 0.84,
+      _kCyanGradient,
+    );
 
-    canvas.drawCircle(Offset(pX, pY), pRadius, purplePaint);
-
-    // -------------------------------------------------------------
-    // 2. Cyan / Electric Teal Shader Orb (mid-left floating toward center)
-    // -------------------------------------------------------------
-    final cX = w * 0.22 + math.cos(t3) * (w * 0.16);
-    final cY = h * 0.40 + math.sin(t1) * (h * 0.10);
-    final cRadius = w * 0.68;
-
-    final cyanPaint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          const Color(0xFF00B4D8).withValues(alpha: 0.75),
-          const Color(0xFF0077B6).withValues(alpha: 0.50),
-          const Color(0xFF023E8A).withValues(alpha: 0.18),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.38, 0.68, 1.0],
-      ).createShader(Rect.fromCircle(center: Offset(cX, cY), radius: cRadius));
-
-    canvas.drawCircle(Offset(cX, cY), cRadius, cyanPaint);
-
-    // -------------------------------------------------------------
     // 3. Magenta / Hot Fuchsia Aurora Orb (center-right sweeping)
-    // -------------------------------------------------------------
-    final mX = w * 0.78 + math.sin(t2) * (w * 0.14);
-    final mY = h * 0.50 + math.cos(t4) * (h * 0.12);
-    final mRadius = w * 0.60;
+    _drawOrb(
+      canvas,
+      w * 0.78 + math.sin(t2) * (w * 0.14),
+      h * 0.50 + math.cos(t4) * (h * 0.12),
+      w * 0.74,
+      _kMagentaGradient,
+    );
 
-    final magentaPaint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          const Color(0xFFD81B60).withValues(alpha: 0.70),
-          const Color(0xFF8E0050).withValues(alpha: 0.45),
-          const Color(0xFF4A0033).withValues(alpha: 0.15),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.38, 0.72, 1.0],
-      ).createShader(Rect.fromCircle(center: Offset(mX, mY), radius: mRadius));
-
-    canvas.drawCircle(Offset(mX, mY), mRadius, magentaPaint);
-
-    // -------------------------------------------------------------
     // 4. Deep Indigo / Electric Blue Well (bottom-left)
-    // -------------------------------------------------------------
-    final bX = w * 0.30 + math.cos(t1) * (w * 0.12);
-    final bY = h * 0.62 + math.sin(t3) * (h * 0.09);
-    final bRadius = w * 0.58;
+    _drawOrb(
+      canvas,
+      w * 0.30 + math.cos(t1) * (w * 0.12),
+      h * 0.62 + math.sin(t3) * (h * 0.09),
+      w * 0.72,
+      _kBlueGradient,
+    );
 
-    final bluePaint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          const Color(0xFF1A237E).withValues(alpha: 0.65),
-          const Color(0xFF0D1248).withValues(alpha: 0.35),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.45, 1.0],
-      ).createShader(Rect.fromCircle(center: Offset(bX, bY), radius: bRadius));
-
-    canvas.drawCircle(Offset(bX, bY), bRadius, bluePaint);
-
-    // -------------------------------------------------------------
-    // 5. Chromatic Fluid Undulating Wave Ribbon in the center
-    // -------------------------------------------------------------
-    final wavePath = Path();
+    // 5. Soft Chromatic Undulating Ribbon (elliptical radial gradient — zero Path/blur cost)
     final waveShift = math.sin(t1);
-    final startY = h * 0.32 + waveShift * 35;
-    wavePath.moveTo(-w * 0.1, startY);
-    wavePath.cubicTo(
-      w * 0.3,
-      h * 0.36 - waveShift * 40,
-      w * 0.6,
-      h * 0.46 + waveShift * 30,
-      w * 1.1,
-      h * 0.40 - waveShift * 25,
+    final ribbonCenterX = w * 0.50 + waveShift * (w * 0.08);
+    final ribbonCenterY = h * 0.46 + waveShift * 26.0;
+    final ribbonRadius = w * 0.78;
+    canvas.save();
+    canvas.translate(ribbonCenterX, ribbonCenterY);
+    canvas.rotate(-0.14 + waveShift * 0.08);
+    canvas.scale(1.15, 0.34);
+    _paint.shader = _kWaveGradient.createShader(
+      Rect.fromCircle(center: Offset.zero, radius: ribbonRadius),
     );
-    wavePath.lineTo(w * 1.1, h * 0.62);
-    wavePath.cubicTo(
-      w * 0.7,
-      h * 0.68 + waveShift * 30,
-      w * 0.3,
-      h * 0.58 - waveShift * 35,
-      -w * 0.1,
-      h * 0.52,
+    canvas.drawCircle(Offset.zero, ribbonRadius, _paint);
+    canvas.restore();
+
+    // 6. Ambient Floating Center Micro-Glow
+    _drawOrb(
+      canvas,
+      w * 0.50 + math.sin(t1) * (w * 0.08),
+      h * 0.45 + math.cos(t1) * (h * 0.06),
+      w * 0.68,
+      _kCenterGlowGradient,
     );
-    wavePath.close();
+  }
 
-    final wavePaint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          const Color(0xFF007799).withValues(alpha: 0.60),
-          const Color(0xFF7B1FA2).withValues(alpha: 0.55),
-          const Color(0xFF4A148C).withValues(alpha: 0.30),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.45, 0.80, 1.0],
-      ).createShader(Rect.fromLTWH(0, h * 0.3, w, h * 0.4));
-
-    canvas.drawPath(wavePath, wavePaint);
+  void _drawOrb(
+    Canvas canvas,
+    double cx,
+    double cy,
+    double radius,
+    RadialGradient gradient,
+  ) {
+    final center = Offset(cx, cy);
+    _paint.shader = gradient.createShader(
+      Rect.fromCircle(center: center, radius: radius),
+    );
+    canvas.drawCircle(center, radius, _paint);
   }
 
   @override
-  bool shouldRepaint(covariant _IptvShaderMeshPainter oldDelegate) {
-    return oldDelegate.progress != progress;
-  }
-}
-
-/// Secondary glow painter adding extra chromatic depth and ambient warmth
-class _IptvSecondaryGlowPainter extends CustomPainter {
-  final double progress;
-
-  _IptvSecondaryGlowPainter({required this.progress});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width <= 0 || size.height <= 0) return;
-
-    final w = size.width;
-    final h = size.height;
-
-    final t = progress * 2 * math.pi;
-
-    // Ambient floating center glow
-    final gX = w * 0.50 + math.sin(t) * (w * 0.08);
-    final gY = h * 0.45 + math.cos(t) * (h * 0.06);
-    final gRadius = w * 0.50;
-
-    final glowPaint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          const Color(0xFF00E5FF).withValues(alpha: 0.35),
-          const Color(0xFFAA00FF).withValues(alpha: 0.20),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.50, 1.0],
-      ).createShader(Rect.fromCircle(center: Offset(gX, gY), radius: gRadius));
-
-    canvas.drawCircle(Offset(gX, gY), gRadius, glowPaint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _IptvSecondaryGlowPainter oldDelegate) {
-    return oldDelegate.progress != progress;
+  bool shouldRepaint(covariant _IptvAmbientMeshPainter oldDelegate) {
+    return oldDelegate._animation != _animation;
   }
 }

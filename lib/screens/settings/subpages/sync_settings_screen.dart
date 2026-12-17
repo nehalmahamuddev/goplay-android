@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/typography.dart';
 import '../../../providers/app_providers.dart';
+import '../../../providers/events_api_providers.dart';
 import '../../../providers/theme_provider.dart';
 import '../../../widgets/tv_focus_wrapper.dart';
 import '../widgets/setting_section_header.dart';
@@ -25,7 +26,14 @@ class _SyncSettingsScreenState extends ConsumerState<SyncSettingsScreen> {
     setState(() => _isSyncing = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await ref.read(catalogRepositoryProvider).sync(forceM3uRefresh: true);
+      final workerEnabled = ref.read(eventsApiConfigProvider).enabled;
+      await Future.wait([
+        ref.read(catalogRepositoryProvider).sync(
+              forceM3uRefresh: true,
+              includeEvents: !workerEnabled,
+            ),
+        if (workerEnabled) ref.read(eventsProvider.notifier).refresh(),
+      ]);
 
       if (mounted) {
         messenger.showSnackBar(

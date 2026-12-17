@@ -149,12 +149,33 @@ class IptvSettingsNotifier extends Notifier<IptvGlobalSettings> {
   }
 }
 
+/// Isolated background config selector so unrelated settings toggles
+/// (`cacheEnabled`, `bookmarkCategories`, etc.) never rebuild Home background.
+final iptvBackgroundConfigProvider =
+    Provider<({IptvBackgroundMode mode, String? imagePath})>((ref) {
+  return ref.watch(
+    iptvSettingsProvider.select(
+      (s) => (mode: s.backgroundMode, imagePath: s.backgroundImagePath),
+    ),
+  );
+});
+
 // ─── Per-Playlist View Configs ─────────────────────────────────────
 
 final iptvViewConfigsProvider =
     NotifierProvider<IptvViewConfigsNotifier, Map<String, IptvViewConfig>>(
   IptvViewConfigsNotifier.new,
 );
+
+/// Fine-grained per-playlist view config selector (value-equal [IptvViewConfig]).
+final iptvViewConfigForPlaylistProvider =
+    Provider.autoDispose.family<IptvViewConfig, String>((ref, playlistId) {
+  return ref.watch(
+    iptvViewConfigsProvider.select(
+      (m) => m[playlistId] ?? m['default'] ?? const IptvViewConfig(),
+    ),
+  );
+});
 
 class IptvViewConfigsNotifier extends Notifier<Map<String, IptvViewConfig>> {
   bool _dirty = false;
@@ -284,6 +305,38 @@ class IptvBookmarksNotifier extends Notifier<Map<String, IptvBookmarkItem>> {
     await ref.read(iptvRepositoryProvider).saveBookmarks(next);
   }
 }
+
+/// Bulk O(1) unmodifiable `Set<String>` of bookmarked IPTV channel IDs.
+final iptvBookmarkedChannelIdsProvider = Provider<Set<String>>((ref) {
+  final bookmarks = ref.watch(iptvBookmarksProvider);
+  if (bookmarks.isEmpty) return const <String>{};
+  return Set<String>.unmodifiable(bookmarks.keys);
+});
+
+/// Bulk O(1) unmodifiable `Set<String>` of bookmarked IPTV stream URLs.
+final iptvBookmarkedUrlsProvider = Provider<Set<String>>((ref) {
+  final bookmarks = ref.watch(iptvBookmarksProvider);
+  if (bookmarks.isEmpty) return const <String>{};
+  final urls = <String>{
+    for (final item in bookmarks.values)
+      if (item.channel.streamUrl.isNotEmpty) item.channel.streamUrl,
+  };
+  return Set<String>.unmodifiable(urls);
+});
+
+/// Per-channel bookmark selector so toggling one bookmark never rebuilds the
+/// entire channel list.
+final iptvIsChannelBookmarkedProvider =
+    Provider.autoDispose.family<bool, String>((ref, channelId) {
+  return ref.watch(
+    iptvBookmarksProvider.select((m) => m.containsKey(channelId)),
+  );
+});
+
+/// Lightweight bookmark count selector for Home menus/badges.
+final iptvBookmarkCountProvider = Provider<int>((ref) {
+  return ref.watch(iptvBookmarksProvider.select((m) => m.length));
+});
 
 // ─── Unified EPG Store (canonical URL-keyed, zero duplicate maps) ──
 
@@ -543,16 +596,29 @@ final iptvEpgClockProvider = StreamProvider.autoDispose<DateTime>((ref) {
 
 /// Unified [IptvEpgIndex] merging a playlist's attached EPG (highest priority)
 /// with saved global EPG sources by reference (zero map duplication).
+///
+/// Uses `.select()` on ONLY the target playlist's `epgUrl` so unrelated Home
+/// playlist reorders, renames, or syncs never invalidate the EPG memo cache.
 final iptvEpgIndexProvider =
     Provider.autoDispose.family<IptvEpgIndex, String>((ref, playlistId) {
   final epgMaps = ref.watch(iptvEpgProvider);
   if (epgMaps.isEmpty) return IptvEpgIndex.empty;
 
-  final playlists = ref.watch(iptvPlaylistsProvider).value ?? const [];
-  final playlist = playlists.where((p) => p.id == playlistId).firstOrNull;
-  final playlistEpgUrl = playlist?.epgUrl?.trim();
+  final playlistEpgUrl = ref.watch(
+    iptvPlaylistsProvider.select((async) {
+      final list = async.value;
+      if (list == null) return null;
+      for (final p in list) {
+        if (p.id == playlistId) {
+          final trimmed = p.epgUrl?.trim();
+          return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+        }
+      }
+      return null;
+    }),
+  );
 
-  final playlistMap = (playlistEpgUrl != null && playlistEpgUrl.isNotEmpty)
+  final playlistMap = playlistEpgUrl != null
       ? (epgMaps[playlistEpgUrl] ?? epgMaps[playlistId])
       : epgMaps[playlistId];
 
@@ -572,6 +638,58 @@ final iptvEpgIndexProvider =
   }
 
   return IptvEpgIndex(playlistMap: playlistMap, globalMaps: globalMaps);
+});
+
+/// Bulk pre-indexed `channelId -> active live IptvEpgProgramme` map for one
+/// opened playlist. Subscribes to the 60-second [iptvEpgClockProvider] ONLY
+/// when the playlist actually has matched EPG entries, so channel list/grid
+/// `itemBuilder`s perform a single O(1) `activeMap[ch.id]` lookup during scroll.
+final iptvActiveEpgMapProvider = Provider.autoDispose
+    .family<Map<String, IptvEpgProgramme>, String>((ref, playlistId) {
+  final epgIndex = ref.watch(iptvEpgIndexProvider(playlistId));
+  if (epgIndex.isEmpty) return const <String, IptvEpgProgramme>{};
+
+  final catalog = ref.watch(iptvCatalogIndexProvider(playlistId)).value;
+  if (catalog == null || catalog.isEmpty) {
+    return const <String, IptvEpgProgramme>{};
+  }
+  if (!epgIndex.hasAnyMatchFor(catalog.allChannels)) {
+    return const <String, IptvEpgProgramme>{};
+  }
+
+  final now = ref.watch(iptvEpgClockProvider).value ?? DateTime.now();
+  return epgIndex.buildActiveProgrammesMap(catalog.allChannels, now);
+});
+
+/// Fine-grained per-channel live EPG selector over [iptvActiveEpgMapProvider].
+final iptvChannelLiveEpgProvider = Provider.autoDispose.family<
+    IptvEpgProgramme?, ({String playlistId, String channelId})>((ref, args) {
+  return ref.watch(
+    iptvActiveEpgMapProvider(args.playlistId)
+        .select((m) => m[args.channelId]),
+  );
+});
+
+/// Lightweight per-playlist EPG badge indicator for Home cards without
+/// subscribing to the full EPG programme payloads.
+final iptvPlaylistHasEpgProvider =
+    Provider.autoDispose.family<bool, String>((ref, playlistId) {
+  final hasUrl = ref.watch(
+    iptvPlaylistsProvider.select((async) {
+      final list = async.value;
+      if (list == null) return false;
+      for (final p in list) {
+        if (p.id == playlistId) {
+          return p.epgUrl != null && p.epgUrl!.trim().isNotEmpty;
+        }
+      }
+      return false;
+    }),
+  );
+  if (hasUrl) return true;
+  return ref.watch(
+    iptvEpgProvider.select((m) => m[playlistId]?.isNotEmpty ?? false),
+  );
 });
 
 // ─── Active Selection, Lazy Channel Hydration & Pre-Indexed Catalog ─
@@ -641,7 +759,12 @@ final iptvPlaylistChannelsProvider =
 final iptvCatalogIndexProvider = Provider.autoDispose
     .family<AsyncValue<IptvChannelCatalogIndex>, String>((ref, playlistId) {
   final channelsAsync = ref.watch(iptvPlaylistChannelsProvider(playlistId));
-  final settings = ref.watch(iptvSettingsProvider);
+  final sortByCountDesc = ref.watch(
+    iptvSettingsProvider.select((s) => s.sortCategoriesByCount),
+  );
+  final globalHideAll = ref.watch(
+    iptvSettingsProvider.select((s) => s.hideAllCategory),
+  );
   final playlistHideAll = ref.watch(
     iptvPlaylistsProvider.select((async) {
       final list = async.value;
@@ -656,8 +779,8 @@ final iptvCatalogIndexProvider = Provider.autoDispose
   return channelsAsync.whenData(
     (channels) => IptvChannelCatalogIndex.build(
       channels,
-      sortByCountDesc: settings.sortCategoriesByCount,
-      hideAllCategory: playlistHideAll || settings.hideAllCategory,
+      sortByCountDesc: sortByCountDesc,
+      hideAllCategory: playlistHideAll || globalHideAll,
     ),
   );
 });
@@ -699,21 +822,45 @@ class IptvPlaylistSyncState {
   final bool isSyncing;
   final String? error;
   const IptvPlaylistSyncState({this.isSyncing = false, this.error});
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IptvPlaylistSyncState &&
+          isSyncing == other.isSyncing &&
+          error == other.error;
+
+  @override
+  int get hashCode => Object.hash(isSyncing, error);
 }
+
+/// Fine-grained per-playlist sync state selector so syncing one playlist
+/// never rebuilds unrelated Home playlist cards.
+final iptvPlaylistSyncStateProvider = Provider.autoDispose
+    .family<IptvPlaylistSyncState, String>((ref, playlistId) {
+  return ref.watch(
+    iptvPlaylistSyncStatesProvider.select(
+      (m) => m[playlistId] ?? const IptvPlaylistSyncState(),
+    ),
+  );
+});
 
 class IptvPlaylistSyncStatesNotifier
     extends Notifier<Map<String, IptvPlaylistSyncState>> {
+  static final RegExp _kErrorPrefixRegex =
+      RegExp(r'^(Bad state|Exception|FormatException):\s*');
+
   @override
   Map<String, IptvPlaylistSyncState> build() => const {};
 
   void setLoading(String id) {
+    final current = state[id];
+    if (current != null && current.isSyncing && current.error == null) return;
     state = {...state, id: const IptvPlaylistSyncState(isSyncing: true)};
   }
 
   void setError(String id, String message) {
-    final cleaned = message
-        .replaceFirst(RegExp(r'^(Bad state|Exception|FormatException):\s*'), '')
-        .trim();
+    final cleaned = message.replaceFirst(_kErrorPrefixRegex, '').trim();
     state = {...state, id: IptvPlaylistSyncState(isSyncing: false, error: cleaned)};
   }
 
@@ -735,6 +882,67 @@ final iptvPlaylistsProvider =
     AsyncNotifierProvider<IptvPlaylistsNotifier, List<IptvPlaylist>>(
   IptvPlaylistsNotifier.new,
 );
+
+/// Memoized sorted Home playlist list derived once per `(playlists, sortMode)`
+/// change instead of re-sorting inside Home `build()`.
+final iptvSortedHomePlaylistsProvider =
+    Provider<AsyncValue<List<IptvPlaylist>>>((ref) {
+  final playlistsAsync = ref.watch(iptvPlaylistsProvider);
+  final sortMode = ref.watch(iptvHomeSortModeProvider);
+
+  return playlistsAsync.whenData((playlists) {
+    if (sortMode == 'default' || playlists.length <= 1) {
+      return playlists;
+    }
+    final sorted = List<IptvPlaylist>.from(playlists);
+    switch (sortMode) {
+      case 'newest':
+        sorted.sort((a, b) => b.addedAt.compareTo(a.addedAt));
+        break;
+      case 'oldest':
+        sorted.sort((a, b) => a.addedAt.compareTo(b.addedAt));
+        break;
+      case 'asc':
+        sorted.sort(
+          (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        );
+        break;
+      case 'desc':
+        sorted.sort(
+          (a, b) => b.name.toLowerCase().compareTo(a.name.toLowerCase()),
+        );
+        break;
+      case 'count':
+        sorted.sort(
+          (a, b) => b.effectiveChannelCount.compareTo(a.effectiveChannelCount),
+        );
+        break;
+    }
+    return List<IptvPlaylist>.unmodifiable(sorted);
+  });
+});
+
+/// Memoized lightweight Home playlist card summaries in current Home sort
+/// order (pre-computed initials, color index, date, source label, EPG flag,
+/// and lowercase search haystack — zero Channel loading or per-build RegExp).
+final iptvHomePlaylistSummariesProvider =
+    Provider<AsyncValue<List<IptvPlaylistSummary>>>((ref) {
+  final sortedAsync = ref.watch(iptvSortedHomePlaylistsProvider);
+  final epgMaps = ref.watch(iptvEpgProvider);
+
+  return sortedAsync.whenData((playlists) {
+    return List<IptvPlaylistSummary>.unmodifiable([
+      for (final p in playlists)
+        IptvPlaylistSummary.fromPlaylist(
+          p,
+          hasLoadedEpg: (epgMaps[p.id]?.isNotEmpty ?? false) ||
+              (p.epgUrl != null &&
+                  p.epgUrl!.trim().isNotEmpty &&
+                  (epgMaps[p.epgUrl!.trim()]?.isNotEmpty ?? false)),
+        ),
+    ]);
+  });
+});
 
 class IptvPlaylistsNotifier extends AsyncNotifier<List<IptvPlaylist>> {
   @override

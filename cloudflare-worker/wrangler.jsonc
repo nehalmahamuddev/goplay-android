@@ -1,0 +1,44 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "goplay-edge-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "SUPABASE_URL": "https://hqmhuvsjlykrdusfkmeg.supabase.co",
+    "ROUTING_MODE": "green",
+    "CANARY_PERCENT": "100",
+    "FLUSH_INTERVAL_MS": "180000",
+    "FLUSH_MAX_BATCH": "200",
+    "OFFLINE_TTL_MS": "300000",
+    "M3U_CACHE_TTL_SECONDS": "86400",
+    "CATALOG_CACHE_TTL_SECONDS": "300",
+    "TRENDING_CACHE_TTL_SECONDS": "180",
+    "APP_SETTINGS_EDGE_TTL_SECONDS": "60"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "GOPLAY_KV",
+      "id": "fcc000995f834a14bf06596031ecebbb"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PRESENCE_HUB",
+        "class_name": "PresenceAggregator"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PresenceAggregator"]
+    }
+  ]
+}

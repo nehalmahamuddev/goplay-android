@@ -45,25 +45,25 @@ abstract interface class RemoteCatalogAdapter {
     required String categoryId,
   });
 
-  /// Emits whenever remote `app_settings` metadata (such as `channels_version`)
-  /// changes in real time. Returns an empty stream when realtime is unavailable.
+  /// Emits whenever remote `app_settings` metadata (such as `channels_version`
+  /// or `ui_config_version`) changes, using cached version polling instead of
+  /// persistent Realtime WebSocket subscriptions.
   Stream<void> watchAppSettingsChanges();
 }
 
-/// Production [RemoteCatalogAdapter] backed by [SupabaseService], Supabase
-/// Realtime, and [StreamDecryptor].
+/// Production [RemoteCatalogAdapter] backed by [SupabaseService] (routed through
+/// Cloudflare Edge Reverse Proxy when configured) and [StreamDecryptor].
 class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
   final SupabaseService _supabase;
-  final SupabaseClient? _realtimeClient;
-  final bool _allowAmbientSupabaseInstance;
+  final Duration _settingsPollInterval;
 
   const SupabaseRemoteCatalogAdapter({
     required SupabaseService supabase,
     SupabaseClient? realtimeClient,
     bool allowAmbientSupabaseInstance = true,
+    Duration settingsPollInterval = const Duration(minutes: 30),
   })  : _supabase = supabase,
-        _realtimeClient = realtimeClient,
-        _allowAmbientSupabaseInstance = allowAmbientSupabaseInstance;
+        _settingsPollInterval = settingsPollInterval;
 
   @override
   Future<Map<String, dynamic>?> getSyncVersions() =>
@@ -142,58 +142,57 @@ class SupabaseRemoteCatalogAdapter implements RemoteCatalogAdapter {
 
   @override
   Stream<void> watchAppSettingsChanges() {
-    final client = _resolveRealtimeClient();
-    if (client == null) return const Stream<void>.empty();
-
     late final StreamController<void> controller;
-    RealtimeChannel? channel;
+    Timer? pollTimer;
+    int? lastChannelsVersion;
+    int? lastUiConfigVersion;
+    bool initialized = false;
+    bool inFlight = false;
+
+    Future<void> checkVersions() async {
+      if (inFlight || controller.isClosed) return;
+      inFlight = true;
+      try {
+        final versions = await _supabase.getSyncVersions();
+        if (versions == null || controller.isClosed) return;
+
+        final nextChannels = versions['channels_version'] as int?;
+        final nextUiConfig = versions['ui_config_version'] as int?;
+
+        if (!initialized) {
+          lastChannelsVersion = nextChannels;
+          lastUiConfigVersion = nextUiConfig;
+          initialized = true;
+          return;
+        }
+
+        final changed = (nextChannels != null && nextChannels != lastChannelsVersion) ||
+            (nextUiConfig != null && nextUiConfig != lastUiConfigVersion);
+        if (changed) {
+          lastChannelsVersion = nextChannels ?? lastChannelsVersion;
+          lastUiConfigVersion = nextUiConfig ?? lastUiConfigVersion;
+          controller.add(null);
+        }
+      } catch (e) {
+        debugPrint('RemoteCatalogAdapter: cached version poll error: $e');
+      } finally {
+        inFlight = false;
+      }
+    }
 
     controller = StreamController<void>.broadcast(
       onListen: () {
-        try {
-          channel = client
-              .channel('public:app_settings:m3u_sync')
-              .onPostgresChanges(
-                event: PostgresChangeEvent.update,
-                schema: 'public',
-                table: 'app_settings',
-                filter: PostgresChangeFilter(
-                  type: PostgresChangeFilterType.eq,
-                  column: 'id',
-                  value: 1,
-                ),
-                callback: (_) {
-                  if (!controller.isClosed) {
-                    controller.add(null);
-                  }
-                },
-              )
-              .subscribe();
-        } catch (e) {
-          debugPrint('RemoteCatalogAdapter: realtime subscription error: $e');
-        }
+        pollTimer?.cancel();
+        pollTimer = Timer.periodic(_settingsPollInterval, (_) {
+          unawaited(checkVersions());
+        });
       },
       onCancel: () {
-        final active = channel;
-        channel = null;
-        if (active != null) {
-          try {
-            unawaited(client.removeChannel(active));
-          } catch (_) {}
-        }
+        pollTimer?.cancel();
+        pollTimer = null;
       },
     );
 
     return controller.stream;
-  }
-
-  SupabaseClient? _resolveRealtimeClient() {
-    if (_realtimeClient != null) return _realtimeClient;
-    if (!_allowAmbientSupabaseInstance) return null;
-    try {
-      return Supabase.instance.client;
-    } catch (_) {
-      return null;
-    }
   }
 }

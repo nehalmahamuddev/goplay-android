@@ -4,6 +4,8 @@ import '../models/channel.dart';
 import '../services/iptv/iptv_repository.dart';
 import '../services/playback/playback_session.dart';
 import '../services/playback/stream_resolver.dart';
+import '../services/playback/worker_aware_stream_resolver.dart';
+import 'events_api_providers.dart';
 import 'iptv_providers.dart';
 
 /// Narrow recovery callback type passed across the playback seam so
@@ -15,7 +17,11 @@ typedef IptvChannelRecoveryCallback = Future<IptvRecoveredChannel?> Function(
 /// Production [StreamResolver] wired to the injected [IptvSourceEngine].
 final playbackStreamResolverProvider = Provider<StreamResolver>((ref) {
   final sourceEngine = ref.watch(iptvSourceEngineProvider);
-  return DefaultStreamResolver(iptvSourceEngine: sourceEngine);
+  return WorkerAwareStreamResolver(
+    delegate: DefaultStreamResolver(iptvSourceEngine: sourceEngine),
+    client: ref.watch(eventsApiClientProvider),
+    spResolver: ref.watch(spResolverProvider),
+  );
 });
 
 /// Shared [PlaybackSessionCoordinator] backed by [playbackStreamResolverProvider].

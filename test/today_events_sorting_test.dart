@@ -2,6 +2,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:goplay/models/event.dart';
 import 'package:goplay/providers/app_providers.dart';
+import 'package:goplay/providers/events_api_providers.dart';
+
+/// Fixed-list stand-in for [EventsNotifier] (no network / Hive).
+class _FixedEventsNotifier extends EventsNotifier {
+  _FixedEventsNotifier(this._events);
+  final List<SportEvent> _events;
+
+  @override
+  Future<List<SportEvent>> build() async => _events;
+}
 
 SportEvent _makeEvent({
   required String id,
@@ -44,7 +54,7 @@ void main() {
 
     final container = ProviderContainer(
       overrides: [
-        eventsProvider.overrideWith((ref) async => sampleEvents),
+        eventsProvider.overrideWith(() => _FixedEventsNotifier(sampleEvents)),
       ],
     );
     addTearDown(container.dispose);

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme.dart';
 import '../../core/typography.dart';
 import '../../providers/app_providers.dart';
+import '../../providers/events_api_providers.dart';
 import '../../services/tv_service.dart';
 
 import 'widgets/home_sliver_app_bar.dart';
@@ -31,7 +32,7 @@ class HomeScreen extends ConsumerWidget {
     final cs = Theme.of(context).colorScheme;
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(catalogRepositoryProvider).refreshEventsIfStale();
+      ref.read(eventsProvider.notifier).refreshIfStale();
     });
 
     // Handle cold initial launch when local cache is completely empty
@@ -84,7 +85,7 @@ class HomeScreen extends ConsumerWidget {
                   onPressed: () {
                     ref.invalidate(appSyncProvider);
                     ref.invalidate(channelsProvider);
-                    ref.invalidate(eventsProvider);
+                    ref.read(eventsProvider.notifier).refresh();
                   },
                   icon: const Icon(Icons.refresh_rounded, size: 20),
                   label: const Text('RETRY CONNECTION'),
@@ -137,9 +138,13 @@ class HomeScreen extends ConsumerWidget {
 
             try {
               final repo = ref.read(catalogRepositoryProvider);
+              final workerEnabled = ref.read(eventsApiConfigProvider).enabled;
               await Future.wait([
-                repo.sync(forceM3uRefresh: true),
-                repo.refreshEventsDirectly(force: true),
+                repo.sync(
+                  forceM3uRefresh: true,
+                  includeEvents: !workerEnabled,
+                ),
+                ref.read(eventsProvider.notifier).refresh(),
               ]);
             } catch (_) {}
 

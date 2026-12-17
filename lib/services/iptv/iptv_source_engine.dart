@@ -61,17 +61,18 @@ abstract interface class IptvTransport {
   Future<String> readLocalFile(String path);
 }
 
-/// Production [IptvTransport] backed by Dio HTTP and `dart:io` files.
+/// Production [IptvTransport] backed by a shared singleton Dio connection pool
+/// (reusing TCP/TLS sockets across playlist & EPG fetches) and `dart:io` files.
 class DioIptvTransport implements IptvTransport {
-  DioIptvTransport({Dio? dio})
-      : _dio = dio ??
-            Dio(
-              BaseOptions(
-                connectTimeout: const Duration(seconds: 20),
-                receiveTimeout: const Duration(seconds: 35),
-                headers: const {'User-Agent': _kDefaultBrowserUa},
-              ),
-            );
+  static final Dio _sharedDio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 35),
+      headers: const {'User-Agent': _kDefaultBrowserUa},
+    ),
+  );
+
+  DioIptvTransport({Dio? dio}) : _dio = dio ?? _sharedDio;
 
   final Dio _dio;
 
@@ -220,6 +221,51 @@ class PlaylistFetchResult {
     this.xtreamExpiry,
     this.notModified = false,
   });
+}
+
+const int _kIsolateHashCharThreshold = 256 * 1024;
+
+String _isolateComputeContentHash(String input) => computeContentHash(input);
+
+class _LocalFileIsolateInput {
+  final String filePath;
+  final String playlistId;
+  final Map<String, String> baseHeaders;
+  final DrmConfig? defaultDrm;
+  final String? defaultManifestType;
+
+  const _LocalFileIsolateInput({
+    required this.filePath,
+    required this.playlistId,
+    required this.baseHeaders,
+    this.defaultDrm,
+    this.defaultManifestType,
+  });
+}
+
+class _LocalFileIsolateResult {
+  final ParsedPlaylistResult parsed;
+  final String contentHash;
+
+  const _LocalFileIsolateResult({
+    required this.parsed,
+    required this.contentHash,
+  });
+}
+
+_LocalFileIsolateResult _isolateReadAndParseLocalFile(
+  _LocalFileIsolateInput input,
+) {
+  final content = File(input.filePath).readAsStringSync();
+  final contentHash = computeContentHash(content);
+  final parsed = parseM3uOrJsonContent(
+    content,
+    input.playlistId,
+    baseHeaders: input.baseHeaders,
+    defaultDrm: input.defaultDrm,
+    defaultManifestType: input.defaultManifestType,
+  );
+  return _LocalFileIsolateResult(parsed: parsed, contentHash: contentHash);
 }
 
 /// Fast FNV-1a 64-bit hex fingerprint for skipping redundant Hive writes when
@@ -956,7 +1002,10 @@ class IptvSourceEngine {
     }
 
     final content = res.text ?? '';
-    final contentHash = computeContentHash(content);
+    final contentHash =
+        (_useIsolates && content.length >= _kIsolateHashCharThreshold)
+            ? await compute(_isolateComputeContentHash, content)
+            : computeContentHash(content);
     final newEtag = res.header('etag');
     final newLastModified = res.header('last-modified');
 
@@ -1014,6 +1063,31 @@ class IptvSourceEngine {
             'Local playlist file is no longer accessible; re-import the file to update.',
           );
         }
+
+        // When using production dart:io transport with isolates enabled, read,
+        // hash, and parse the local file inside a single background isolate so
+        // multi-MB raw M3U text never touches the UI isolate heap.
+        if (_useIsolates && _transport is DioIptvTransport) {
+          final result = await compute(
+            _isolateReadAndParseLocalFile,
+            _LocalFileIsolateInput(
+              filePath: filePath,
+              playlistId: playlist.id,
+              baseHeaders: combinedHeaders,
+              defaultDrm: playlist.drm,
+              defaultManifestType: playlist.manifestType,
+            ),
+          );
+          if (result.parsed.channels.isEmpty) {
+            throw StateError('Local playlist contains 0 valid channels');
+          }
+          return PlaylistFetchResult(
+            channels: result.parsed.channels,
+            detectedEpgUrl: result.parsed.detectedEpgUrl,
+            contentHash: result.contentHash,
+          );
+        }
+
         content = await _transport.readLocalFile(filePath);
       } else {
         content = pathOrText;
@@ -1035,10 +1109,15 @@ class IptvSourceEngine {
       throw StateError('Local playlist contains 0 valid channels');
     }
 
+    final contentHash =
+        (_useIsolates && content.length >= _kIsolateHashCharThreshold)
+            ? await compute(_isolateComputeContentHash, content)
+            : computeContentHash(content);
+
     return PlaylistFetchResult(
       channels: parsed.channels,
       detectedEpgUrl: parsed.detectedEpgUrl,
-      contentHash: computeContentHash(content),
+      contentHash: contentHash,
     );
   }
 
@@ -1509,11 +1588,13 @@ class IptvSourceEngine {
     return out;
   }
 
+  static final RegExp _kWindowsDriveRegex = RegExp(r'^[a-zA-Z]:[\\/]');
+
   static bool _looksLikeLocalFilePath(String trimmed) {
     if (trimmed.contains('\n')) return false;
     return trimmed.startsWith('/') ||
         trimmed.startsWith('file://') ||
-        RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(trimmed);
+        _kWindowsDriveRegex.hasMatch(trimmed);
   }
 
   static String? _formatXtreamExpiry(Map userInfo) {
