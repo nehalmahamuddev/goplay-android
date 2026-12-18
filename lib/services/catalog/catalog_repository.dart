@@ -248,8 +248,10 @@ class CatalogRepository {
       var m3uChannels = _store.getCategoryM3uChannels(category.id);
       final meta = _store.getCategoryM3uMeta(category.id);
 
-      // Cold start or empty cache: synchronously sync immediately
-      if (m3uChannels.isEmpty || meta == null) {
+      // Cold start, empty cache, or expired tokenized streams: sync immediately
+      if (m3uChannels.isEmpty ||
+          meta == null ||
+          _hasExpiredTokenizedStreams(m3uChannels, meta)) {
         final changed = await _m3uSync.syncCategory(category, force: true);
         if (changed) {
           _notify({CatalogSection.channels});
@@ -816,6 +818,35 @@ class CatalogRepository {
       debugPrint('CatalogRepository: Category change check failed: $e');
       return false;
     }
+  }
+
+  bool _hasExpiredTokenizedStreams(
+    List<Channel> channels,
+    CategoryM3uMeta meta,
+  ) {
+    if (channels.isEmpty) return false;
+    final sampleUrl = channels.first.streamUrl;
+    final hasToken = sampleUrl.contains('edge-cache-token=') ||
+        RegExp(r'(?:^|[?&~])expires=\d+', caseSensitive: false)
+            .hasMatch(sampleUrl);
+    if (!hasToken) return false;
+
+    final now = _now();
+    final expiresMatch = RegExp(
+      r'(?:^|[?&~])expires=(\d+)',
+      caseSensitive: false,
+    ).firstMatch(sampleUrl);
+    if (expiresMatch != null) {
+      final expiresSec = int.tryParse(expiresMatch.group(1)!);
+      if (expiresSec != null &&
+          expiresSec <= (now.millisecondsSinceEpoch ~/ 1000) + 60) {
+        return true;
+      }
+    }
+
+    final lastSyncedAt = meta.lastSyncedAt;
+    return lastSyncedAt == null ||
+        now.difference(lastSyncedAt) >= const Duration(minutes: 25);
   }
 
   void _notify(Set<CatalogSection> sections) {

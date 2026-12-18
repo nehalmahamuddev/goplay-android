@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.5] - 2026-12-18
+
+• Fixed Toffee channel playback and header handling.
+• Fixed expired stream token refresh on category load.
+
+---
+
 ## [2.6.4] - 2026-12-18
 
 • Fixed broken category channels.

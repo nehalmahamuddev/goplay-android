@@ -545,14 +545,26 @@ class NativePlayerView(
         val httpFactory = OkHttpDataSource.Factory(sharedOkHttpClient)
 
         @Suppress("UNCHECKED_CAST")
-        val headers = config["headers"] as? Map<String, String>
-        if (!headers.isNullOrEmpty()) {
-            httpFactory.setDefaultRequestProperties(headers)
-            Log.d(TAG, "Custom headers set: ${headers.keys}")
+        val rawHeaders = config["headers"] as? Map<String, String>
+        // Strip hop-by-hop / OkHttp-managed headers: passing `accept-encoding: gzip`
+        // disables OkHttp's transparent gunzip (feeding raw compressed bytes to ExoPlayer),
+        // `host` breaks CDN redirects, and `user-agent` is set via `setUserAgent` below.
+        val filteredHeaders = rawHeaders
+            ?.filterKeys { key ->
+                val lower = key.lowercase()
+                lower != "accept-encoding" &&
+                    lower != "host" &&
+                    lower != "content-length" &&
+                    lower != "connection" &&
+                    lower != "user-agent"
+            }
+        if (!filteredHeaders.isNullOrEmpty()) {
+            httpFactory.setDefaultRequestProperties(filteredHeaders)
+            Log.d(TAG, "Custom headers set: ${filteredHeaders.keys}")
         }
 
         // Set a default User-Agent if not already specified
-        val ua = headers?.entries?.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        val ua = rawHeaders?.entries?.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
         if (ua != null) {
             httpFactory.setUserAgent(ua)
         } else {
