@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.4] - 2026-12-18
+
+• Fixed broken category channels.
+• Optimized the playlists section.
+• Improved real-time live events reliability.
+• Faster channel playback startup time.
+
+---
+
 ## [2.6.3] - 2026-12-17
 
 • Faster Live Events Feed: Upgraded the live events client to the new edge endpoint with smart ETag caching and smoother background polling.

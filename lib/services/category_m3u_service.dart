@@ -138,33 +138,30 @@ class CategoryM3uSyncService {
           : null;
 
       CategoryM3uHttpResponse response;
-      if (_edgeProxyBaseUrl != null) {
-        final proxyUrl =
-            '$_edgeProxyBaseUrl/api/m3u/${Uri.encodeComponent(category.id)}';
-        try {
+      try {
+        response = await _fetcher(
+          url,
+          ifNoneMatch: ifNoneMatch,
+          ifModifiedSince: ifModifiedSince,
+        );
+        if (response.statusCode != 200 &&
+            response.statusCode != 304 &&
+            _edgeProxyBaseUrl != null) {
+          final proxyUrl =
+              '$_edgeProxyBaseUrl/api/m3u/${Uri.encodeComponent(category.id)}';
           response = await _fetcher(
             proxyUrl,
             ifNoneMatch: ifNoneMatch,
             ifModifiedSince: ifModifiedSince,
           );
-          if (response.statusCode != 200 && response.statusCode != 304) {
-            response = await _fetcher(
-              url,
-              ifNoneMatch: ifNoneMatch,
-              ifModifiedSince: ifModifiedSince,
-            );
-          }
-        } catch (_) {
-          // Graceful fallback to direct M3U URL if edge proxy is unreachable
-          response = await _fetcher(
-            url,
-            ifNoneMatch: ifNoneMatch,
-            ifModifiedSince: ifModifiedSince,
-          );
         }
-      } else {
+      } catch (_) {
+        if (_edgeProxyBaseUrl == null) rethrow;
+        // Graceful fallback to edge proxy if direct M3U origin is blocked/unreachable
+        final proxyUrl =
+            '$_edgeProxyBaseUrl/api/m3u/${Uri.encodeComponent(category.id)}';
         response = await _fetcher(
-          url,
+          proxyUrl,
           ifNoneMatch: ifNoneMatch,
           ifModifiedSince: ifModifiedSince,
         );

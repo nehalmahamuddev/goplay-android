@@ -292,9 +292,39 @@ export async function handleCachedTrendingRpc(
   return response;
 }
 
+const TOKENIZED_M3U_PATTERN = /(?:edge-cache-token=|hdnea=|hdnts=|[?&~]expires=\d+)/i;
+const DEFAULT_TOKENIZED_M3U_TTL_SECONDS = 300; // 5 min for short-lived signed tokens (e.g. Toffee)
+const DEFAULT_STANDARD_M3U_TTL_SECONDS = 900; // 15 min for auto-synced M3U playlists
+
+export interface CategoryM3uCachePolicy {
+  ttlSeconds: number;
+  swrSeconds: number;
+  isTokenized: boolean;
+}
+
 /**
- * Long-term (24h+) Edge + KV proxy for category M3U playlists (`/api/m3u/:categoryId`).
- * Automatically invalidated when `categories.m3u_url` updates via Supabase pg_net trigger.
+ * Resolves the Edge Cache TTL for a fetched category M3U playlist.
+ * Short-lived tokenized playlists (e.g., Toffee `edge-cache-token`) get a 5-minute TTL
+ * so expired stream tokens are never served, while standard playlists cap at 15 minutes.
+ */
+export function resolveCategoryM3uCachePolicy(
+  playlistBody: string,
+  env: WorkerEnv
+): CategoryM3uCachePolicy {
+  const configuredCap = Number.parseInt(env.M3U_CACHE_TTL_SECONDS ?? "86400", 10) || 86400;
+  const isTokenized = TOKENIZED_M3U_PATTERN.test(playlistBody);
+  if (isTokenized) {
+    const ttlSeconds = Math.min(configuredCap, DEFAULT_TOKENIZED_M3U_TTL_SECONDS);
+    return { ttlSeconds, swrSeconds: 60, isTokenized: true };
+  }
+  const ttlSeconds = Math.min(configuredCap, DEFAULT_STANDARD_M3U_TTL_SECONDS);
+  return { ttlSeconds, swrSeconds: 300, isTokenized: false };
+}
+
+/**
+ * Smart Edge + KV proxy for category M3U playlists (`/api/m3u/:categoryId`).
+ * Automatically applies a short TTL for tokenized playlists and caps standard playlists
+ * so auto-synced upstream feeds stay fresh without sacrificing Edge cache hit rates.
  */
 export async function handleCachedCategoryM3u(
   request: Request,
@@ -302,7 +332,6 @@ export async function handleCachedCategoryM3u(
   ctx: ExecutionContext,
   categoryId: string
 ): Promise<Response> {
-  const ttlSeconds = Number.parseInt(env.M3U_CACHE_TTL_SECONDS ?? "86400", 10) || 86400;
   const globalM3uEpoch = await getEpoch(env, "m3u");
   const catEpoch = await getEpoch(env, `m3u:${categoryId}`);
   const combinedEpoch = `${globalM3uEpoch}-${catEpoch}`;
@@ -367,13 +396,15 @@ export async function handleCachedCategoryM3u(
   }
 
   const playlistBody = await m3uResp.text();
+  const { ttlSeconds, swrSeconds, isTokenized } = resolveCategoryM3uCachePolicy(playlistBody, env);
   const etag = m3uResp.headers.get("ETag") || `"m3u-${combinedEpoch}-${playlistBody.length}"`;
 
   if (request.headers.get("If-None-Match") === etag) {
     const notModHeaders = new Headers({
       ETag: etag,
-      "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}, stale-while-revalidate=3600`,
+      "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}, stale-while-revalidate=${swrSeconds}`,
       "X-GoPlay-Cache": "NOT-MODIFIED",
+      "X-GoPlay-M3U-Tier": isTokenized ? "tokenized" : "standard",
     });
     applyCorsHeaders(notModHeaders, request);
     return new Response(null, { status: 304, headers: notModHeaders });
@@ -381,10 +412,11 @@ export async function handleCachedCategoryM3u(
 
   const outHeaders = new Headers({
     "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-    "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}, stale-while-revalidate=3600`,
+    "Cache-Control": `public, max-age=${ttlSeconds}, s-maxage=${ttlSeconds}, stale-while-revalidate=${swrSeconds}`,
     ETag: etag,
     "X-GoPlay-Cache": "MISS",
     "X-GoPlay-Epoch": combinedEpoch,
+    "X-GoPlay-M3U-Tier": isTokenized ? "tokenized" : "standard",
   });
   applyCorsHeaders(outHeaders, request);
 

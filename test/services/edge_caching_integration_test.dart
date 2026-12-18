@@ -52,7 +52,7 @@ void main() {
 https://stream.test/live/1.m3u8
 ''';
 
-    test('fetches M3U via Cloudflare edge proxy when configured', () async {
+    test('fetches direct M3U URL first even when edge proxy is configured', () async {
       final store = InMemoryCatalogStore();
       final requestedUrls = <String>[];
 
@@ -64,7 +64,7 @@ https://stream.test/live/1.m3u8
           return const CategoryM3uHttpResponse(
             statusCode: 200,
             body: sampleM3u,
-            etag: '"edge-etag-1"',
+            etag: '"origin-etag-1"',
           );
         },
       );
@@ -77,11 +77,11 @@ https://stream.test/live/1.m3u8
 
       final changed = await service.syncCategory(category);
       expect(changed, isTrue);
-      expect(requestedUrls, ['https://goplay-edge-proxy.workers.dev/api/m3u/sports']);
+      expect(requestedUrls, ['https://origin.test/sports.m3u']);
       expect(store.getCategoryM3uChannels('sports'), hasLength(1));
     });
 
-    test('falls back to direct M3U URL if edge proxy fails', () async {
+    test('falls back to Cloudflare edge proxy if direct M3U URL fails', () async {
       final store = InMemoryCatalogStore();
       final requestedUrls = <String>[];
 
@@ -90,13 +90,13 @@ https://stream.test/live/1.m3u8
         edgeProxyBaseUrl: 'https://goplay-edge-proxy.workers.dev',
         fetcher: (url, {ifNoneMatch, ifModifiedSince}) async {
           requestedUrls.add(url);
-          if (url.contains('/api/m3u/')) {
-            throw Exception('Edge proxy unavailable');
+          if (!url.contains('/api/m3u/')) {
+            throw Exception('Direct origin blocked');
           }
           return const CategoryM3uHttpResponse(
             statusCode: 200,
             body: sampleM3u,
-            etag: '"origin-etag-1"',
+            etag: '"edge-etag-1"',
           );
         },
       );
@@ -110,8 +110,8 @@ https://stream.test/live/1.m3u8
       final changed = await service.syncCategory(category);
       expect(changed, isTrue);
       expect(requestedUrls, [
-        'https://goplay-edge-proxy.workers.dev/api/m3u/news',
         'https://origin.test/news.m3u',
+        'https://goplay-edge-proxy.workers.dev/api/m3u/news',
       ]);
       expect(store.getCategoryM3uChannels('news'), hasLength(1));
     });

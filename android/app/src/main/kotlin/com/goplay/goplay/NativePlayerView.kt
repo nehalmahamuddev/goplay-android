@@ -24,7 +24,11 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -82,6 +86,18 @@ class NativePlayerView(
 
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pendingReleases = mutableMapOf<ExoPlayer, Runnable>()
+
+        // Shared OkHttpClient across NativePlayerView instances so DNS, TCP, and TLS
+        // connections stay warm when exiting a channel and opening another in the same category.
+        private val sharedOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+        }
 
         private fun releaseSafely(exoPlayer: ExoPlayer, contextLabel: String) {
             try {
@@ -525,11 +541,8 @@ class NativePlayerView(
         hwAccelerationEnabled = (config["hw_acceleration"] as? Boolean) ?: true
         backgroundAudioEnabled = (config["background_audio"] as? Boolean) ?: false
 
-        // --- Build HTTP DataSource Factory with custom headers ---
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(15_000)
-            .setAllowCrossProtocolRedirects(true)
+        // --- Build HTTP DataSource Factory with shared OkHttp connection pool ---
+        val httpFactory = OkHttpDataSource.Factory(sharedOkHttpClient)
 
         @Suppress("UNCHECKED_CAST")
         val headers = config["headers"] as? Map<String, String>
@@ -633,9 +646,9 @@ class NativePlayerView(
             playerView.visibility = View.VISIBLE
             playerView.keepScreenOn = true
             val (minBufMs, maxBufMs, playBufMs, rebufMs) = when (bufferMode) {
-                "Fast Load" -> listOf(5_000, 20_000, 500, 1_000)
-                "High Stability" -> listOf(30_000, 90_000, 3_000, 5_000)
-                else -> listOf(15_000, 50_000, 1_500, 2_000) // Balanced
+                "Fast Load" -> listOf(5_000, 20_000, 250, 1_000)
+                "High Stability" -> listOf(30_000, 90_000, 1_500, 4_000)
+                else -> listOf(15_000, 50_000, 500, 2_000) // Balanced
             }
             val loadControl = DefaultLoadControl.Builder()
                 .setBufferDurationsMs(minBufMs, maxBufMs, playBufMs, rebufMs)
@@ -1026,7 +1039,7 @@ class NativePlayerView(
         uuid: java.util.UUID,
         label: String,
         config: Map<String, Any?>,
-        httpFactory: DefaultHttpDataSource.Factory
+        httpFactory: HttpDataSource.Factory
     ): DefaultDrmSessionManager? {
         val licenseUrl = config["drm_license_url"] as? String ?: return null
 

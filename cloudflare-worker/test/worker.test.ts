@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { shouldUseGreenPipeline, timingSafeStringEqual } from "../src/security";
-import { resolveReadCachePolicy } from "../src/cache_layer";
+import { resolveCategoryM3uCachePolicy, resolveReadCachePolicy } from "../src/cache_layer";
 import type { WorkerEnv } from "../src/types";
 
 const mockEnv = {
@@ -62,5 +62,38 @@ describe("Secret verification", () => {
     expect(timingSafeStringEqual(null, "secret-123")).toBe(false);
     expect(timingSafeStringEqual("wrong", "secret-123")).toBe(false);
     expect(timingSafeStringEqual("secret-124", "secret-123")).toBe(false);
+  });
+});
+
+describe("Category M3U smart cache policy", () => {
+  it("applies 5-minute TTL for tokenized playlists such as Toffee", () => {
+    const toffeeM3u = `#EXTM3U name="Toffee Live TV"
+#EXTINF:-1 tvg-id="toffee_tv",Toffee TV
+https://prod-linear-media.toffeelive.com/cdn/live/toffee_drama/playlist.m3u8?edge-cache-token=Expires=1797584440~Starts=1797580840~Signature=abc`;
+    expect(resolveCategoryM3uCachePolicy(toffeeM3u, mockEnv)).toEqual({
+      ttlSeconds: 300,
+      swrSeconds: 60,
+      isTokenized: true,
+    });
+  });
+
+  it("caps standard auto-synced playlists at 15 minutes", () => {
+    const banglaM3u = `#EXTM3U
+#EXTINF:-1 tvg-id="somoy_tv",Somoy TV
+https://example.com/live/somoy/index.m3u8`;
+    expect(resolveCategoryM3uCachePolicy(banglaM3u, mockEnv)).toEqual({
+      ttlSeconds: 900,
+      swrSeconds: 300,
+      isTokenized: false,
+    });
+  });
+
+  it("respects a lower configured M3U_CACHE_TTL_SECONDS cap", () => {
+    const lowCapEnv = { ...mockEnv, M3U_CACHE_TTL_SECONDS: "120" } as WorkerEnv;
+    expect(resolveCategoryM3uCachePolicy("#EXTM3U\nhttps://example.com/a.m3u8", lowCapEnv)).toEqual({
+      ttlSeconds: 120,
+      swrSeconds: 300,
+      isTokenized: false,
+    });
   });
 });
