@@ -3,6 +3,8 @@ import '../../models/channel.dart';
 import '../../models/event.dart';
 import '../iptv/iptv_catalog_index.dart';
 import 'stream_resolver.dart';
+import 'circuit_breaker.dart';
+import 'playback_engine.dart';
 
 /// Typed navigation payload passed into `PlayerScreen` via GoRouter `extra`.
 @immutable
@@ -155,6 +157,43 @@ class PlaybackSessionCoordinator {
         .toList(growable: false);
   }
 
+  /// Sorts a list of stream servers by circuit breaker health.
+  ///
+  /// Servers with closed (healthy) circuits come first, then half-open (recovering),
+  /// then open (failed) circuits. Within each group, servers with fewer failures come first.
+  /// This ensures the most reliable server is tried first.
+  static List<Channel> sortServersByHealth(
+    List<Channel> servers,
+    CircuitBreaker circuitBreaker,
+  ) {
+    if (servers.isEmpty) return servers;
+    final sorted = servers.toList()
+      ..sort((a, b) {
+        final aState = circuitBreaker.getState(a.id);
+        final bState = circuitBreaker.getState(b.id);
+        final aFailures = circuitBreaker.getFailureCount(a.id);
+        final bFailures = circuitBreaker.getFailureCount(b.id);
+
+        // Priority: closed < halfOpen < open
+        final stateOrder = {CircuitState.closed: 0, CircuitState.halfOpen: 1, CircuitState.open: 2};
+        final stateDiff = (stateOrder[aState] ?? 3) - (stateOrder[bState] ?? 3);
+        if (stateDiff != 0) return stateDiff;
+
+        // Within same state, fewer failures first
+        return aFailures - bFailures;
+      });
+    return sorted;
+  }
+
+  /// Expands playable servers and sorts them by circuit breaker health.
+  static List<Channel> expandAndSortPlayableServers(
+    Channel channel,
+    CircuitBreaker circuitBreaker,
+  ) {
+    final servers = expandPlayableServers(channel);
+    return sortServersByHealth(servers, circuitBreaker);
+  }
+
   /// Single source of truth for merging resolved/refreshed channels, scoped
   /// dynamic channels, and static catalog into one priority-ordered list.
   static List<Channel> mergeCatalog({
@@ -265,7 +304,7 @@ class PlaybackSessionCoordinator {
         : null;
 
     // 1. Direct DB multi-server expansion (active only when >= 2 servers exist)
-    final expanded = expandPlayableServers(channel);
+    final expanded = expandAndSortPlayableServers(channel, sharedPlaybackCircuitBreaker);
     if (expanded.length > 1) {
       return PlaybackLaunchArgs(
         channelId: channel.id,
@@ -286,10 +325,22 @@ class PlaybackSessionCoordinator {
 
     // 3. Cached PlayZ encrypted manifest
     final cached = resolver.getCachedChannelStreams(channel);
+    if (cached != null && cached.isNotEmpty) {
+      final sortedCached = sortServersByHealth(
+        List<Channel>.from(cached),
+        sharedPlaybackCircuitBreaker,
+      );
+      return PlaybackLaunchArgs(
+        channelId: channel.id,
+        eventChannels: scopeIds,
+        dynamicChannels: sortedCached,
+        forceFullscreen: forceFullscreen,
+      );
+    }
+
     return PlaybackLaunchArgs(
       channelId: channel.id,
       eventChannels: scopeIds,
-      dynamicChannels: (cached != null && cached.isNotEmpty) ? cached : null,
       forceFullscreen: forceFullscreen,
     );
   }
@@ -301,10 +352,16 @@ class PlaybackSessionCoordinator {
     int initialServerIndex = 0,
   }) {
     if (event.channels.isNotEmpty) {
-      final safeIdx = initialServerIndex.clamp(0, event.channels.length - 1);
+      // Sort pre-defined event channels by health
+      final sortedChannels = sortServersByHealth(
+        List<Channel>.from(event.channels),
+        sharedPlaybackCircuitBreaker,
+      );
+      final safeIdx = initialServerIndex.clamp(0, sortedChannels.length - 1);
       return PlaybackLaunchArgs(
-        channelId: event.channels[safeIdx],
-        eventChannels: event.channels,
+        channelId: sortedChannels[safeIdx].id,
+        eventChannels: sortedChannels.map((c) => c.id).toList(growable: false),
+        dynamicChannels: sortedChannels,
         sportEvent: event,
         forceFullscreen: true,
         initialServerIndex: safeIdx,
@@ -315,11 +372,16 @@ class PlaybackSessionCoordinator {
     if (linksPath != null && linksPath.isNotEmpty) {
       final cached = resolver.getCachedEventStreams(event);
       if (cached != null && cached.isNotEmpty) {
-        final safeIdx = initialServerIndex.clamp(0, cached.length - 1);
+        // Sort cached streams by health
+        final sortedCached = sortServersByHealth(
+          List<Channel>.from(cached),
+          sharedPlaybackCircuitBreaker,
+        );
+        final safeIdx = initialServerIndex.clamp(0, sortedCached.length - 1);
         return PlaybackLaunchArgs(
-          channelId: cached[safeIdx].id,
-          eventChannels: cached.map((c) => c.id).toList(growable: false),
-          dynamicChannels: cached,
+          channelId: sortedCached[safeIdx].id,
+          eventChannels: sortedCached.map((c) => c.id).toList(growable: false),
+          dynamicChannels: sortedCached,
           sportEvent: event,
           forceFullscreen: true,
           initialServerIndex: safeIdx,
@@ -570,15 +632,20 @@ class PlaybackSessionCoordinator {
     try {
       final streams = await resolver.resolveSportEvent(event);
       if (streams.isNotEmpty) {
-        final safeIdx = current.activeServerIndex.clamp(0, streams.length - 1);
+        // Sort resolved streams by circuit breaker health
+        final sortedStreams = sortServersByHealth(
+          List<Channel>.from(streams),
+          sharedPlaybackCircuitBreaker,
+        );
+        final safeIdx = current.activeServerIndex.clamp(0, sortedStreams.length - 1);
         final prefix = 'live_${event.id.replaceAll('/', '_')}';
         final mergedDynamic = [
           ...current.resolvedDynamicChannels.where((c) => !c.id.startsWith(prefix)),
-          ...streams,
+          ...sortedStreams,
         ];
         return PlaybackSessionState(
-          currentChannelId: streams[safeIdx].id,
-          servers: streams,
+          currentChannelId: sortedStreams[safeIdx].id,
+          servers: sortedStreams,
           activeServerIndex: safeIdx,
           resolvedDynamicChannels: mergedDynamic,
           isResolving: false,
@@ -609,27 +676,33 @@ class PlaybackSessionCoordinator {
       );
       if (streams.isEmpty) return null;
 
+      // Sort refreshed streams by circuit breaker health
+      final sortedStreams = sortServersByHealth(
+        List<Channel>.from(streams),
+        sharedPlaybackCircuitBreaker,
+      );
+
       final currentUrl = (current.activeServerIndex >= 0 &&
               current.activeServerIndex < current.servers.length)
           ? current.servers[current.activeServerIndex].streamUrl
           : null;
       final matchedIdx = currentUrl == null
           ? -1
-          : streams.indexWhere((s) => s.streamUrl == currentUrl);
+          : sortedStreams.indexWhere((s) => s.streamUrl == currentUrl);
       final nextIndex = matchedIdx >= 0
           ? matchedIdx
-          : (current.activeServerIndex < streams.length
+          : (current.activeServerIndex < sortedStreams.length
               ? current.activeServerIndex
               : 0);
 
       final prefix = 'live_${event.id.replaceAll('/', '_')}';
       final mergedDynamic = [
         ...current.resolvedDynamicChannels.where((c) => !c.id.startsWith(prefix)),
-        ...streams,
+        ...sortedStreams,
       ];
 
       return current.copyWith(
-        servers: streams,
+        servers: sortedStreams,
         activeServerIndex: nextIndex,
         resolvedDynamicChannels: mergedDynamic,
       );
