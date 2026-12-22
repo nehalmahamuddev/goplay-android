@@ -7,6 +7,7 @@ import '../../core/typography.dart';
 import '../../models/event.dart';
 import '../team_flag.dart';
 import '../tv_focus_wrapper.dart';
+import '../../services/event_stream_launcher.dart';
 
 /// Modern Event Card for GoPlay
 ///
@@ -49,8 +50,10 @@ class ModernEventCard extends ConsumerStatefulWidget {
 class _ModernEventCardState extends ConsumerState<ModernEventCard>
     with SingleTickerProviderStateMixin {
   Timer? _liveTimer;
+  Timer? _prefetchTimer;
   late AnimationController _pulseController;
   late Animation<double> _dotFade;
+  bool _hasPrefetched = false;
 
   static const _kMonths = [
     'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
@@ -70,6 +73,34 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
     );
 
     _syncTimer();
+    _schedulePrefetch();
+  }
+
+  void _schedulePrefetch() {
+    // Only prefetch for live events or events starting within 30 minutes
+    final event = widget.event;
+    final now = DateTime.now();
+    final timeUntilStart = event.startTime.difference(now);
+    final shouldPrefetch = event.isLive || 
+        (timeUntilStart.isNegative ? false : timeUntilStart.inMinutes <= 30);
+    
+    if (!shouldPrefetch) return;
+
+    // Stagger prefetch to avoid hammering the API all at once
+    // Delay based on event ID hash for distribution
+    final delayMs = (event.id.hashCode % 1000).abs() + 200;
+    _prefetchTimer = Timer(Duration(milliseconds: delayMs), () {
+      if (mounted && !_hasPrefetched) {
+        _hasPrefetched = true;
+        _prefetchEventStreams();
+      }
+    });
+  }
+
+  void _prefetchEventStreams() {
+    // Use the context from the widget to trigger background prefetch
+    // This is fire-and-forget - the resolver caches results internally
+    unawaited(EventStreamLauncher.prefetch(context, widget.event));
   }
 
   @override
@@ -77,6 +108,10 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.event.isLive != widget.event.isLive) {
       _syncTimer();
+    }
+    // Re-schedule prefetch if event status changed to live
+    if (!oldWidget.event.isLive && widget.event.isLive && !_hasPrefetched) {
+      _schedulePrefetch();
     }
   }
 
@@ -100,6 +135,7 @@ class _ModernEventCardState extends ConsumerState<ModernEventCard>
   @override
   void dispose() {
     _liveTimer?.cancel();
+    _prefetchTimer?.cancel();
     _pulseController.dispose();
     super.dispose();
   }

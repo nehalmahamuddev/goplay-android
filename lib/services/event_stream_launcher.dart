@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -48,5 +50,30 @@ class EventStreamLauncher {
 
     if (!context.mounted) return;
     await context.push(args.routeLocation, extra: args.toExtra());
+  }
+
+  /// Prefetches event streams in background so they're ready when user taps.
+  ///
+  /// This triggers stream resolution and caching without navigating to player.
+  /// Safe to call multiple times - deduplicated by the resolver's internal cache.
+  static Future<void> prefetch(
+    BuildContext context,
+    SportEvent event, {
+    PlaybackSessionCoordinator? coordinator,
+  }) async {
+    final activeCoordinator = coordinator ?? _resolveCoordinator(context);
+
+    // Check if this event type supports background prefetching
+    final args = activeCoordinator.buildEventLaunch(event);
+    if (args == null || args.sportEvent == null) {
+      return; // No streams to prefetch (no links, no inline streams)
+    }
+
+    // Fire-and-forget background resolution
+    // The resolver caches results (3min TTL in StreamDecryptor, 25s in WorkerAwareStreamResolver)
+    unawaited(activeCoordinator.resolveSportEvent(
+      const PlaybackSessionState(currentChannelId: ''),
+      args.sportEvent!,
+    ));
   }
 }
