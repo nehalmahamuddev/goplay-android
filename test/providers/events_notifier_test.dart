@@ -14,21 +14,28 @@ import 'package:goplay/services/events_api/worker_events_repository.dart';
 
 class _Adapter implements HttpClientAdapter {
   _Adapter(this.respond);
-  Future<ResponseBody> Function(int call) respond;
+  Future<ResponseBody> Function(int call, RequestOptions options) respond;
   int calls = 0;
+  final List<RequestOptions> requests = [];
   @override
-  Future<ResponseBody> fetch(RequestOptions o, Stream<List<int>>? s, Future<void>? c) =>
-      respond(++calls);
+  Future<ResponseBody> fetch(RequestOptions o, Stream<List<int>>? s, Future<void>? c) {
+    requests.add(o);
+    return respond(++calls, o);
+  }
   @override
   void close({bool force = false}) {}
 }
 
-Future<ResponseBody> _ok(List<Map<String, dynamic>> rows) async =>
+Future<ResponseBody> _ok(List<Map<String, dynamic>> rows, {String? etag}) async =>
     ResponseBody.fromString(
-      jsonEncode({'success': true, 'data': rows}),
+      jsonEncode({
+        'updatedAt': '2026-12-22T08:50:30.596Z',
+        'events': rows,
+      }),
       200,
       headers: {
-        Headers.contentTypeHeader: ['application/json'],
+        Headers.contentTypeHeader: ['text/plain; charset=utf-8'],
+        if (etag != null) 'etag': [etag],
       },
     );
 
@@ -97,29 +104,33 @@ void main() {
     final store = InMemoryEventsSnapshotStore();
     final c = _container(
       config: const EventsApiConfig(listPollInterval: Duration(minutes: 5), livePollInterval: Duration(minutes: 5)),
-      adapter: _Adapter((_) => _ok([_row('evt_a')])),
+      adapter: _Adapter((_, __) => _ok([_row('evt_a')], etag: '"e1"')),
       store: store,
       catalog: _FakeCatalog([_legacyEvent()]),
     );
     final events = await c.read(eventsProvider.future);
     expect(events.single.id, 'evt_a');
     expect(store.read()!.events.single.id, 'evt_a');
+    expect(store.read()!.etag, '"e1"');
+    expect(store.read()!.feedUrl, EventsApiConfig.defaultEventsFeedUrl);
   });
 
-  test('cold start serves snapshot instantly, then revalidates', () async {
+  test('cold start serves snapshot instantly, then revalidates with persisted ETag', () async {
     final store = InMemoryEventsSnapshotStore();
     await store.write(
       [(await WorkerEventsRepository(
         client: EventsApiClient(
             config: fast,
-            dio: Dio()..httpClientAdapter = _Adapter((_) => _ok([_row('evt_old')]))),
+            dio: Dio()..httpClientAdapter = _Adapter((_, __) => _ok([_row('evt_old')]))),
         store: InMemoryEventsSnapshotStore(),
       ).fetchFresh())
           .single],
       DateTime.now().toUtc(),
+      etag: '"persisted-etag"',
+      feedUrl: EventsApiConfig.defaultEventsFeedUrl,
     );
 
-    final adapter = _Adapter((_) => _ok([_row('evt_new')]));
+    final adapter = _Adapter((_, __) => _ok([_row('evt_new')]));
     final c = _container(
       config: const EventsApiConfig(listPollInterval: Duration(minutes: 5), livePollInterval: Duration(minutes: 5)),
       adapter: adapter,
@@ -132,10 +143,43 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(c.read(eventsProvider).value!.single.id, 'evt_new');
     expect(adapter.calls, greaterThanOrEqualTo(1));
+    expect(adapter.requests.first.headers['If-None-Match'], '"persisted-etag"');
+  });
+
+  test('changing eventsFeedUrl ignores stale snapshot and ETag', () async {
+    final store = InMemoryEventsSnapshotStore();
+    await store.write(
+      [(await WorkerEventsRepository(
+        client: EventsApiClient(
+            config: fast,
+            dio: Dio()..httpClientAdapter = _Adapter((_, __) => _ok([_row('evt_old_url')]))),
+        store: InMemoryEventsSnapshotStore(),
+      ).fetchFresh())
+          .single],
+      DateTime.now().toUtc(),
+      etag: '"old-url-etag"',
+      feedUrl: 'https://old.example.com/event.json',
+    );
+
+    final adapter = _Adapter((_, __) => _ok([_row('evt_new_url')]));
+    final c = _container(
+      config: const EventsApiConfig(
+        eventsFeedUrl: 'https://new.example.com/event.json',
+        listPollInterval: Duration(minutes: 5),
+        livePollInterval: Duration(minutes: 5),
+      ),
+      adapter: adapter,
+      store: store,
+      catalog: _FakeCatalog([_legacyEvent()]),
+    );
+    final events = await c.read(eventsProvider.future);
+    expect(events.single.id, 'evt_new_url');
+    expect(adapter.requests.single.uri.toString(), 'https://new.example.com/event.json');
+    expect(adapter.requests.single.headers['If-None-Match'], isNull);
   });
 
   test('polls without loading flashes, and pauses while player is active', () async {
-    final adapter = _Adapter((n) => _ok([_row('evt_$n')]));
+    final adapter = _Adapter((n, __) => _ok([_row('evt_$n')]));
     final c = _container(
       config: fast,
       adapter: adapter,
@@ -166,7 +210,7 @@ void main() {
   test('Worker failure with no snapshot does not use legacy backup by default; recovers on poll', () async {
     final catalog = _FakeCatalog([_legacyEvent()]);
     var allowSuccess = false;
-    final adapter = _Adapter((_) async {
+    final adapter = _Adapter((_, __) async {
       if (!allowSuccess) {
         return ResponseBody.fromString('boom', 500);
       }
@@ -193,7 +237,7 @@ void main() {
 
   test('Worker failure falls back to legacy only when allowLegacyFallback is true', () async {
     final catalog = _FakeCatalog([_legacyEvent()]);
-    final adapter = _Adapter((_) async => ResponseBody.fromString('boom', 500));
+    final adapter = _Adapter((_, __) async => ResponseBody.fromString('boom', 500));
     final c = _container(
       config: const EventsApiConfig(
         allowLegacyFallback: true,
@@ -210,7 +254,7 @@ void main() {
   });
 
   test('kill-switch (enabled=false) uses legacy only, never calls Worker', () async {
-    final adapter = _Adapter((_) => _ok([_row('evt_x')]));
+    final adapter = _Adapter((_, __) => _ok([_row('evt_x')]));
     final catalog = _FakeCatalog([_legacyEvent()]);
     final c = _container(
       config: const EventsApiConfig(enabled: false),
@@ -224,7 +268,7 @@ void main() {
   });
 
   test('refresh() hits Worker; refreshIfStale() respects minInterval', () async {
-    final adapter = _Adapter((n) => _ok([_row('evt_$n')]));
+    final adapter = _Adapter((n, __) => _ok([_row('evt_$n')]));
     final c = _container(
       config: const EventsApiConfig(
         listPollInterval: Duration(minutes: 5),

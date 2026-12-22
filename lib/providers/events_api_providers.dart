@@ -77,13 +77,22 @@ class EventsNotifier extends AsyncNotifier<List<SportEvent>> {
     final repo = ref.watch(workerEventsRepositoryProvider);
     _attachLifecycle(cfg, repo);
 
-    // Cold start: paint the last good list immediately, then revalidate.
-    final staleSnapshot = repo.readSnapshot();
+    // Cold start: only reuse the snapshot (and its persisted ETag) when it
+    // belongs to the active feed URL. If Supabase/Admin changed the feed URL,
+    // immediately fetch fresh from the new endpoint with no stale ETag.
+    final rawSnapshot = repo.readSnapshot();
+    final matchesFeed =
+        rawSnapshot != null && rawSnapshot.matchesFeedUrl(repo.activeFeedKey);
+    final staleSnapshot = matchesFeed ? rawSnapshot : null;
     final snapshot = _builtOnce ? null : staleSnapshot;
     _builtOnce = true;
+
     if (snapshot != null && snapshot.age < _maxSnapshotAge) {
+      // Seed the persisted HTTP ETag so the first background check gets 304
+      // when event.json has not changed since the last app session.
+      repo.primeEtagFromSnapshot(snapshot);
       debugPrint(
-        'EventsNotifier: serving ${snapshot.events.length} cached Worker events; revalidating...',
+        'EventsNotifier: serving ${snapshot.events.length} cached events (${repo.activeFeedKey}); revalidating with ETag...',
       );
       _timer = Timer(const Duration(milliseconds: 50), () async {
         await _refresh(repo);
@@ -96,18 +105,18 @@ class EventsNotifier extends AsyncNotifier<List<SportEvent>> {
     try {
       final fresh = await repo.fetchFresh();
       debugPrint(
-        'EventsNotifier: loaded ${fresh.length} events from Worker API (${cfg.baseUrl})',
+        'EventsNotifier: loaded ${fresh.length} events from (${repo.activeFeedKey})',
       );
       _markSuccess();
       _schedule(cfg, repo);
       return fresh;
     } catch (e) {
-      debugPrint('EventsNotifier: Worker API failed ($e)');
+      debugPrint('EventsNotifier: events feed failed ($e)');
       _failures++;
       _schedule(cfg, repo);
       if (staleSnapshot != null) {
         debugPrint(
-          'EventsNotifier: serving ${staleSnapshot.events.length} stale Worker snapshot events',
+          'EventsNotifier: serving ${staleSnapshot.events.length} stale snapshot events',
         );
         return staleSnapshot.events;
       }

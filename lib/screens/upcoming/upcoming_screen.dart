@@ -36,7 +36,6 @@ class UpcomingScreen extends ConsumerStatefulWidget {
 class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final TabController _tabController;
-  Timer? _realtimeRefreshTimer;
 
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode(debugLabel: 'EventsSearch');
@@ -60,30 +59,23 @@ class _UpcomingScreenState extends ConsumerState<UpcomingScreen>
     WidgetsBinding.instance.addObserver(this);
     _tabController = TabController(length: _tabs.length, vsync: this);
 
-    // Cache-first render followed by immediate background refresh (`Luc/o;->F` + `a0`).
+    // Cache-first render followed by immediate ETag check when opening the tab.
+    // Periodic 5-minute polling is owned centrally by `EventsNotifier`.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _handleRefresh(force: false);
-    });
-
-    // 30-second polling interval matching real-time live events updates
-    _realtimeRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) {
-        _handleRefresh(force: false);
-      }
     });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _handleRefresh(force: true);
+      _handleRefresh(force: false);
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _realtimeRefreshTimer?.cancel();
     _debounceTimer?.cancel();
     _searchController.dispose();
     _searchFocusNode.dispose();

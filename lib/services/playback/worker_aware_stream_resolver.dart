@@ -10,15 +10,16 @@ import '../events_api/events_api_client.dart';
 import '../events_api/sp_resolver.dart';
 import 'stream_resolver.dart';
 
-/// [StreamResolver] that routes Worker-sourced events (`links` starting with
-/// [kWorkerEventLinkScheme]) to the Events API and delegates everything else to
-/// the legacy [delegate] untouched.
+/// [StreamResolver] that resolves streams for feed/Worker-sourced events
+/// (events with embedded `inlineStreams` from `event.json` or `links` starting
+/// with [kWorkerEventLinkScheme]) and delegates everything else to [delegate].
 ///
-/// Stream order for the player's failover list:
+/// Embedded-first behavior (zero extra network call on tap when `event.json`
+/// includes `streams[]`):
 /// 1. non-DRM `direct`
-/// 2. `sp` resolved on-device (IP-bound URLs), server-side `resolve=1` fallback
+/// 2. `sp` resolved on-device (IP-bound URLs), Worker `resolve=1` fallback
 /// 3. ClearKey (DRM) `direct`
-/// `embed`/`unavailable`/unknown streams are skipped in v1.
+/// `embed`/`resolver`/`unavailable`/unknown streams are skipped in v1.
 class WorkerAwareStreamResolver implements StreamResolver {
   WorkerAwareStreamResolver({
     required StreamResolver delegate,
@@ -43,12 +44,20 @@ class WorkerAwareStreamResolver implements StreamResolver {
   final Map<String, ({DateTime at, List<Channel> channels})> _cache = {};
   final Map<String, Future<List<Channel>>> _inFlight = {};
 
+  bool _handlesEvent(SportEvent event) =>
+      isWorkerEventLink(event.links) || event.inlineStreams.isNotEmpty;
+
+  String _eventKey(SportEvent event) =>
+      isWorkerEventLink(event.links)
+          ? workerEventIdFromLink(event.links!)
+          : event.id;
+
   @override
   List<Channel>? getCachedEventStreams(SportEvent event) {
-    if (!isWorkerEventLink(event.links)) {
+    if (!_handlesEvent(event)) {
       return _delegate.getCachedEventStreams(event);
     }
-    final hit = _cache[workerEventIdFromLink(event.links!)];
+    final hit = _cache[_eventKey(event)];
     if (hit == null) return null;
     if (_now().difference(hit.at) > _ttl) return null;
     return hit.channels;
@@ -59,24 +68,37 @@ class WorkerAwareStreamResolver implements StreamResolver {
     SportEvent event, {
     bool forceRefresh = false,
   }) {
-    if (!isWorkerEventLink(event.links)) {
+    if (!_handlesEvent(event)) {
       return _delegate.resolveSportEvent(event, forceRefresh: forceRefresh);
     }
-    final id = workerEventIdFromLink(event.links!);
+    final id = _eventKey(event);
 
     if (!forceRefresh) {
       final cached = getCachedEventStreams(event);
       if (cached != null) return Future.value(cached);
     }
-    // Coalesce concurrent callers (tap + prefetch) into a single network pass.
-    return _inFlight[id] ??= _load(id, event.banner).whenComplete(() {
+    // Coalesce concurrent callers (tap + prefetch) into a single pass.
+    return _inFlight[id] ??= _load(event, id).whenComplete(() {
       _inFlight.remove(id);
     });
   }
 
-  Future<List<Channel>> _load(String eventId, String? logo) async {
-    debugPrint('WorkerAwareStreamResolver: fetching streams for $eventId from Worker API');
-    final raw = await _client.fetchStreams(eventId);
+  Future<List<Channel>> _load(SportEvent event, String eventId) async {
+    final List<StreamDto> raw;
+    if (event.inlineStreams.isNotEmpty) {
+      debugPrint(
+        'WorkerAwareStreamResolver: using ${event.inlineStreams.length} embedded streams for $eventId',
+      );
+      raw = [
+        for (var i = 0; i < event.inlineStreams.length; i++)
+          StreamDto.fromJson(event.inlineStreams[i], fallbackIndex: i),
+      ];
+    } else {
+      debugPrint(
+        'WorkerAwareStreamResolver: fetching streams for $eventId from Worker API',
+      );
+      raw = await _client.fetchStreams(eventId);
+    }
 
     final nonDrmDirect = <StreamDto>[];
     final sp = <StreamDto>[];
@@ -101,7 +123,7 @@ class WorkerAwareStreamResolver implements StreamResolver {
     final ordered = [...nonDrmDirect, ...resolvedSp, ...drmDirect];
     final channels = <Channel>[
       for (var i = 0; i < ordered.length; i++)
-        ordered[i].toChannel(eventId: eventId, position: i, logo: logo),
+        ordered[i].toChannel(eventId: eventId, position: i, logo: event.banner),
     ];
 
     if (channels.isNotEmpty) {

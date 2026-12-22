@@ -3,12 +3,33 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:goplay/models/channel.dart';
+import 'package:goplay/models/event.dart';
 import 'package:goplay/models/events_api_config.dart';
 import 'package:goplay/services/events_api/dto/event_dto.dart';
 import 'package:goplay/services/events_api/dto/stream_dto.dart';
 import 'package:goplay/services/events_api/events_api_client.dart';
 import 'package:goplay/services/events_api/events_api_exception.dart';
 import 'package:goplay/services/events_api/sp_resolver.dart';
+import 'package:goplay/services/playback/stream_resolver.dart';
+import 'package:goplay/services/playback/worker_aware_stream_resolver.dart';
+
+class _NoopDelegate implements StreamResolver {
+  @override
+  List<Channel>? getCachedChannelStreams(Channel channel) => null;
+  @override
+  List<Channel>? getCachedEventStreams(SportEvent event) => null;
+  @override
+  Future<List<Channel>> resolveEncryptedChannel(Channel channel) async => [];
+  @override
+  Future<Channel> resolveIptvChannel(Channel channel) async => channel;
+  @override
+  Future<List<Channel>> resolveSportEvent(
+    SportEvent event, {
+    bool forceRefresh = false,
+  }) async =>
+      [];
+}
 
 /// Serves canned bodies by path, no network.
 class _FakeAdapter implements HttpClientAdapter {
@@ -56,6 +77,25 @@ void main() {
       expect(EventsApiConfig.fromJson(null), const EventsApiConfig.defaults());
       expect(EventsApiConfig.defaults().baseUrl, 'https://events.nehal.bond');
       expect(
+        EventsApiConfig.defaults().eventsFeedUrl,
+        EventsApiConfig.defaultEventsFeedUrl,
+      );
+      expect(
+        EventsApiConfig.defaults().listPollInterval,
+        const Duration(seconds: 300),
+      );
+      expect(
+        EventsApiConfig.defaults().livePollInterval,
+        const Duration(seconds: 300),
+      );
+      expect(
+        EventsApiConfig.fromJson({
+          'events_feed_url': 'https://cdn.example.com/event.json',
+          'base_url': 'https://goplay-events-api.nehaldiu.workers.dev/',
+        }).eventsFeedUrl,
+        'https://cdn.example.com/event.json',
+      );
+      expect(
         EventsApiConfig.fromJson({
           'base_url': 'https://goplay-events-api.nehaldiu.workers.dev/',
         }).baseUrl,
@@ -91,6 +131,31 @@ void main() {
       expect(dto.toSportEvent().links, isNull);
       expect(EventDto.tryParse({'id': '', 'startTime': 'x'}), isNull);
       expect(EventDto.tryParse({'id': 'a', 'startTime': 'garbage'}), isNull);
+    });
+
+    test('parses embedded streams[] from event.json and derives streamNames', () {
+      final dto = EventDto.tryParse({
+        'id': 'evt_emb',
+        'category': 'Cricket',
+        'eventName': 'BBL',
+        'teamA': 'Sixers',
+        'teamB': 'Renegades',
+        'startTime': '2026-12-22T08:15:00.000Z',
+        'status': 'live',
+        'streams': [
+          {
+            'index': 1,
+            'name': 'HD 1',
+            'type': 'direct',
+            'url': 'https://cdn.example.com/live.m3u8',
+            'headers': {'User-Agent': 'UA'},
+          },
+        ],
+      })!;
+      final e = dto.toSportEvent();
+      expect(e.inlineStreams, hasLength(1));
+      expect(e.linkNames, ['HD 1']);
+      expect(isWorkerEventLink(e.links), isTrue);
     });
   });
 
@@ -167,12 +232,75 @@ void main() {
   });
 
   group('EventsApiClient', () {
-    EventsApiClient clientWith(_FakeAdapter a, {String? apiKey}) => EventsApiClient(
-          config: EventsApiConfig(apiKey: apiKey),
+    EventsApiClient clientWith(
+      _FakeAdapter a, {
+      String? apiKey,
+      String eventsFeedUrl = '',
+    }) =>
+        EventsApiClient(
+          config: EventsApiConfig(
+            apiKey: apiKey,
+            eventsFeedUrl: eventsFeedUrl,
+          ),
           dio: Dio()..httpClientAdapter = a,
         );
 
-    test('fetchActiveEvents parses envelope and sends tz/limit/key', () async {
+    test('fetchActiveEvents reads static event.json (text/plain), ETag/304, no API key leak', () async {
+      var call = 0;
+      final feedUrl = 'https://raw.example.com/event.json';
+      final adapter = _FakeAdapter((req) {
+        call++;
+        expect(req.uri.toString(), feedUrl);
+        expect(req.headers['X-API-Key'], isNull);
+        expect(req.queryParameters, isEmpty);
+        if (call == 1) {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'updatedAt': '2026-12-22T08:50:30.596Z',
+              'events': [
+                {
+                  'id': 'evt_gh_1',
+                  'category': 'Cricket',
+                  'eventName': 'BBL',
+                  'teamA': 'Team A',
+                  'teamB': 'Team B',
+                  'startTime': '2026-12-22T08:15:00.000Z',
+                  'status': 'live',
+                  'streams': [
+                    {
+                      'index': 1,
+                      'name': 'MAIN',
+                      'type': 'direct',
+                      'url': 'https://cdn.example.com/a.m3u8',
+                    },
+                  ],
+                },
+              ],
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/plain; charset=utf-8'],
+              'etag': ['"gh-etag-1"'],
+            },
+          );
+        }
+        expect(req.headers['If-None-Match'], '"gh-etag-1"');
+        return ResponseBody.fromString('', 304);
+      });
+      final c = clientWith(adapter, apiKey: 'secret-worker-key', eventsFeedUrl: feedUrl);
+      final p1 = await c.fetchActiveEvents(useConditionalEtag: true);
+      expect(p1.notModified, isFalse);
+      expect(p1.etag, '"gh-etag-1"');
+      expect(p1.feedUrl, feedUrl);
+      expect(p1.updatedAt, DateTime.parse('2026-12-22T08:50:30.596Z'));
+      expect(p1.events.single.inlineStreams, hasLength(1));
+
+      final p2 = await c.fetchActiveEvents(useConditionalEtag: true);
+      expect(p2.notModified, isTrue);
+      expect(p2.events, isEmpty);
+    });
+
+    test('fetchActiveEvents parses Worker envelope when eventsFeedUrl is empty', () async {
       final adapter = _FakeAdapter((_) => ResponseBody.fromString(
             _fixture('events_active.json'),
             200,
@@ -235,6 +363,104 @@ void main() {
       final p2 = await c.fetchActiveEvents(useConditionalEtag: true);
       expect(p2.notModified, isTrue);
       expect(p2.events, isEmpty);
+    });
+  });
+
+  group('WorkerAwareStreamResolver embedded streams', () {
+    test('uses embedded direct streams with zero Worker requests', () async {
+      final workerAdapter = _FakeAdapter((_) => _json({'success': true, 'data': []}));
+      final resolver = WorkerAwareStreamResolver(
+        delegate: _NoopDelegate(),
+        client: EventsApiClient(
+          config: const EventsApiConfig(),
+          dio: Dio()..httpClientAdapter = workerAdapter,
+        ),
+        spResolver: SpResolver(dio: Dio()..httpClientAdapter = workerAdapter),
+      );
+      final event = SportEvent(
+        id: 'evt_emb_1',
+        sport: 'Cricket',
+        league: 'BBL',
+        homeTeam: const Team(name: 'A'),
+        awayTeam: const Team(name: 'B'),
+        startTime: DateTime.utc(2026, 12, 22, 8, 15),
+        links: workerLinkForEvent('evt_emb_1'),
+        inlineStreams: const [
+          {
+            'index': 1,
+            'name': 'DRM STREAM',
+            'type': 'direct',
+            'url': 'https://cdn.example.com/drm.mpd',
+            'drm': {'type': 'clearkey', 'kid': 'k1', 'key': 'v1'},
+          },
+          {
+            'index': 2,
+            'name': 'DIRECT HD',
+            'type': 'direct',
+            'url': 'https://cdn.example.com/live.m3u8',
+          },
+          {
+            'index': 3,
+            'name': 'EMBED SKIP',
+            'type': 'embed',
+            'resolverUrl': 'https://embed.example.com',
+          },
+        ],
+      );
+
+      final channels = await resolver.resolveSportEvent(event);
+      expect(workerAdapter.requests, isEmpty);
+      expect(channels.map((c) => c.name).toList(), ['DIRECT HD', 'DRM STREAM']);
+      expect(channels[1].drm?.clearKeys, {'k1': 'v1'});
+    });
+
+    test('falls back to Worker resolve=1 only when on-device sp resolution fails', () async {
+      final workerAdapter = _FakeAdapter((req) {
+        expect(req.path, '/api/v1/events/evt_sp_1/streams');
+        expect(req.queryParameters, {'resolve': 1});
+        return _json({
+          'success': true,
+          'data': [
+            {
+              'index': 1,
+              'name': 'SP STREAM',
+              'type': 'sp',
+              'url': 'https://fallback.example.com/resolved.m3u8',
+            },
+          ],
+        });
+      });
+      final spAdapter = _FakeAdapter((_) => ResponseBody.fromString('fail', 500));
+      final resolver = WorkerAwareStreamResolver(
+        delegate: _NoopDelegate(),
+        client: EventsApiClient(
+          config: const EventsApiConfig(),
+          dio: Dio()..httpClientAdapter = workerAdapter,
+        ),
+        spResolver: SpResolver(dio: Dio()..httpClientAdapter = spAdapter),
+      );
+      final event = SportEvent(
+        id: 'evt_sp_1',
+        sport: 'Cricket',
+        league: 'BBL',
+        homeTeam: const Team(name: 'A'),
+        awayTeam: const Team(name: 'B'),
+        startTime: DateTime.utc(2026, 12, 22, 8, 15),
+        links: workerLinkForEvent('evt_sp_1'),
+        inlineStreams: const [
+          {
+            'index': 1,
+            'name': 'SP STREAM',
+            'type': 'sp',
+            'resolverUrl': 'https://sp-resolver.example.com/?q=1',
+          },
+        ],
+      );
+
+      final channels = await resolver.resolveSportEvent(event);
+      expect(spAdapter.requests, hasLength(1));
+      expect(workerAdapter.requests, hasLength(1));
+      expect(channels.single.streamUrl, 'https://fallback.example.com/resolved.m3u8');
     });
   });
 }

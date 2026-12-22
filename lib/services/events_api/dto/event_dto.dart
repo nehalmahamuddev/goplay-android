@@ -13,7 +13,8 @@ bool isWorkerEventLink(String? links) =>
 String workerEventIdFromLink(String links) =>
     links.substring(kWorkerEventLinkScheme.length);
 
-/// Wire model of one entry in `GET /api/v1/events*` → `data[]`.
+/// Wire model of one entry in `event.json` (`events[]`) or
+/// `GET /api/v1/events*` (`data[]`).
 class EventDto {
   const EventDto({
     required this.id,
@@ -33,6 +34,7 @@ class EventDto {
     this.strokeColor,
     this.streamNames = const [],
     this.hasStreams = false,
+    this.inlineStreams = const [],
   });
 
   final String id;
@@ -52,6 +54,7 @@ class EventDto {
   final String? strokeColor;
   final List<String> streamNames;
   final bool hasStreams;
+  final List<Map<String, dynamic>> inlineStreams;
 
   /// Returns `null` for rows that can't be rendered (no id / unparsable start).
   static EventDto? tryParse(Map<String, dynamic> json) {
@@ -60,7 +63,22 @@ class EventDto {
     if (id.isEmpty || start == null) return null;
 
     final endIso = json['endTime'] ?? json['estimatedEndTime'];
+    final rawStreams = json['streams'];
+    final inlineStreams = rawStreams is List
+        ? rawStreams
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList(growable: false)
+        : const <Map<String, dynamic>>[];
     final names = json['streamNames'];
+    final parsedNames = names is List && names.isNotEmpty
+        ? names.map((e) => '$e').toList(growable: false)
+        : inlineStreams
+            .map((m) => _str(m['name']))
+            .whereType<String>()
+            .toList(growable: false);
+    final hasStreams =
+        (json['hasStreams'] as bool? ?? false) || inlineStreams.isNotEmpty;
     return EventDto(
       id: id,
       category: _str(json['category']) ?? 'Sports',
@@ -77,10 +95,9 @@ class EventDto {
       isHot: json['isHot'] as bool? ?? false,
       priority: (json['priority'] as num?)?.toInt() ?? 0,
       strokeColor: _str(json['strokeColor']),
-      streamNames: names is List
-          ? names.map((e) => '$e').toList(growable: false)
-          : const [],
-      hasStreams: json['hasStreams'] as bool? ?? false,
+      streamNames: parsedNames,
+      hasStreams: hasStreams,
+      inlineStreams: inlineStreams,
     );
   }
 
@@ -93,11 +110,12 @@ class EventDto {
       awayTeam: Team(name: teamB, flag: teamBFlag),
       startTime: startTime,
       endTime: endTime,
-      // Worker normalizes to live|upcoming|ended; SportEvent re-derives
+      // Feed/Worker normalizes to live|upcoming|ended; SportEvent re-derives
       // live/ended from the clock between polls.
       status: status,
       linkNames: streamNames,
       links: hasStreams ? workerLinkForEvent(id) : null,
+      inlineStreams: inlineStreams,
       banner: eventLogo,
       categoryLogo: categoryLogo,
       strokeColor: strokeColor,
