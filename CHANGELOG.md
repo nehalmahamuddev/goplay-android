@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.7] - 2026-12-22
+
+• Fixed events loading issue with optimized GitHub Events API endpoint (auto-updates every 5 minutes)
+• Improved event stream switching latency and faster server connection
+• Enhanced background caching for instant event feed on app launch
+• General app performance and polling optimizations
+
+---
+
 ## [2.6.6] - 2026-12-22
 
 • Fixed the events loading and playback issues.
