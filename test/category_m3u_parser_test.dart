@@ -120,5 +120,45 @@ https://cdn.test/alpha.m3u8?token=888
       expect(channels.single.category, 'bangla');
       expect(channels.single.streamServers, hasLength(2));
     });
+
+    test('merges multi-server M3U entries sharing tvg-id or (Server N (HD)) suffix into one Channel', () {
+      const m3u = '''
+#EXTM3U
+#EXTINF:-1 tvg-id="ananda_tv" tvg-name="Ananda TV" tvg-logo="https://img.test/ananda.png" group-title="bangla",Ananda TV (Server 1 (HD))
+https://cdn1.test/ananda/index.m3u8
+#EXTINF:-1 tvg-id="ananda_tv" tvg-name="Ananda TV" tvg-logo="https://img.test/ananda.png" group-title="bangla",Ananda TV (Server 2 (HD))
+https://cdn2.test/ananda/playlist.m3u8
+#EXTINF:-1 tvg-id="ananda_tv" tvg-name="Ananda TV" tvg-logo="https://img.test/ananda.png" group-title="bangla",Ananda TV (Server 3 (FHD))
+https://cdn3.test/ananda/master.m3u8
+#EXTINF:-1,Somoy TV (Server 1 (HD))
+https://cdn1.test/somoy.m3u8
+#EXTINF:-1,Somoy TV (Server 2 (FHD))
+https://cdn2.test/somoy.m3u8
+''';
+
+      final channels = parseCategoryM3uContent(m3u, 'bangla');
+
+      expect(channels, hasLength(2));
+
+      final ananda = channels[0];
+      expect(ananda.name, 'Ananda TV');
+      expect(ananda.displayName, 'Ananda TV');
+      expect(ananda.tvgId, 'ananda_tv');
+      expect(ananda.streamServers, hasLength(3));
+      expect(ananda.streamServers.map((s) => s.streamUrl).toList(), [
+        'https://cdn1.test/ananda/index.m3u8',
+        'https://cdn2.test/ananda/playlist.m3u8',
+        'https://cdn3.test/ananda/master.m3u8',
+      ]);
+
+      final somoy = channels[1];
+      expect(somoy.name, 'Somoy TV');
+      expect(somoy.displayName, 'Somoy TV');
+      expect(somoy.streamServers, hasLength(2));
+      expect(somoy.streamServers.map((s) => s.streamUrl).toList(), [
+        'https://cdn1.test/somoy.m3u8',
+        'https://cdn2.test/somoy.m3u8',
+      ]);
+    });
   });
 }

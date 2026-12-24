@@ -14,6 +14,13 @@ library;
 /// Leading playlist ordinals: `0. `, `12) `, `3 - `.
 final RegExp _kIndexPrefix = RegExp(r'^\s*\d{1,4}\s*[.)\-:]\s+');
 
+/// Trailing server markers appended by multi-server playlist generators:
+/// `(Server 1 (HD))`, `(Server 2)`, `[Server 1]`, `- Server 2`, `| Server 1 FHD`.
+final RegExp _kServerSuffix = RegExp(
+  r'(?:\s*[\(\[]\s*server\s*\d+(?:\s*[\(\[\-\s]*[^\)\]]*[\)\]]?)?\s*[\)\]]|\s*[\-\_|]\s*server\s*\d+(?:\s+(?:FHD|UHD|HD|SD|4K|8K|2K|1080P?|720P?|576P?|480P?|360P?))?)\s*$',
+  caseSensitive: false,
+);
+
 /// Trailing quality markers. [Channel.quality] already carries this and the
 /// grid card renders it as its own badge, so repeating it in the name only
 /// forces a second line.
@@ -21,6 +28,20 @@ final RegExp _kQualitySuffix = RegExp(
   r'[\s\-_|]+(?:FHD|UHD|HD|SD|4K|8K|2K|1080P?|720P?|576P?|480P?|360P?)$',
   caseSensitive: false,
 );
+
+/// Strips trailing server annotations like `(Server 1 (HD))` or `- Server 2`
+/// without altering quality tags or casing.
+String stripServerSuffix(String raw) {
+  var name = raw.trim();
+  if (name.isEmpty) return name;
+
+  String stripped = name.replaceFirst(_kServerSuffix, '').trim();
+  while (stripped != name && stripped.isNotEmpty) {
+    name = stripped;
+    stripped = name.replaceFirst(_kServerSuffix, '').trim();
+  }
+  return name.isEmpty ? raw.trim() : name;
+}
 
 final RegExp _kWhitespace = RegExp(r'\s+');
 
@@ -57,6 +78,7 @@ String normalizeChannelName(String raw) {
   if (name.isEmpty) return name;
 
   name = name.replaceFirst(_kIndexPrefix, '');
+  name = stripServerSuffix(name);
 
   // Loop: `Star Sports 1 HD FHD` carries two markers.
   String stripped = name.replaceFirst(_kQualitySuffix, '');

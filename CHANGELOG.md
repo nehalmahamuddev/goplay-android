@@ -303,3 +303,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New Categories screen with categorized live streams.
 - Sport category filter chips on the Home screen.
 - Real-time live match indicator badge and countdown timer.
+
+## v2.6.8 (2026-12-24)
+- **Channel section:** Optimized multi-server support. Every channel section now includes multiple channel servers for better reliability and failover.
+- **Events & Live Events:** Enhanced performance for live events, sports events, and matches, fixing previous issues in the live section.
+- **Playlist section:** Optimized playlist loading and rendering performance for smoother navigation.

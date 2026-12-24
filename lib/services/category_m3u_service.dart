@@ -406,8 +406,11 @@ List<Channel> parseCategoryM3uContent(String content, String categoryId) {
 
   final groups = <String, List<Channel>>{};
   for (final ch in parsed.channels) {
+    final tvgId = (ch.tvgId ?? '').trim().toLowerCase();
     final normalized = normalizeChannelName(ch.name).trim().toLowerCase();
-    final key = normalized.isNotEmpty ? normalized : ch.name.trim().toLowerCase();
+    final key = tvgId.isNotEmpty
+        ? 'tvg:$tvgId'
+        : (normalized.isNotEmpty ? normalized : ch.name.trim().toLowerCase());
     (groups[key] ??= <Channel>[]).add(ch);
   }
 
@@ -444,10 +447,11 @@ List<Channel> parseCategoryM3uContent(String content, String categoryId) {
     if (servers.isEmpty) continue;
 
     final primary = servers.first;
+    final cleanName = stripServerSuffix(first.name);
     result.add(
       Channel(
         id: channelId,
-        name: first.name,
+        name: cleanName,
         logo: bestLogo,
         category: categoryId,
         isLive: true,
