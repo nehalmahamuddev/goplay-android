@@ -136,7 +136,7 @@ String _formatDuration(Duration d) {
   return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
 }
 
-enum _DragType { none, seek, brightness, volume }
+enum _DragType { none, seek, brightness, volume, pipSwipe }
 enum _SettingsSubpage { main, quality, speed, aspectRatio, servers }
 
 class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
@@ -190,6 +190,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
   _DragType _dragType = _DragType.none;
   Offset _dragStartPosition = Offset.zero;
   Duration _dragStartSeekPosition = Duration.zero;
+  double _dragTotalDy = 0.0;
 
   bool _isScrubbing = false;
   final ValueNotifier<Duration?> _scrubPositionNotifier = ValueNotifier<Duration?>(null);
@@ -315,6 +316,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     if (widget.isLocked) return;
     _dragStartPosition = details.localPosition;
     _dragStartSeekPosition = _progress.position;
+    _dragTotalDy = 0.0;
     _dragType = _DragType.none;
     _osdHideTimer?.cancel();
     _brightnessIpc.reset();
@@ -344,8 +346,8 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         _scrubPositionNotifier.value = _progress.position;
         _seekDeltaNotifier.value = Duration.zero;
       } else if (dy.abs() > dx.abs()) {
-        // Vertical swipe -> Brightness (left half) or Volume (right half)
-        // Respect settings toggle & fullscreen mode
+        // Vertical swipe -> Brightness (left half) or Volume (right half) in fullscreen,
+        // or swipe-down -> PiP in portrait mode.
         if (widget.isFullscreen && _swipeGesturesEnabled) {
           if (_dragStartPosition.dx < screen.width / 2) {
             _dragType = _DragType.brightness;
@@ -354,8 +356,14 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
             _dragType = _DragType.volume;
             _volumeOsdNotifier.value = _volume;
           }
+        } else if (!widget.isFullscreen && dy > 0 && dy.abs() > dx.abs() * 1.2) {
+          _dragType = _DragType.pipSwipe;
         }
       }
+    }
+
+    if (_dragType == _DragType.pipSwipe) {
+      _dragTotalDy = dy;
     }
 
     // Process active drag
@@ -435,6 +443,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         _engine.nativePort.setVolume(flush);
       }
       _startOsdHideTimer();
+    } else if (_dragType == _DragType.pipSwipe) {
+      final velocityY = details.velocity.pixelsPerSecond.dy;
+      if (_dragTotalDy >= 60.0 || velocityY > 450.0) {
+        _enterPiP();
+      }
+      _dragTotalDy = 0.0;
     }
     _dragType = _DragType.none;
   }
@@ -486,6 +500,19 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         Colors.transparent,
       ],
       stops: const [0.0, 0.45, 0.80, 1.0],
+    ),
+  );
+
+  static final _kBottomBarGradientPortrait = BoxDecoration(
+    gradient: LinearGradient(
+      begin: Alignment.bottomCenter,
+      end: Alignment.topCenter,
+      colors: [
+        Colors.black.withValues(alpha: 0.60),
+        Colors.black.withValues(alpha: 0.25),
+        Colors.transparent,
+      ],
+      stops: const [0.0, 0.55, 1.0],
     ),
   );
 
@@ -2013,6 +2040,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         color: Colors.black,
         child: SizedBox.expand(
           child: Stack(
+            clipBehavior: widget.isFullscreen ? Clip.hardEdge : Clip.none,
             children: [
               // Native ExoPlayer view — stays permanently mounted even under
               // transient errors so retries and offline->online recovery reuse
@@ -2203,6 +2231,50 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                   ),
                 ),
               ),
+
+              // ── Portrait Edge-to-Edge Seekbar (always visible along bottom boundary) ──
+              if (!widget.isFullscreen && !_hasError)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: showControlsTree ? -8.75 : 0,
+                  child: RepaintBoundary(
+                    child: ValueListenableBuilder<PlayerProgress>(
+                      valueListenable: _progressNotifier,
+                      builder: (context, progress, _) {
+                        if (progress.isLiveNoDvr || progress.duration <= Duration.zero) {
+                          return const SizedBox.shrink();
+                        }
+                        if (!showControlsTree) {
+                          return IgnorePointer(
+                            child: PlayerProgressBar(
+                              position: progress.position,
+                              duration: progress.duration,
+                              bufferedPosition: progress.bufferedPosition,
+                              onSeek: _seekTo,
+                              isFullscreen: false,
+                              edgeToEdge: true,
+                              showThumb: false,
+                            ),
+                          );
+                        }
+                        return PlayerProgressBar(
+                          position: progress.position,
+                          duration: progress.duration,
+                          bufferedPosition: progress.bufferedPosition,
+                          onSeek: _seekTo,
+                          onScrubbingChanged: (scrubbing) {
+                            _isScrubbing = scrubbing;
+                            if (scrubbing) widget.onInteract?.call();
+                          },
+                          isFullscreen: false,
+                          edgeToEdge: true,
+                          showThumb: true,
+                        );
+                      },
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
@@ -2214,6 +2286,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   Widget _buildUnlockedControls() {
     return Stack(
+      clipBehavior: widget.isFullscreen ? Clip.hardEdge : Clip.none,
       children: [
         // Dark gradient overlay — pre-cached decorations
         Positioned.fill(
@@ -2233,6 +2306,15 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
             ),
           ),
         ),
+
+        // Portrait YouTube-style Top Controls Bar (Down arrow -> PiP, Volume, Cast, CC, Settings)
+        if (!widget.isFullscreen)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: _buildPortraitTopControls(),
+          ),
 
         // Central Playback Controls — isolated from seek-bar repaints
         Center(
@@ -2275,10 +2357,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
           bottom: 0,
           child: RepaintBoundary(
             child: Container(
-              decoration: _kBottomBarGradient,
+              decoration: widget.isFullscreen
+                  ? _kBottomBarGradient
+                  : _kBottomBarGradientPortrait,
               padding: EdgeInsets.only(
-                top: widget.isFullscreen ? 22.0 : 8.0,
-                bottom: widget.isFullscreen ? 10.0 : 8.0,
+                top: widget.isFullscreen ? 22.0 : 4.0,
+                bottom: widget.isFullscreen ? 10.0 : 4.0,
               ),
               child: LayoutBuilder(
                 builder: (context, constraints) {
@@ -2294,39 +2378,40 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Seek Bar / Timeline — leaf ValueListenableBuilder (zero root setState)
-                      Padding(
-                        padding: EdgeInsets.only(left: leftPadding, right: rightPadding),
-                        child: RepaintBoundary(
-                          child: ValueListenableBuilder<PlayerProgress>(
-                            valueListenable: _progressNotifier,
-                            builder: (context, progress, _) {
-                              return _FocusableSeekBar(
-                                position: progress.position,
-                                duration: progress.duration,
-                                bufferedPosition: progress.bufferedPosition,
-                                onSeek: _seekTo,
-                                onScrubbingChanged: (scrubbing) {
-                                  _isScrubbing = scrubbing;
-                                },
-                                isFullscreen: widget.isFullscreen,
-                                onSeekRelative: _seekRelative,
-                                onInteract: widget.onInteract,
-                                focusNode: _seekBarFocusNode,
-                                onFocusDown: () => _bottomControlsFocusNode.requestFocus(),
-                                onFocusUp: () {
-                                  if (widget.playPauseFocusNode != null) {
-                                    widget.playPauseFocusNode!.requestFocus();
-                                  } else {
-                                    final ctx = _playPauseKey.currentContext;
-                                    if (ctx != null) Focus.of(ctx).requestFocus();
-                                  }
-                                },
-                              );
-                            },
+                      // Fullscreen Seek Bar / Timeline (portrait uses edge-to-edge bottom-boundary bar)
+                      if (widget.isFullscreen)
+                        Padding(
+                          padding: EdgeInsets.only(left: leftPadding, right: rightPadding),
+                          child: RepaintBoundary(
+                            child: ValueListenableBuilder<PlayerProgress>(
+                              valueListenable: _progressNotifier,
+                              builder: (context, progress, _) {
+                                return _FocusableSeekBar(
+                                  position: progress.position,
+                                  duration: progress.duration,
+                                  bufferedPosition: progress.bufferedPosition,
+                                  onSeek: _seekTo,
+                                  onScrubbingChanged: (scrubbing) {
+                                    _isScrubbing = scrubbing;
+                                  },
+                                  isFullscreen: widget.isFullscreen,
+                                  onSeekRelative: _seekRelative,
+                                  onInteract: widget.onInteract,
+                                  focusNode: _seekBarFocusNode,
+                                  onFocusDown: () => _bottomControlsFocusNode.requestFocus(),
+                                  onFocusUp: () {
+                                    if (widget.playPauseFocusNode != null) {
+                                      widget.playPauseFocusNode!.requestFocus();
+                                    } else {
+                                      final ctx = _playPauseKey.currentContext;
+                                      if (ctx != null) Focus.of(ctx).requestFocus();
+                                    }
+                                  },
+                                );
+                              },
+                            ),
                           ),
                         ),
-                      ),
 
                       // Bottom Buttons row — tightened immediately under seek bar
                       Padding(
@@ -2581,59 +2666,128 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
     );
   }
 
+  void _showComingSoonSnackBar(String feature) {
+    widget.onInteract?.call();
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text('$feature coming soon'),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Widget _buildPortraitTopControls() {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          // Top-left: Down Arrow -> Enter PiP
+          TvFocusable(
+            isCircle: true,
+            focusColor: cs.primary,
+            onTap: _enterPiP,
+            child: const Padding(
+              padding: EdgeInsets.all(8),
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                color: Colors.white,
+                size: 28,
+              ),
+            ),
+          ),
+
+          // Top-right: Volume/Mute, Cast, CC/Subtitle, Settings
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              // Volume / Mute Button
+              TvFocusable(
+                isCircle: true,
+                focusColor: cs.primary,
+                onTap: _toggleMute,
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(
+                    _isMuted || _volume == 0
+                        ? Icons.volume_off_rounded
+                        : (_volume < 0.5
+                            ? Icons.volume_down_rounded
+                            : Icons.volume_up_rounded),
+                    color: Colors.white,
+                    size: 22,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 2),
+
+              // Cast Button (placeholder)
+              TvFocusable(
+                isCircle: true,
+                focusColor: cs.primary,
+                onTap: () => _showComingSoonSnackBar('Cast'),
+                child: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(
+                    Icons.cast_rounded,
+                    color: Colors.white,
+                    size: 22,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 2),
+
+              // CC / Subtitle Button (placeholder)
+              TvFocusable(
+                isCircle: true,
+                focusColor: cs.primary,
+                onTap: () => _showComingSoonSnackBar('Subtitles'),
+                child: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(
+                    Icons.closed_caption_outlined,
+                    color: Colors.white,
+                    size: 22,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 2),
+
+              // Playback Settings Button (Quality, Speed)
+              TvFocusable(
+                isCircle: true,
+                focusColor: cs.primary,
+                onTap: _showPlayerSettingsModal,
+                child: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(
+                    Icons.settings_rounded,
+                    color: Colors.white,
+                    size: 22,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildPortraitRightControls() {
     final cs = Theme.of(context).colorScheme;
     return Row(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        // 1. Picture-in-Picture Button
-        TvFocusable(
-          isCircle: true,
-          focusColor: cs.primary,
-          onTap: _enterPiP,
-          child: const Padding(
-            padding: EdgeInsets.all(6),
-            child: Icon(
-              Icons.picture_in_picture_alt_rounded,
-              color: Colors.white,
-              size: 24,
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
-
-        // 2. Volume Button
-        TvFocusable(
-          isCircle: true,
-          focusColor: cs.primary,
-          onTap: _toggleMute,
-          child: Padding(
-            padding: const EdgeInsets.all(6),
-            child: Icon(
-              _isMuted || _volume == 0
-                  ? Icons.volume_off_rounded
-                  : (_volume < 0.5 ? Icons.volume_down_rounded : Icons.volume_up_rounded),
-              color: Colors.white,
-              size: 24,
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
-
-        // 2.5 Playback Settings Button (Quality, Speed)
-        TvFocusable(
-          isCircle: true,
-          focusColor: cs.primary,
-          onTap: _showPlayerSettingsModal,
-          child: const Padding(
-            padding: EdgeInsets.all(6),
-            child: Icon(Icons.settings_rounded, color: Colors.white, size: 24),
-          ),
-        ),
-        const SizedBox(width: 6),
-
-        // 3. Fullscreen Toggle Button
+        // Fullscreen Toggle Button (YouTube-style bottom-right)
         if (widget.onFullscreenToggle != null)
           TvFocusable(
             isCircle: true,
@@ -3410,6 +3564,8 @@ class PlayerProgressBar extends StatefulWidget {
   final ValueChanged<Duration> onSeek;
   final ValueChanged<bool>? onScrubbingChanged;
   final bool isFullscreen;
+  final bool edgeToEdge;
+  final bool showThumb;
 
   const PlayerProgressBar({
     super.key,
@@ -3419,6 +3575,8 @@ class PlayerProgressBar extends StatefulWidget {
     required this.onSeek,
     this.onScrubbingChanged,
     required this.isFullscreen,
+    this.edgeToEdge = false,
+    this.showThumb = true,
   });
 
   @override
@@ -3525,11 +3683,21 @@ class _PlayerProgressBarState extends State<PlayerProgressBar> {
               onHorizontalDragCancel: () => _onDragCancel(),
               onTapDown: (details) => _onTapDown(context, details.localPosition.dx),
               child: SizedBox(
-                height: widget.isFullscreen ? 28.0 : 20.0,
+                height: widget.isFullscreen
+                    ? 28.0
+                    : (widget.edgeToEdge && !widget.showThumb ? 2.5 : 20.0),
                 width: double.infinity,
-                child: Center(
+                child: Align(
+                  alignment: (widget.edgeToEdge && !widget.showThumb)
+                      ? Alignment.bottomCenter
+                      : Alignment.center,
                   child: CustomPaint(
-                    size: Size(totalWidth, _isDragging ? 5.0 : 3.0),
+                    size: Size(
+                      totalWidth,
+                      _isDragging
+                          ? 5.0
+                          : (widget.edgeToEdge ? 2.5 : 3.0),
+                    ),
                     painter: _ProgressBarPainter(
                       progress: _currentProgress,
                       bufferedProgress: widget.duration.inMilliseconds > 0
@@ -3537,6 +3705,8 @@ class _PlayerProgressBarState extends State<PlayerProgressBar> {
                           : 0.0,
                       isDragging: _isDragging,
                       activeColor: cs.primary,
+                      edgeToEdge: widget.edgeToEdge,
+                      showThumb: widget.showThumb,
                     ),
                   ),
                 ),
@@ -3547,7 +3717,7 @@ class _PlayerProgressBarState extends State<PlayerProgressBar> {
             if (_isDragging)
               Positioned(
                 left: pillLeft,
-                top: -24,
+                top: widget.edgeToEdge ? -38 : -24,
                 child: IgnorePointer(
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -3589,6 +3759,8 @@ class _ProgressBarPainter extends CustomPainter {
   final double bufferedProgress;
   final bool isDragging;
   final Color activeColor;
+  final bool edgeToEdge;
+  final bool showThumb;
 
   final Paint _paintBg;
   final Paint _paintBuf;
@@ -3601,6 +3773,8 @@ class _ProgressBarPainter extends CustomPainter {
     required this.bufferedProgress,
     required this.isDragging,
     required this.activeColor,
+    this.edgeToEdge = false,
+    this.showThumb = true,
   })  : _paintBg = Paint()..color = Colors.white.withValues(alpha: 0.18),
         _paintBuf = Paint()..color = Colors.white.withValues(alpha: 0.38),
         _paintAct = Paint()..color = activeColor,
@@ -3613,7 +3787,7 @@ class _ProgressBarPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final y = size.height / 2;
     final h = size.height;
-    final r = Radius.circular(h / 2);
+    final r = edgeToEdge ? Radius.zero : Radius.circular(h / 2);
 
     // Background track
     canvas.drawRRect(
@@ -3644,16 +3818,18 @@ class _ProgressBarPainter extends CustomPainter {
     }
 
     // Thumb handle
-    final thumbX = size.width * progress;
-    if (isDragging) {
-      // Glow ring
-      canvas.drawCircle(Offset(thumbX, y), 12.0, _paintThumbGlow);
-      // Main Thumb
-      canvas.drawCircle(Offset(thumbX, y), 7.5, _paintThumb);
-      // Inner dot
-      canvas.drawCircle(Offset(thumbX, y), 2.5, Paint()..color = Colors.black);
-    } else {
-      canvas.drawCircle(Offset(thumbX, y), 5.0, _paintThumb);
+    if (showThumb || isDragging) {
+      final thumbX = size.width * progress;
+      if (isDragging) {
+        // Glow ring
+        canvas.drawCircle(Offset(thumbX, y), 12.0, _paintThumbGlow);
+        // Main Thumb
+        canvas.drawCircle(Offset(thumbX, y), 7.5, _paintThumb);
+        // Inner dot
+        canvas.drawCircle(Offset(thumbX, y), 2.5, Paint()..color = Colors.black);
+      } else {
+        canvas.drawCircle(Offset(thumbX, y), edgeToEdge ? 5.5 : 5.0, _paintThumb);
+      }
     }
   }
 
@@ -3661,7 +3837,9 @@ class _ProgressBarPainter extends CustomPainter {
   bool shouldRepaint(covariant _ProgressBarPainter old) {
     return old.progress != progress ||
         old.bufferedProgress != bufferedProgress ||
-        old.isDragging != isDragging;
+        old.isDragging != isDragging ||
+        old.edgeToEdge != edgeToEdge ||
+        old.showThumb != showThumb;
   }
 }
 

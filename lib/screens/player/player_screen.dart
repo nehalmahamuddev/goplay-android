@@ -923,14 +923,126 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     }
 
     // INVARIANT TREE ACROSS PORTRAIT, WIDESCREEN SPLIT, AND FULL VIEW:
-    // One FocusTraversalGroup + one Stack + pinned Positioned slot at index 0.
+    // One FocusTraversalGroup + one Stack with two permanent slots:
+    //   - index 0: Catalog panel (SizedBox.shrink when in Full View)
+    //   - index 1: Pinned Video Viewport (paints above catalog so the portrait
+    //              edge-to-edge seekbar thumb and touch target never clip under
+    //              scrolled channel cards or sticky server pills)
     // Toggling Full View or rotating only updates the Positioned rect — the
     // native AndroidView / ExoPlayer element never detaches or recreates.
     return FocusTraversalGroup(
       policy: ReadingOrderTraversalPolicy(),
       child: Stack(
         children: [
-          // 1. Pinned Video Viewport — ALWAYS index 0 with stable key
+          // 1. Portrait / Side Catalog Panel — index 0 (replaced with empty box in Full View)
+          isFullView
+              ? const SizedBox.shrink(
+                  key: ValueKey<String>('player_catalog_panel_empty'),
+                )
+              : Positioned(
+                  key: const ValueKey<String>('player_catalog_panel'),
+                  top: isWide ? 0 : (padding.top + responsivePlayerHeight),
+                  left: isWide ? (size.width - sidePanelWidth) : 0,
+                  right: 0,
+                  bottom: 0,
+                  child: isWide
+                      ? FocusScope(
+                          node: _channelPanelFocusScope,
+                          onFocusChange: (hasFocus) {
+                            if (!hasFocus && _channelPanelHasFocus) {
+                              _focusPlayer();
+                            }
+                          },
+                          child: Focus(
+                            canRequestFocus: false,
+                            onKeyEvent: (node, event) {
+                              if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+                                  event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                                FocusScope.of(context).previousFocus();
+                                _focusPlayer();
+                                return KeyEventResult.handled;
+                              }
+                              return KeyEventResult.ignored;
+                            },
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              decoration: _channelPanelHasFocus
+                                  ? BoxDecoration(
+                                      color: cs.surfaceContainerLow,
+                                      border: Border(
+                                        left: BorderSide(color: cs.primary, width: 1.5),
+                                      ),
+                                    )
+                                  : BoxDecoration(
+                                      color: cs.surface,
+                                      border: Border(
+                                        left: BorderSide(
+                                          color: cs.outline.withValues(alpha: 0.2),
+                                          width: 0.8,
+                                        ),
+                                      ),
+                                    ),
+                              child: SafeArea(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (effectiveServers.length > 1)
+                                      _ServerBadgesRow(
+                                        servers: effectiveServers,
+                                        activeServerIndex: safeServerIndex,
+                                        onServerSelected: (idx) =>
+                                            _handleServerSelected(idx, effectiveServers),
+                                      ),
+                                    Expanded(
+                                      child: _RelatedChannelsList(
+                                        header: _SectionLabel(text: sectionTitle),
+                                        relatedChannels: relatedChannels,
+                                        currentChannelId: channel.id,
+                                        isScrollable: true,
+                                        onChannelSelected: (id) async {
+                                          await _selectChannel(id, allChannels);
+                                          if (isTv) _focusPlayer();
+                                        },
+                                        panelHasFocus: _channelPanelHasFocus && isTv,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      : ClipRect(
+                          child: SafeArea(
+                            top: false,
+                            bottom: true,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (effectiveServers.length > 1)
+                                  _ServerBadgesRow(
+                                    servers: effectiveServers,
+                                    activeServerIndex: safeServerIndex,
+                                    onServerSelected: (idx) =>
+                                        _handleServerSelected(idx, effectiveServers),
+                                  ),
+                                Expanded(
+                                  child: _RelatedChannelsList(
+                                    header: _SectionLabel(text: sectionTitle),
+                                    relatedChannels: relatedChannels,
+                                    currentChannelId: channel.id,
+                                    isScrollable: true,
+                                    onChannelSelected: (id) =>
+                                        _selectChannel(id, allChannels),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                ),
+
+          // 2. Pinned Video Viewport — ALWAYS index 1 with stable key
           Positioned(
             key: const ValueKey<String>('player_video_positioned'),
             top: isFullView ? 0 : (isWide ? 0 : padding.top),
@@ -956,7 +1068,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               isFullscreen: isFullView,
               onTap: _onPlayerTap,
               onFullscreenToggle: widget.forceFullscreen ? null : _toggleFullscreen,
-              showBackButton: !isFullView && !isWide,
+              showBackButton: false,
               onBackPressed: _exitPlayer,
               topBarBuilder: showTopBar ? buildTopBar : null,
               onPreviousChannel: onPrev,
@@ -971,109 +1083,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   widget.isIptvSession ? _refreshFailedIptvChannel : null,
             ),
           ),
-
-          // 2. Portrait / Side Catalog Panel — completely UNMOUNTED in Full View
-          if (!isFullView)
-            Positioned(
-              key: const ValueKey<String>('player_catalog_panel'),
-              top: isWide ? 0 : (padding.top + responsivePlayerHeight),
-              left: isWide ? (size.width - sidePanelWidth) : 0,
-              right: 0,
-              bottom: 0,
-              child: isWide
-                  ? FocusScope(
-                      node: _channelPanelFocusScope,
-                      onFocusChange: (hasFocus) {
-                        if (!hasFocus && _channelPanelHasFocus) {
-                          _focusPlayer();
-                        }
-                      },
-                      child: Focus(
-                        canRequestFocus: false,
-                        onKeyEvent: (node, event) {
-                          if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
-                              event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-                            FocusScope.of(context).previousFocus();
-                            _focusPlayer();
-                            return KeyEventResult.handled;
-                          }
-                          return KeyEventResult.ignored;
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          decoration: _channelPanelHasFocus
-                              ? BoxDecoration(
-                                  color: cs.surfaceContainerLow,
-                                  border: Border(
-                                    left: BorderSide(color: cs.primary, width: 1.5),
-                                  ),
-                                )
-                              : BoxDecoration(
-                                  color: cs.surface,
-                                  border: Border(
-                                    left: BorderSide(
-                                      color: cs.outline.withValues(alpha: 0.2),
-                                      width: 0.8,
-                                    ),
-                                  ),
-                                ),
-                          child: SafeArea(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (effectiveServers.length > 1)
-                                  _ServerBadgesRow(
-                                    servers: effectiveServers,
-                                    activeServerIndex: safeServerIndex,
-                                    onServerSelected: (idx) =>
-                                        _handleServerSelected(idx, effectiveServers),
-                                  ),
-                                _SectionLabel(text: sectionTitle),
-                                Expanded(
-                                  child: _RelatedChannelsList(
-                                    relatedChannels: relatedChannels,
-                                    currentChannelId: channel.id,
-                                    isScrollable: true,
-                                    onChannelSelected: (id) async {
-                                      await _selectChannel(id, allChannels);
-                                      if (isTv) _focusPlayer();
-                                    },
-                                    panelHasFocus: _channelPanelHasFocus && isTv,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    )
-                  : SafeArea(
-                      top: false,
-                      bottom: true,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (effectiveServers.length > 1)
-                            _ServerBadgesRow(
-                              servers: effectiveServers,
-                              activeServerIndex: safeServerIndex,
-                              onServerSelected: (idx) =>
-                                  _handleServerSelected(idx, effectiveServers),
-                            ),
-                          _SectionLabel(text: sectionTitle),
-                          Expanded(
-                            child: _RelatedChannelsList(
-                              relatedChannels: relatedChannels,
-                              currentChannelId: channel.id,
-                              isScrollable: true,
-                              onChannelSelected: (id) =>
-                                  _selectChannel(id, allChannels),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-            ),
         ],
       ),
     );
@@ -1450,72 +1459,74 @@ class _ServerBadgesRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(top: 12, bottom: 8),
-      child: SizedBox(
-        height: 32,
-        child: ListView.separated(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          scrollDirection: Axis.horizontal,
-          physics: const BouncingScrollPhysics(),
-          itemCount: servers.length,
-          separatorBuilder: (_, _) => const SizedBox(width: 8),
-          itemBuilder: (context, index) {
-            final s = servers[index];
-            final isSelected = index == activeServerIndex;
-            final name = s.name.isNotEmpty ? s.name : 'Server ${index + 1}';
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: cs.surface,
+        border: Border(
+          bottom: BorderSide(
+            color: cs.outline.withValues(alpha: 0.12),
+            width: 0.8,
+          ),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 14, bottom: 10),
+        child: SizedBox(
+          height: 32,
+          child: ListView.separated(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            itemCount: servers.length,
+            separatorBuilder: (_, _) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final s = servers[index];
+              final isSelected = index == activeServerIndex;
+              final name = s.name.isNotEmpty ? s.name : 'Server ${index + 1}';
 
-            return TvFocusable(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () {
-                HapticFeedback.lightImpact();
-                onServerSelected(index);
-              },
-              child: GestureDetector(
+              return TvFocusable(
+                borderRadius: BorderRadius.circular(999),
                 onTap: () {
                   HapticFeedback.lightImpact();
                   onServerSelected(index);
                 },
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 150),
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: isSelected
-                        ? cs.primary
-                        : cs.surfaceContainerHighest.withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
+                child: GestureDetector(
+                  onTap: () {
+                    HapticFeedback.lightImpact();
+                    onServerSelected(index);
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 150),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                    decoration: BoxDecoration(
                       color: isSelected
                           ? cs.primary
-                          : cs.outline.withValues(alpha: 0.15),
-                      width: 1,
+                          : cs.surfaceContainerHighest.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: isSelected
+                            ? cs.primary
+                            : cs.outline.withValues(alpha: 0.14),
+                        width: 1,
+                      ),
                     ),
-                    boxShadow: isSelected
-                        ? [
-                            BoxShadow(
-                              color: cs.primary.withValues(alpha: 0.35),
-                              blurRadius: 8,
-                              offset: const Offset(0, 2),
-                            ),
-                          ]
-                        : null,
-                  ),
-                  child: Center(
-                    child: Text(
-                      name,
-                      style: TextStyle(
-                        fontFamily: GoPlayType.family,
-                        color: isSelected ? cs.onPrimary : cs.onSurfaceVariant,
-                        fontSize: GoPlayType.sm,
-                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                        height: GoPlayType.leadingSnug,
+                    child: Center(
+                      child: Text(
+                        name,
+                        style: TextStyle(
+                          fontFamily: GoPlayType.family,
+                          color: isSelected ? cs.onPrimary : cs.onSurfaceVariant,
+                          fontSize: GoPlayType.sm,
+                          fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                          height: GoPlayType.leadingSnug,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
@@ -1611,6 +1622,7 @@ class _ChannelAvatar extends StatelessWidget {
 }
 
 class _RelatedChannelsList extends StatefulWidget {
+  final Widget? header;
   final List<Channel> relatedChannels;
   final String currentChannelId;
   final bool isScrollable;
@@ -1619,6 +1631,7 @@ class _RelatedChannelsList extends StatefulWidget {
   final bool panelHasFocus;
 
   const _RelatedChannelsList({
+    this.header,
     required this.relatedChannels,
     required this.currentChannelId,
     required this.isScrollable,
@@ -1661,18 +1674,23 @@ class _RelatedChannelsListState extends State<_RelatedChannelsList> {
     final autoFocusIdx = widget.panelHasFocus ? targetIdx : -1;
 
     if (widget.isScrollable) {
+      final hasHeader = widget.header != null;
       return ListView.builder(
         padding: const EdgeInsets.only(bottom: 20),
-        itemCount: related.length,
+        itemCount: related.length + (hasHeader ? 1 : 0),
         physics: const BouncingScrollPhysics(),
         itemBuilder: (context, index) {
-          final ch = related[index];
+          if (hasHeader && index == 0) {
+            return widget.header!;
+          }
+          final itemIndex = hasHeader ? index - 1 : index;
+          final ch = related[itemIndex];
           final isCurrent = ch.id == widget.currentChannelId;
           return _ChannelTile(
             key: ValueKey(ch.id),
             channel: ch,
             isCurrent: isCurrent,
-            autoFocus: index == autoFocusIdx,
+            autoFocus: itemIndex == autoFocusIdx,
             onFocused: () {
               _lastFocusedChannelId = ch.id;
             },
@@ -1684,7 +1702,9 @@ class _RelatedChannelsListState extends State<_RelatedChannelsList> {
 
     return Column(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (widget.header != null) widget.header!,
         for (final ch in related)
           _ChannelTile(
             channel: ch,
