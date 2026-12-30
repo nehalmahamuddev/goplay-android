@@ -2040,7 +2040,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
         color: Colors.black,
         child: SizedBox.expand(
           child: Stack(
-            clipBehavior: widget.isFullscreen ? Clip.hardEdge : Clip.none,
             children: [
               // Native ExoPlayer view — stays permanently mounted even under
               // transient errors so retries and offline->online recovery reuse
@@ -2232,12 +2231,12 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                 ),
               ),
 
-              // ── Portrait Edge-to-Edge Seekbar (always visible along bottom boundary) ──
+              // ── Portrait Edge-to-Edge Seekbar (kept strictly inside viewport bounds) ──
               if (!widget.isFullscreen && !_hasError)
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: showControlsTree ? -8.75 : 0,
+                  bottom: 0,
                   child: RepaintBoundary(
                     child: ValueListenableBuilder<PlayerProgress>(
                       valueListenable: _progressNotifier,
@@ -2286,7 +2285,6 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
 
   Widget _buildUnlockedControls() {
     return Stack(
-      clipBehavior: widget.isFullscreen ? Clip.hardEdge : Clip.none,
       children: [
         // Dark gradient overlay — pre-cached decorations
         Positioned.fill(
@@ -2362,7 +2360,7 @@ class _ChannelVideoPlayerNativeState extends State<ChannelVideoPlayerNative> {
                   : _kBottomBarGradientPortrait,
               padding: EdgeInsets.only(
                 top: widget.isFullscreen ? 22.0 : 4.0,
-                bottom: widget.isFullscreen ? 10.0 : 4.0,
+                bottom: widget.isFullscreen ? 10.0 : 16.0,
               ),
               child: LayoutBuilder(
                 builder: (context, constraints) {
