@@ -351,49 +351,8 @@ export async function handleCachedCategoryM3u(
     return new Response(edgeHit.body, { status: edgeHit.status, headers: outHeaders });
   }
 
-  // Layer 2: Lookup category's m3u_url from Supabase (cached via categories epoch)
-  const apiKey = env.SUPABASE_ANON_KEY || request.headers.get("apikey") || "";
-  if (!apiKey) {
-    return Response.json({ error: "Missing Supabase API key" }, { status: 500 });
-  }
-
-  const catLookupUrl = new URL("/rest/v1/categories", env.SUPABASE_URL);
-  catLookupUrl.searchParams.set("select", "id,m3u_url,active");
-  catLookupUrl.searchParams.set("id", `eq.${categoryId}`);
-
-  const catResp = await fetch(catLookupUrl.toString(), {
-    headers: {
-      apikey: apiKey,
-      Authorization: `Bearer ${apiKey}`,
-    },
-  });
-
-  if (!catResp.ok) {
-    return Response.json({ error: "Failed to resolve category M3U URL" }, { status: 502 });
-  }
-
-  const rows = (await catResp.json()) as Array<{ id: string; m3u_url: string | null; active: boolean | null }>;
-  const category = rows[0];
-  const m3uUrl = category?.m3u_url?.trim();
-
-  if (!category || !m3uUrl || (!m3uUrl.startsWith("http://") && !m3uUrl.startsWith("https://"))) {
-    return Response.json({ error: "Category M3U URL not found" }, { status: 404 });
-  }
-
-  // Fetch upstream M3U playlist
-  const m3uResp = await fetch(m3uUrl, {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
-    },
-  });
-
-  if (!m3uResp.ok) {
-    return Response.json(
-      { error: "Upstream M3U fetch failed", upstream_status: m3uResp.status },
-      { status: 502 }
-    );
-  }
+  const m3uResp = await fetchCategoryPlaylist(request, env, categoryId, false);
+  if (!m3uResp.ok) return m3uResp;
 
   const playlistBody = await m3uResp.text();
   const { ttlSeconds, swrSeconds, isTokenized } = resolveCategoryM3uCachePolicy(playlistBody, env);
@@ -457,4 +416,91 @@ export function buildSupabaseForwardHeaders(request: Request, env: WorkerEnv): H
   }
 
   return headers;
+}
+
+async function fetchCategoryPlaylist(
+  request: Request, env: WorkerEnv, categoryId: string, uncached: boolean,
+): Promise<Response> {
+  // Resolve the saved category URL from Supabase.
+  const apiKey = env.SUPABASE_ANON_KEY || request.headers.get("apikey") || "";
+  if (!apiKey) {
+    return Response.json({ error: "Missing Supabase API key" }, { status: 500 });
+  }
+
+  const catLookupUrl = new URL("/rest/v1/categories", env.SUPABASE_URL);
+  catLookupUrl.searchParams.set("select", "id,m3u_url,active");
+  catLookupUrl.searchParams.set("id", `eq.${categoryId}`);
+
+  const catResp = await fetch(catLookupUrl.toString(), {
+    ...(uncached ? { cache: "no-store" as const } : {}),
+    headers: {
+      apikey: apiKey,
+      Authorization: `Bearer ${apiKey}`,
+    },
+  });
+
+  if (!catResp.ok) {
+    return Response.json({ error: "Failed to resolve category M3U URL" }, { status: 502 });
+  }
+
+  const rows = (await catResp.json()) as Array<{ id: string; m3u_url: string | null; active: boolean | null }>;
+  const category = rows[0];
+  const m3uUrl = category?.m3u_url?.trim();
+
+  if (!category || !m3uUrl || (!m3uUrl.startsWith("http://") && !m3uUrl.startsWith("https://"))) {
+    return Response.json({ error: "Category M3U URL not found" }, { status: 404 });
+  }
+
+  // Fetch upstream M3U playlist
+  const playlistHeaders = new Headers({
+    "User-Agent":
+        "Mozilla/5.0 (Linux; Android 10; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
+  });
+  if (uncached) {
+    for (const name of ["If-None-Match", "If-Modified-Since"]) {
+      const value = request.headers.get(name);
+      if (value) playlistHeaders.set(name, value);
+    }
+  }
+  const m3uResp = await fetch(m3uUrl, {
+    headers: playlistHeaders,
+    ...(uncached ? { cache: "no-store" as const } : {}),
+  });
+
+  if (!m3uResp.ok && !(uncached && m3uResp.status === 304)) {
+    return Response.json(
+      { error: "Upstream M3U fetch failed", upstream_status: m3uResp.status },
+      { status: 502 }
+    );
+  }
+
+  return m3uResp;
+}
+
+export async function handleUncachedCategoryM3u(
+  request: Request, env: WorkerEnv, categoryId: string,
+): Promise<Response> {
+  const upstream = await fetchCategoryPlaylist(request, env, categoryId, true);
+  const isNotModified = upstream.status === 304;
+  const headers = new Headers({
+    "Cache-Control": "no-store",
+    "X-GoPlay-Cache": "PASS-THROUGH",
+  });
+  if (!isNotModified) {
+    headers.set(
+      "Content-Type",
+      upstream.ok
+        ? "application/vnd.apple.mpegurl; charset=utf-8"
+        : (upstream.headers.get("Content-Type") || "application/json; charset=utf-8"),
+    );
+  }
+  for (const name of ["ETag", "Last-Modified"]) {
+    const value = upstream.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  applyCorsHeaders(headers, request);
+  return new Response(isNotModified ? null : upstream.body, {
+    status: upstream.status,
+    headers,
+  });
 }

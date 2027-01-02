@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'package:goplay/providers/events_api_providers.dart';
+import 'package:goplay/models/event.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +15,13 @@ import 'package:goplay/services/category_m3u_service.dart';
 import 'package:goplay/services/channel_stream_launcher.dart';
 import 'package:goplay/services/supabase_service.dart';
 import 'package:goplay/widgets/category_m3u_auto_sync_observer.dart';
+
+class _NoEvents extends EventsNotifier {
+  @override
+  Future<List<SportEvent>> build() async => const [];
+  @override
+  Future<void> refreshIfStale({Duration minInterval = const Duration(seconds: 15)}) async {}
+}
 
 enum _PlaylistMode { initial, notModified, sameBody, rotatedDrm, updated }
 
@@ -230,6 +240,7 @@ https://cdn.test/ss1_b.m3u8
 
       final container = ProviderContainer(
         overrides: [
+          channelsProvider.overrideWith((ref) => Completer<List<Channel>>().future),
           cacheServiceProvider.overrideWithValue(cache),
           categoryM3uSyncServiceProvider.overrideWithValue(syncService),
           supabaseServiceProvider.overrideWithValue(_StubSupabaseService()),
@@ -493,6 +504,25 @@ https://cdn.test/ss1_b.m3u8
       expect(supabase.getSyncVersionsCalls, 0);
     });
 
+    test('late playlist cannot overwrite a changed URL', () async {
+      final cache = CacheService();
+      const old = Category(id: 'race', name: 'Race', m3uUrl: 'https://test/old');
+      final next = old.copyWith(m3uUrl: 'https://test/new');
+      await cache.saveLocalCategories([old]);
+      final pending = Completer<CategoryM3uHttpResponse>();
+      final sync = CategoryM3uSyncService(cache: cache, fetcher: (url, {ifNoneMatch, ifModifiedSince}) async {
+        if (url == old.m3uUrl) return pending.future;
+        return const CategoryM3uHttpResponse(statusCode: 200, body: '#EXTM3U\n#EXTINF:-1,New\nhttps://test/new.m3u8\n');
+      });
+      final lateResult = sync.syncCategory(old);
+      await cache.saveLocalCategories([next]);
+      await sync.reconcileCategories([next]);
+      pending.complete(const CategoryM3uHttpResponse(statusCode: 200, body: '#EXTM3U\n#EXTINF:-1,Old\nhttps://test/old.m3u8\n'));
+      expect(await lateResult, isFalse);
+      expect(cache.getCategoryM3uChannels(old.id).single.name, 'New');
+      expect(cache.getCategoryM3uMeta(old.id)?.m3uUrl, next.m3uUrl);
+    });
+
     test('coalesces concurrent syncCategory calls regardless of force flag', () async {
       final cache = CacheService();
       const cat = Category(
@@ -610,6 +640,7 @@ https://cdn.test/ss1_b.m3u8
           cacheServiceProvider.overrideWithValue(cache),
           supabaseServiceProvider.overrideWithValue(supabase),
           categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          eventsProvider.overrideWith(_NoEvents.new),
           remoteCatalogAdapterProvider.overrideWithValue(
             SupabaseRemoteCatalogAdapter(supabase: supabase),
           ),
@@ -646,6 +677,157 @@ https://cdn.test/ss1_b.m3u8
       expect(m3uFetches, 1); // Throttled within 15s minInterval after just-finished poll
       expect(supabase.getSyncVersionsCalls, 1);
       expect(supabase.getCategoriesCalls, 0);
+    });
+
+    test('metadata-only category change updates categories without refetching M3U or bumping channels revision', () async {
+      final cache = CacheService();
+      const oldSports = Category(
+        id: 'sports',
+        name: 'Sports',
+        iconUrl: 'https://cdn.test/v1.png',
+        m3uUrl: 'https://m3u.test/sports.m3u',
+        active: true,
+      );
+      await cache.saveLocalCategories([oldSports]);
+      await cache.saveLocalChannelsVersion(5);
+      await cache.saveCategoryM3uChannels('sports', [
+        Channel(
+          id: 'm3u_sports_1',
+          name: 'Star Sports 1',
+          category: 'sports',
+          streamUrl: 'https://cdn.test/ss1.m3u8',
+        ),
+      ]);
+      await cache.saveCategoryM3uMeta(
+        'sports',
+        const CategoryM3uMeta(m3uUrl: 'https://m3u.test/sports.m3u'),
+      );
+
+      final updatedSports = oldSports.copyWith(
+        name: 'Live Sports',
+        iconUrl: 'https://cdn.test/v2.png',
+      );
+      final supabase = _StubSupabaseService(
+        channelsVersion: 6,
+        categories: [updatedSports],
+        channels: const [],
+      );
+
+      var m3uFetches = 0;
+      final m3uSync = CategoryM3uSyncService(
+        cache: cache,
+        fetcher: (url, {ifNoneMatch, ifModifiedSince}) async {
+          m3uFetches++;
+          return const CategoryM3uHttpResponse(statusCode: 304);
+        },
+      );
+
+      final container = ProviderContainer(
+        overrides: [
+          cacheServiceProvider.overrideWithValue(cache),
+          supabaseServiceProvider.overrideWithValue(supabase),
+          categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          remoteCatalogAdapterProvider.overrideWithValue(
+            SupabaseRemoteCatalogAdapter(supabase: supabase),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final revBefore = container.read(catalogRevisionsProvider);
+      final changed = await container
+          .read(syncServiceProvider)
+          .checkForCategoryChangesIfDue(cooldown: Duration.zero);
+      final revAfter = container.read(catalogRevisionsProvider);
+
+      expect(changed, isTrue);
+      expect(m3uFetches, 0);
+      expect(revAfter.categories, revBefore.categories + 1);
+      expect(revAfter.channels, revBefore.channels);
+      expect(cache.getLocalCategories().single.name, 'Live Sports');
+      expect(cache.getLocalCategories().single.iconUrl, 'https://cdn.test/v2.png');
+    });
+
+    test('falls back to edge proxy /api/m3u/:categoryId when direct M3U origin fails', () async {
+      final cache = CacheService();
+      const sports = Category(
+        id: 'sports',
+        name: 'Sports',
+        m3uUrl: 'https://origin.blocked/sports.m3u',
+        active: true,
+      );
+      await cache.saveLocalCategories([sports]);
+
+      final requestedUrls = <String>[];
+      final m3uSync = CategoryM3uSyncService(
+        cache: cache,
+        edgeProxyBaseUrl: 'https://proxy.goplay.test/',
+        fetcher: (url, {ifNoneMatch, ifModifiedSince}) async {
+          requestedUrls.add(url);
+          if (url == sports.m3uUrl) {
+            throw Exception('Origin blocked');
+          }
+          return const CategoryM3uHttpResponse(
+            statusCode: 200,
+            etag: '"proxy-v1"',
+            body: '#EXTM3U\n#EXTINF:-1,Proxy Sports\nhttps://cdn.test/p.m3u8\n',
+          );
+        },
+      );
+
+      final changed = await m3uSync.syncCategory(sports);
+      expect(changed, isTrue);
+      expect(requestedUrls, [
+        'https://origin.blocked/sports.m3u',
+        'https://proxy.goplay.test/api/m3u/sports',
+      ]);
+      expect(cache.getCategoryM3uChannels('sports').single.name, 'Proxy Sports');
+    });
+
+    test('warm Direct M3U category opens immediately from local cache without waiting on network or channelsProvider', () async {
+      final cache = CacheService();
+      const sports = Category(
+        id: 'sports',
+        name: 'Sports',
+        m3uUrl: 'https://m3u.test/sports.m3u',
+        active: true,
+      );
+      await cache.saveLocalCategories([sports]);
+      await cache.saveCategoryM3uChannels('sports', [
+        Channel(
+          id: 'm3u_sports_cached',
+          name: 'Cached Sports',
+          category: 'sports',
+          streamUrl: 'https://cdn.test/cached.m3u8',
+        ),
+      ]);
+      await cache.saveCategoryM3uMeta(
+        'sports',
+        CategoryM3uMeta(
+          m3uUrl: 'https://m3u.test/sports.m3u',
+          lastSyncedAt: DateTime.now().toUtc(),
+        ),
+      );
+
+      final neverCompletingFetch = Completer<CategoryM3uHttpResponse>();
+      final m3uSync = CategoryM3uSyncService(
+        cache: cache,
+        fetcher: (url, {ifNoneMatch, ifModifiedSince}) => neverCompletingFetch.future,
+      );
+
+      final container = ProviderContainer(
+        overrides: [
+          cacheServiceProvider.overrideWithValue(cache),
+          categoryM3uSyncServiceProvider.overrideWithValue(m3uSync),
+          channelsProvider.overrideWith((ref) => Completer<List<Channel>>().future),
+          supabaseServiceProvider.overrideWithValue(_StubSupabaseService()),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final channels = await container.read(playzCategoryChannelsProvider(sports).future);
+      expect(channels, hasLength(1));
+      expect(channels.single.name, 'Cached Sports');
     });
   });
 }

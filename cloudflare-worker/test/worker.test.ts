@@ -1,6 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {},
+}));
+
+import worker from "../src/index";
 import { shouldUseGreenPipeline, timingSafeStringEqual } from "../src/security";
-import { resolveCategoryM3uCachePolicy, resolveReadCachePolicy } from "../src/cache_layer";
+import {
+  handleUncachedCategoryM3u,
+  resolveCategoryM3uCachePolicy,
+  resolveReadCachePolicy,
+} from "../src/cache_layer";
 import type { WorkerEnv } from "../src/types";
 
 const mockEnv = {
@@ -8,6 +18,51 @@ const mockEnv = {
   CATALOG_CACHE_TTL_SECONDS: "300",
   APP_SETTINGS_EDGE_TTL_SECONDS: "60",
 } as WorkerEnv;
+
+function createWorkerTestHarness(overrides: Partial<WorkerEnv> = {}) {
+  const kvGet = vi.fn();
+  const kvPut = vi.fn();
+  const kvDelete = vi.fn();
+  const recordPresence = vi.fn().mockResolvedValue({ buffered: 1 });
+  const recordPlayback = vi.fn().mockResolvedValue({ buffered: true });
+  const cacheMatch = vi.fn();
+  const cachePut = vi.fn();
+
+  const env = {
+    SUPABASE_URL: "https://catalog.example",
+    SUPABASE_ANON_KEY: "test-anon-key",
+    ROUTING_MODE: "green",
+    CANARY_PERCENT: "100",
+    WORKER_CACHE_ENABLED: "false",
+    FLUSH_INTERVAL_MS: "180000",
+    FLUSH_MAX_BATCH: "200",
+    OFFLINE_TTL_MS: "300000",
+    M3U_CACHE_TTL_SECONDS: "86400",
+    CATALOG_CACHE_TTL_SECONDS: "300",
+    TRENDING_CACHE_TTL_SECONDS: "180",
+    APP_SETTINGS_EDGE_TTL_SECONDS: "60",
+    PURGE_SECRET: "purge-secret-123",
+    GOPLAY_KV: {
+      get: kvGet,
+      put: kvPut,
+      delete: kvDelete,
+    } as unknown as KVNamespace,
+    PRESENCE_HUB: {
+      getByName: vi.fn().mockReturnValue({
+        recordPresence,
+        recordPlayback,
+      }),
+    } as unknown as WorkerEnv["PRESENCE_HUB"],
+    ...overrides,
+  } as WorkerEnv;
+
+  const ctx = {
+    waitUntil: vi.fn(),
+    passThroughOnException: vi.fn(),
+  } as unknown as ExecutionContext;
+
+  return { env, ctx, kvGet, kvPut, kvDelete, cacheMatch, cachePut, recordPresence, recordPlayback };
+}
 
 describe("Blue-Green routing", () => {
   it("routes 100% pass-through in blue mode", () => {
@@ -95,5 +150,142 @@ https://example.com/live/somoy/index.m3u8`;
       swrSeconds: 300,
       isTokenized: false,
     });
+  });
+});
+
+describe("Uncached M3U proxy", () => {
+  it("uses fresh lookups, forwards validators and preserves 304 without cache access", async () => {
+    const upstream = vi.fn()
+      .mockResolvedValueOnce(Response.json([{ id: "sports", m3u_url: "https://media.example/sports.m3u", active: true }]))
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { ETag: '"playlist-v2"' } }));
+    vi.stubGlobal("fetch", upstream);
+    try {
+      const request = new Request("https://proxy.example/api/m3u/sports", {
+        headers: { "If-None-Match": '"playlist-v2"' },
+      });
+      const response = await handleUncachedCategoryM3u(request, {
+        ...mockEnv, SUPABASE_ANON_KEY: "test-only", SUPABASE_URL: "https://catalog.example",
+      }, "sports");
+      expect(upstream).toHaveBeenCalledTimes(2);
+      expect(upstream.mock.calls[0][1].cache).toBe("no-store");
+      expect(upstream.mock.calls[1][1].cache).toBe("no-store");
+      expect(upstream.mock.calls[1][1].headers.get("If-None-Match")).toBe('"playlist-v2"');
+      expect(response.status).toBe(304);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("Content-Type")).toBeNull();
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.get("ETag")).toBe('"playlist-v2"');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Worker uncached proxy mode (WORKER_CACHE_ENABLED=false)", () => {
+  it("bypasses Cache API and KV for categories, app_settings, trending RPC, and M3U proxy while keeping proxy & DO routing", async () => {
+    const h = createWorkerTestHarness();
+    const upstream = vi.fn(async (input: string | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/rest/v1/categories") && url.includes("id=eq.sports")) {
+        return Response.json([{ id: "sports", m3u_url: "https://cdn.example/sports.m3u", active: true }]);
+      }
+      if (url === "https://cdn.example/sports.m3u") {
+        return new Response("#EXTM3U\n#EXTINF:-1,Star\nhttps://cdn.example/s.m3u8\n", {
+          status: 200,
+          headers: { ETag: '"m3u-1"' },
+        });
+      }
+      return Response.json([{ ok: true }], { status: 200, headers: { "Cache-Control": "max-age=600" } });
+    });
+
+    vi.stubGlobal("fetch", upstream);
+    vi.stubGlobal("caches", { default: { match: h.cacheMatch, put: h.cachePut } });
+    try {
+      // 1. Categories GET
+      const catResp = await worker.fetch(
+        new Request("https://proxy.example/rest/v1/categories?select=*"),
+        h.env,
+        h.ctx,
+      );
+      expect(catResp.status).toBe(200);
+      expect(catResp.headers.get("Cache-Control")).toBe("no-store");
+      expect(catResp.headers.get("X-GoPlay-Cache")).toBe("PASS-THROUGH");
+
+      // 2. App Settings GET
+      const settingsResp = await worker.fetch(
+        new Request("https://proxy.example/rest/v1/app_settings?id=eq.1"),
+        h.env,
+        h.ctx,
+      );
+      expect(settingsResp.status).toBe(200);
+      expect(settingsResp.headers.get("Cache-Control")).toBe("no-store");
+      expect(settingsResp.headers.get("X-GoPlay-Cache")).toBe("PASS-THROUGH");
+
+      // 3. Trending RPC POST
+      const trendingResp = await worker.fetch(
+        new Request("https://proxy.example/rest/v1/rpc/get_trending_channels", {
+          method: "POST",
+          body: JSON.stringify({ limit_count: 10 }),
+        }),
+        h.env,
+        h.ctx,
+      );
+      expect(trendingResp.status).toBe(200);
+      expect(trendingResp.headers.get("Cache-Control")).toBe("no-store");
+      expect(trendingResp.headers.get("X-GoPlay-Cache")).toBe("PASS-THROUGH");
+
+      // 4. Category M3U Proxy GET (200)
+      const m3uResp = await worker.fetch(
+        new Request("https://proxy.example/api/m3u/sports"),
+        h.env,
+        h.ctx,
+      );
+      expect(m3uResp.status).toBe(200);
+      expect(m3uResp.headers.get("Content-Type")).toContain("application/vnd.apple.mpegurl");
+      expect(m3uResp.headers.get("Cache-Control")).toBe("no-store");
+      expect(m3uResp.headers.get("X-GoPlay-Cache")).toBe("PASS-THROUGH");
+      expect(m3uResp.headers.get("ETag")).toBe('"m3u-1"');
+
+      // 5. Durable Object presence batcher still works when caching is disabled
+      const presenceResp = await worker.fetch(
+        new Request("https://proxy.example/rest/v1/user_presence", {
+          method: "POST",
+          body: JSON.stringify({ device_id: "dev-1", status: "online" }),
+        }),
+        h.env,
+        h.ctx,
+      );
+      expect(presenceResp.status).toBe(201);
+      expect(presenceResp.headers.get("X-GoPlay-Cache")).toBe("DO-BUFFERED");
+      expect(h.recordPresence).toHaveBeenCalledTimes(1);
+
+      // 6. Purge endpoint is a safe no-op without KV writes
+      const purgeResp = await worker.fetch(
+        new Request("https://proxy.example/internal/purge", {
+          method: "POST",
+          headers: { "x-purge-secret": "purge-secret-123" },
+          body: JSON.stringify({ scope: "categories" }),
+        }),
+        h.env,
+        h.ctx,
+      );
+      expect(purgeResp.status).toBe(200);
+      expect(await purgeResp.json()).toEqual({ ok: true, cache_disabled: true });
+
+      // Assert ZERO KV reads/writes and ZERO Cache API reads/writes
+      expect(h.kvGet).not.toHaveBeenCalled();
+      expect(h.kvPut).not.toHaveBeenCalled();
+      expect(h.kvDelete).not.toHaveBeenCalled();
+      expect(h.cacheMatch).not.toHaveBeenCalled();
+      expect(h.cachePut).not.toHaveBeenCalled();
+
+      // Assert every upstream fetch passed cache: "no-store"
+      for (const call of upstream.mock.calls) {
+        const init = call[1] as RequestInit | undefined;
+        expect(init?.cache).toBe("no-store");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

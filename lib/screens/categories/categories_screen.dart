@@ -20,6 +20,51 @@ import 'package:go_router/go_router.dart';
 enum CategorySortOption { defaultOrder, nameAsc, countDesc }
 enum ChannelSortOption { defaultOrder, nameAsc, nameDesc }
 
+typedef CategoryIconProviderBuilder = ImageProvider Function(String url);
+
+const double _kCategoryGridSpacing = 8.0;
+const double _kCategoryGridEdgeInset = 12.0;
+
+int _calculateCategoryColumnsForWidth(BuildContext context, int configured) {
+  final width = MediaQuery.sizeOf(context).width;
+  if (width >= 1200) return math.max(4, configured);
+  if (width >= 720) return math.max(3, configured);
+  return (configured >= 1 && configured <= 4) ? configured : 2;
+}
+
+double _calculateCategoryAspectRatioForColumns(int columns) {
+  if (columns >= 4) return 2.85;
+  if (columns == 3) return 2.75;
+  return 2.65; // Mobile 2-column cards: compact 66dp height
+}
+
+SliverGridDelegateWithFixedCrossAxisCount _buildChannelGridDelegateForWidth(
+  BuildContext context,
+  double crossAxisExtent,
+) {
+  final int cols;
+  if (crossAxisExtent >= 1180) {
+    cols = 6;
+  } else if (crossAxisExtent >= 880) {
+    cols = 5;
+  } else if (crossAxisExtent >= 580) {
+    cols = 4;
+  } else {
+    cols = 3;
+  }
+
+  final tileWidth =
+      (crossAxisExtent - _kCategoryGridSpacing * (cols - 1)) / cols;
+  final tileHeight = math.max(tileWidth, ChannelCard.measureHeight(context));
+
+  return SliverGridDelegateWithFixedCrossAxisCount(
+    crossAxisCount: cols,
+    childAspectRatio: tileWidth <= 0 ? 1.0 : tileWidth / tileHeight,
+    crossAxisSpacing: _kCategoryGridSpacing,
+    mainAxisSpacing: _kCategoryGridSpacing,
+  );
+}
+
 /// Categories Screen matching the reference UI with GoPlay's dark theme & volt styling.
 ///
 /// Features:
@@ -27,11 +72,13 @@ enum ChannelSortOption { defaultOrder, nameAsc, nameDesc }
 /// - Screen 2: 4-column Channel grid per category with circular logos, 2-line titles, and star favorites.
 /// - In-page search toggle for both Categories and Channels.
 /// - Star toggle to filter favorite categories / channels.
-/// - Smooth animated transitions between list and grid.
+/// - Smooth transitions between list and grid while keeping the list mounted for instant back navigation.
 /// - Full D-Pad Android TV support via [TvFocusable].
 /// - Handles Android back navigation seamlessly via [PopScope].
 class CategoriesScreen extends ConsumerStatefulWidget {
-  const CategoriesScreen({super.key});
+  final CategoryIconProviderBuilder? iconProviderBuilder;
+
+  const CategoriesScreen({super.key, this.iconProviderBuilder});
 
   @override
   ConsumerState<CategoriesScreen> createState() => _CategoriesScreenState();
@@ -63,7 +110,6 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
   bool _filterFavoriteChannels = false;
 
   final ScrollController _categoryScrollController = ScrollController();
-  final ScrollController _channelScrollController = ScrollController();
 
   @override
   void initState() {
@@ -90,7 +136,6 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
     _channelSearchController.dispose();
     _channelSearchFocusNode.dispose();
     _categoryScrollController.dispose();
-    _channelScrollController.dispose();
     for (final fn in _categoryFocusNodes.values) {
       fn.dispose();
     }
@@ -148,72 +193,25 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
     });
   }
 
-  int _calculateCategoryColumns(BuildContext context) {
-    final configured = ref.watch(uiConfigProvider).categoriesScreen.categoryGridColumns;
-    final width = MediaQuery.sizeOf(context).width;
-    if (width >= 1200) return math.max(4, configured);
-    if (width >= 720) return math.max(3, configured);
-    return (configured >= 1 && configured <= 4) ? configured : 2;
-  }
-
-  double _calculateCategoryAspectRatio(int columns) {
-    if (columns >= 4) return 2.85;
-    if (columns == 3) return 2.75;
-    return 2.65; // Mobile 2-column cards: compact 66dp height
-  }
-
-  static const double _kGridSpacing = 8.0;
-  static const double _kGridEdgeInset = 12.0;
-
-  SliverGridDelegateWithFixedCrossAxisCount _buildChannelGridDelegate(
-    BuildContext context,
-    double crossAxisExtent,
-  ) {
-    final int cols;
-    if (crossAxisExtent >= 1180) {
-      cols = 6;
-    } else if (crossAxisExtent >= 880) {
-      cols = 5;
-    } else if (crossAxisExtent >= 580) {
-      cols = 4;
-    } else {
-      cols = 3;
-    }
-
-    final tileWidth = (crossAxisExtent - _kGridSpacing * (cols - 1)) / cols;
-    final tileHeight = math.max(tileWidth, ChannelCard.measureHeight(context));
-
-    return SliverGridDelegateWithFixedCrossAxisCount(
-      crossAxisCount: cols,
-      childAspectRatio: tileWidth <= 0 ? 1.0 : tileWidth / tileHeight,
-      crossAxisSpacing: _kGridSpacing,
-      mainAxisSpacing: _kGridSpacing,
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final themeMode = ref.watch(activeThemeModeProvider);
     final headerBg = theme.bottomNavigationBarTheme.backgroundColor ?? themeMode.bottomNavColor;
-    final categoriesAsync = ref.watch(playzCategoriesProvider);
-    final favoriteIds = ref.watch(favoriteChannelIdsProvider);
-    final channelsByCategoryAsync = ref.watch(channelsByCategoryMapProvider);
-    final channelsMap = channelsByCategoryAsync.value;
 
-    // If currently selected category is no longer active, fall back to categories list
-    if (_selectedCategory != null && categoriesAsync.hasValue) {
-      final activeList = categoriesAsync.value ?? const [];
-      final isStillActive = activeList.any((c) => c.id == _selectedCategory!.id && c.active);
-      if (!isStillActive) {
-        _selectedCategory = null;
+    // Only subscribe to categories at the shell level when a category is open,
+    // so we can fall back cleanly if it becomes inactive or adopt metadata updates.
+    if (_selectedCategory != null) {
+      final categoriesAsync = ref.watch(playzCategoriesProvider);
+      if (categoriesAsync.hasValue) {
+        final activeList = categoriesAsync.value ?? const [];
+        final id = _selectedCategory!.id;
+        _selectedCategory = activeList.where((c) => c.id == id && c.active).firstOrNull;
       }
     }
 
-
     final isDark = theme.brightness == Brightness.dark;
-
     final overlayStyle = SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
@@ -222,10 +220,12 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
       systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
     );
 
+    final selected = _selectedCategory;
+
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: overlayStyle,
       child: PopScope(
-        canPop: _selectedCategory == null &&
+        canPop: selected == null &&
             _categorySearchQuery.isEmpty &&
             !_filterFavoriteCategories &&
             _categorySort == CategorySortOption.defaultOrder,
@@ -250,420 +250,73 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
             }
           }
         },
-      child: Scaffold(
-        backgroundColor: cs.surface,
-        body: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 260),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            transitionBuilder: (child, animation) {
-              return FadeTransition(
-                opacity: animation,
-                child: SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(0.04, 0.0),
-                    end: Offset.zero,
-                  ).animate(animation),
-                  child: child,
-                ),
-              );
-            },
-            child: _selectedCategory == null
-                ? _buildCategoriesPage(context, categoriesAsync, channelsMap, favoriteIds, headerBg, overlayStyle)
-                : _buildChannelsPage(context, _selectedCategory!, favoriteIds, headerBg, overlayStyle),
-          ),
-        ),
-      ),
-    );
-  }
-
-  // ==========================================
-  //         SCREEN 1: CATEGORIES LIST
-  // ==========================================
-  Widget _buildCategoriesPage(
-    BuildContext context,
-    AsyncValue<List<Category>> categoriesAsync,
-    Map<String, List<Channel>>? channelsMap,
-    Set<String> favoriteIds,
-    Color headerBg,
-    SystemUiOverlayStyle overlayStyle,
-  ) {
-
-    final isFilterActive = _filterFavoriteCategories || _categorySort != CategorySortOption.defaultOrder;
-
-    return Column(
-      key: const ValueKey('categories_list_view'),
-      children: [
-        Container(
-          color: headerBg,
-          child: SafeArea(
-            bottom: false,
-            child: SearchPillCard(
-              controller: _categorySearchController,
-              focusNode: _categorySearchFocusNode,
-              hintText: 'Search categories...',
-              isFilterActive: isFilterActive,
-              onChanged: (val) {
-                final q = val.trim().toLowerCase();
-                if (q != _categorySearchQuery) {
-                  setState(() => _categorySearchQuery = q);
-                }
-              },
-              onClear: () => setState(() => _categorySearchQuery = ''),
-              onFilterTap: () => _showCategoryFilterSheet(context),
-            ),
-          ),
-        ),
-        Expanded(
-          child: categoriesAsync.when(
-            data: (categories) {
-              var displayList = categories.where((c) => c.active).toList();
-
-              // Text search filter
-              if (_categorySearchQuery.isNotEmpty) {
-                displayList = displayList
-                    .where((c) => c.name.toLowerCase().contains(_categorySearchQuery))
-                    .toList();
-              }
-
-              // Favorites category filter
-              if (_filterFavoriteCategories) {
-                displayList = displayList.where((c) {
-                  final channels = channelsMap?[c.id] ??
-                      channelsMap?[c.name] ??
-                      channelsMap?[c.id.toLowerCase()];
-                  return channels != null &&
-                      channels.any((ch) => favoriteIds.contains(ch.id));
-                }).toList();
-              }
-
-              // Sorting
-              switch (_categorySort) {
-                case CategorySortOption.nameAsc:
-                  displayList.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-                  break;
-                case CategorySortOption.countDesc:
-                  displayList.sort((a, b) {
-                    final countA = channelsMap?[a.id]?.length ??
-                        channelsMap?[a.name]?.length ??
-                        channelsMap?[a.id.toLowerCase()]?.length ??
-                        0;
-                    final countB = channelsMap?[b.id]?.length ??
-                        channelsMap?[b.name]?.length ??
-                        channelsMap?[b.id.toLowerCase()]?.length ??
-                        0;
-                    return countB.compareTo(countA);
-                  });
-                  break;
-                case CategorySortOption.defaultOrder:
-                  break;
-              }
-
-              if (displayList.isEmpty) {
-                final isFav = _filterFavoriteCategories;
-                final isSearch = _categorySearchQuery.isNotEmpty;
-                return _buildEmptyState(
-                  icon: isFav ? Icons.star_border_rounded : Icons.category_outlined,
-                  message: isSearch
-                      ? 'No categories match "$_categorySearchQuery"'
-                      : isFav
-                          ? 'No categories contain favorite channels'
-                          : 'No categories available',
-                  actionLabel: isSearch
-                      ? 'Clear Search'
-                      : isFav
-                          ? 'Show All Categories'
-                          : 'Refresh',
-                  onAction: () {
-                    if (isSearch) {
-                      _categorySearchController.clear();
-                    } else if (isFav) {
-                      setState(() => _filterFavoriteCategories = false);
-                    } else {
-                      ref.invalidate(playzCategoriesProvider);
-                    }
-                  },
-                );
-              }
-
-              final columns = _calculateCategoryColumns(context);
-              return RefreshIndicator(
-                color: Theme.of(context).colorScheme.primary,
-                onRefresh: () async {
-                  HapticFeedback.mediumImpact();
-                  await ref
-                      .read(catalogRepositoryProvider)
-                      .refreshM3uDirectly(force: true);
-                },
-                child: GridView.builder(
-                  key: const PageStorageKey('categories_grid_page_storage'),
-                  controller: _categoryScrollController,
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 88),
-                  cacheExtent: 500.0,
-                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columns,
-                    crossAxisSpacing: 8,
-                    mainAxisSpacing: 8,
-                    childAspectRatio: _calculateCategoryAspectRatio(columns),
-                  ),
-                  itemCount: displayList.length,
-                  itemBuilder: (context, index) {
-                    final category = displayList[index];
-                    final count = channelsMap?[category.id]?.length ??
-                        channelsMap?[category.name]?.length ??
-                        channelsMap?[category.id.toLowerCase()]?.length;
-                    return _CategoryPillCard(
-                      category: category,
-                      channelCount: count,
-                      focusNode: _getFocusNodeForCategory(category.id),
-                      onTap: () => _onCategoryTapped(category),
-                    );
-                  },
-                ),
-              );
-            },
-            loading: () => _buildCategoriesSkeleton(context),
-            error: (err, _) => _buildErrorState(
-              'Failed to load categories',
-              () => ref.invalidate(playzCategoriesProvider),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildCategoriesSkeleton(BuildContext context) {
-    final columns = _calculateCategoryColumns(context);
-
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 88),
-      physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: columns,
-        crossAxisSpacing: 8,
-        mainAxisSpacing: 8,
-        childAspectRatio: _calculateCategoryAspectRatio(columns),
-      ),
-      itemCount: columns * 6,
-      itemBuilder: (context, index) {
-        return Container(
-          decoration: BoxDecoration(
-            color: Theme.of(context).cardColor,
-
-            borderRadius: BorderRadius.circular(10),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
+        child: Scaffold(
+          backgroundColor: cs.surface,
+          body: Stack(
+            fit: StackFit.expand,
             children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: const BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Color(0xFF202226),
+              Offstage(
+                offstage: selected != null,
+                child: TickerMode(
+                  enabled: selected == null,
+                  child: RepaintBoundary(
+                    child: _CategoriesListPage(
+                      headerBg: headerBg,
+                      searchController: _categorySearchController,
+                      searchFocusNode: _categorySearchFocusNode,
+                      scrollController: _categoryScrollController,
+                      searchQuery: _categorySearchQuery,
+                      filterFavorites: _filterFavoriteCategories,
+                      sortOption: _categorySort,
+                      getFocusNode: _getFocusNodeForCategory,
+                      iconProviderBuilder: widget.iconProviderBuilder,
+                      onSearchChanged: (q) {
+                        if (q != _categorySearchQuery) {
+                          setState(() => _categorySearchQuery = q);
+                        }
+                      },
+                      onSearchCleared: () => setState(() => _categorySearchQuery = ''),
+                      onFilterTap: () => _showCategoryFilterSheet(context),
+                      onClearFavoriteFilter: () =>
+                          setState(() => _filterFavoriteCategories = false),
+                      onCategoryTapped: _onCategoryTapped,
+                    ),
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      width: 70,
-                      height: 12,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF222428),
-                        borderRadius: BorderRadius.circular(4),
+              if (selected != null)
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: cs.surface,
+                    child: RepaintBoundary(
+                      child: _CategoryChannelsPage(
+                        key: ValueKey('category_channels_${selected.id}'),
+                        category: selected,
+                        headerBg: headerBg,
+                        searchController: _channelSearchController,
+                        searchFocusNode: _channelSearchFocusNode,
+                        searchQuery: _channelSearchQuery,
+                        filterFavorites: _filterFavoriteChannels,
+                        sortOption: _channelSort,
+                        onSearchChanged: (q) {
+                          if (q != _channelSearchQuery) {
+                            setState(() => _channelSearchQuery = q);
+                          }
+                        },
+                        onSearchCleared: () => setState(() => _channelSearchQuery = ''),
+                        onFilterTap: () => _showChannelFilterSheet(context, selected),
+                        onClearFavoriteFilter: () =>
+                            setState(() => _filterFavoriteChannels = false),
+                        onBack: _goBackToCategories,
+                        onRefresh: () => _refreshCategoryChannels(selected),
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    Container(
-                      width: 45,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1D1F23),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
             ],
           ),
-        );
-      },
-    );
-  }
-
-  // ==========================================
-  //         SCREEN 2: CHANNELS GRID
-  // ==========================================
-  Widget _buildChannelsPage(
-    BuildContext context,
-    Category category,
-    Set<String> favoriteIds,
-    Color headerBg,
-    SystemUiOverlayStyle overlayStyle,
-  ) {
-    final channelsAsync = ref.watch(playzCategoryChannelsProvider(category));
-    final cs = Theme.of(context).colorScheme;
-    final isFilterActive = _filterFavoriteChannels || _channelSort != ChannelSortOption.defaultOrder;
-
-    return Column(
-      key: ValueKey('category_channels_${category.id}'),
-      children: [
-        Container(
-          color: headerBg,
-          child: SafeArea(
-            bottom: false,
-            child: SearchPillCard(
-              controller: _channelSearchController,
-              focusNode: _channelSearchFocusNode,
-              hintText: 'Search in ${category.name}...',
-              isFilterActive: isFilterActive,
-              onChanged: (val) {
-                final q = val.trim().toLowerCase();
-                if (q != _channelSearchQuery) {
-                  setState(() => _channelSearchQuery = q);
-                }
-              },
-              onClear: () => setState(() => _channelSearchQuery = ''),
-              onFilterTap: () => _showChannelFilterSheet(context, category),
-              leading: IconButton(
-                icon: Icon(Icons.arrow_back_rounded, color: cs.onSurface, size: 24),
-                tooltip: 'Back to Categories',
-                splashRadius: 20,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-                onPressed: _goBackToCategories,
-              ),
-            ),
-          ),
         ),
-        Expanded(
-          child: channelsAsync.when(
-            data: (channels) {
-              var displayList = channels.toList();
-
-              // Search query filter
-              if (_channelSearchQuery.isNotEmpty) {
-                displayList = displayList
-                    .where((c) => c.name.toLowerCase().contains(_channelSearchQuery))
-                    .toList();
-              }
-
-              // Star Favorites filter
-              if (_filterFavoriteChannels) {
-                displayList = displayList
-                    .where((c) => favoriteIds.contains(c.id))
-                    .toList();
-              }
-
-              // Sorting
-              switch (_channelSort) {
-                case ChannelSortOption.nameAsc:
-                  displayList.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-                  break;
-                case ChannelSortOption.nameDesc:
-                  displayList.sort((a, b) => b.name.toLowerCase().compareTo(a.name.toLowerCase()));
-                  break;
-                case ChannelSortOption.defaultOrder:
-                  break;
-              }
-
-              if (displayList.isEmpty) {
-                return _buildEmptyState(
-                  icon: _filterFavoriteChannels ? Icons.star_border_rounded : Icons.tv_off_rounded,
-                  message: _channelSearchQuery.isNotEmpty
-                      ? 'No channels match "$_channelSearchQuery"'
-                      : _filterFavoriteChannels
-                          ? 'No favorite channels in ${category.name}'
-                          : 'No channels available in ${category.name}',
-                  actionLabel: _channelSearchQuery.isNotEmpty
-                      ? 'Clear Search'
-                      : _filterFavoriteChannels
-                          ? 'Show All'
-                          : 'Retry',
-                  onAction: () {
-                    if (_channelSearchQuery.isNotEmpty) {
-                      _channelSearchController.clear();
-                    } else if (_filterFavoriteChannels) {
-                      setState(() => _filterFavoriteChannels = false);
-                    } else {
-                      _refreshCategoryChannels(category);
-                    }
-                  },
-                );
-              }
-
-              return LayoutBuilder(
-                builder: (context, constraints) {
-                  final availableWidth = constraints.maxWidth - (_kGridEdgeInset * 2);
-                  final gridDelegate = _buildChannelGridDelegate(context, availableWidth);
-
-                  return RefreshIndicator(
-                    color: cs.primary,
-                    onRefresh: () async {
-                      HapticFeedback.mediumImpact();
-                      if (category.hasM3uUrl) {
-                        await ref
-                            .read(catalogRepositoryProvider)
-                            .refreshM3uCategoryIfDue(category, force: true);
-                      } else {
-                        ref.invalidate(playzCategoryChannelsProvider(category));
-                      }
-                    },
-                    child: GridView.builder(
-                      key: PageStorageKey('category_channels_${category.id}'),
-                      controller: _channelScrollController,
-                      padding: const EdgeInsets.fromLTRB(_kGridEdgeInset, 8, _kGridEdgeInset, 88),
-                      cacheExtent: 500.0,
-                      physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                      gridDelegate: gridDelegate,
-                      itemCount: displayList.length,
-                      itemBuilder: (context, index) {
-                        final ch = displayList[index];
-                        return RepaintBoundary(
-                          child: ChannelCard(
-                            key: ValueKey(ch.id),
-                            channel: ch,
-                            scope: displayList,
-                          ),
-                        );
-                      },
-                    ),
-                  );
-                },
-              );
-            },
-            loading: () => _buildChannelsSkeleton(context),
-            error: (err, _) => _buildErrorState(
-              'Failed to load channels for ${category.name}',
-              () => _refreshCategoryChannels(category),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildChannelsSkeleton(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final availableWidth = constraints.maxWidth - (_kGridEdgeInset * 2);
-        final gridDelegate = _buildChannelGridDelegate(context, availableWidth);
-
-        return GridView.builder(
-          padding: const EdgeInsets.fromLTRB(_kGridEdgeInset, 8, _kGridEdgeInset, 88),
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: gridDelegate,
-          itemCount: 12,
-          itemBuilder: (context, index) => const _ChannelShimmerCard(),
-        );
-      },
+      ),
     );
   }
 
@@ -1208,16 +861,572 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
       ),
     );
   }
+}
 
-  // ==========================================
-  //             HELPER WIDGETS
-  // ==========================================
-  Widget _buildEmptyState({
-    required IconData icon,
-    required String message,
-    required String actionLabel,
-    required VoidCallback onAction,
-  }) {
+// ==========================================
+//         SCREEN 1: CATEGORIES LIST
+// ==========================================
+class _CategoriesListPage extends ConsumerStatefulWidget {
+  final Color headerBg;
+  final TextEditingController searchController;
+  final FocusNode searchFocusNode;
+  final ScrollController scrollController;
+  final String searchQuery;
+  final bool filterFavorites;
+  final CategorySortOption sortOption;
+  final FocusNode Function(String id) getFocusNode;
+  final CategoryIconProviderBuilder? iconProviderBuilder;
+  final ValueChanged<String> onSearchChanged;
+  final VoidCallback onSearchCleared;
+  final VoidCallback onFilterTap;
+  final VoidCallback onClearFavoriteFilter;
+  final ValueChanged<Category> onCategoryTapped;
+
+  const _CategoriesListPage({
+    required this.headerBg,
+    required this.searchController,
+    required this.searchFocusNode,
+    required this.scrollController,
+    required this.searchQuery,
+    required this.filterFavorites,
+    required this.sortOption,
+    required this.getFocusNode,
+    required this.iconProviderBuilder,
+    required this.onSearchChanged,
+    required this.onSearchCleared,
+    required this.onFilterTap,
+    required this.onClearFavoriteFilter,
+    required this.onCategoryTapped,
+  });
+
+  @override
+  ConsumerState<_CategoriesListPage> createState() => _CategoriesListPageState();
+}
+
+class _CategoriesListPageState extends ConsumerState<_CategoriesListPage> {
+  List<Category>? _lastCategories;
+  Map<String, List<Channel>>? _lastChannelsMap;
+  Set<String>? _lastFavoriteIds;
+  String? _lastQuery;
+  bool? _lastFilterFavorites;
+  CategorySortOption? _lastSortOption;
+  List<Category> _memoizedDisplayList = const [];
+
+  static int? _channelCountFor(Category c, Map<String, List<Channel>>? map) {
+    if (map == null) return null;
+    return map[c.id]?.length ??
+        map[c.name]?.length ??
+        map[c.id.toLowerCase()]?.length;
+  }
+
+  List<Category> _resolveDisplayList(
+    List<Category> categories,
+    Map<String, List<Channel>>? channelsMap,
+    Set<String>? favoriteIds,
+  ) {
+    final needsMap =
+        widget.filterFavorites || widget.sortOption == CategorySortOption.countDesc;
+    final effectiveMap = needsMap ? channelsMap : null;
+    final effectiveFavs = widget.filterFavorites ? favoriteIds : null;
+
+    if (identical(_lastCategories, categories) &&
+        identical(_lastChannelsMap, effectiveMap) &&
+        identical(_lastFavoriteIds, effectiveFavs) &&
+        _lastQuery == widget.searchQuery &&
+        _lastFilterFavorites == widget.filterFavorites &&
+        _lastSortOption == widget.sortOption) {
+      return _memoizedDisplayList;
+    }
+
+    var list = categories.where((c) => c.active).toList();
+    if (widget.searchQuery.isNotEmpty) {
+      list = list
+          .where((c) => c.name.toLowerCase().contains(widget.searchQuery))
+          .toList();
+    }
+    if (widget.filterFavorites && favoriteIds != null) {
+      list = list.where((c) {
+        final channels = channelsMap?[c.id] ??
+            channelsMap?[c.name] ??
+            channelsMap?[c.id.toLowerCase()];
+        return channels != null && channels.any((ch) => favoriteIds.contains(ch.id));
+      }).toList();
+    }
+
+    switch (widget.sortOption) {
+      case CategorySortOption.nameAsc:
+        final lower = {for (final c in list) c.id: c.name.toLowerCase()};
+        list.sort((a, b) => lower[a.id]!.compareTo(lower[b.id]!));
+        break;
+      case CategorySortOption.countDesc:
+        final counts = {
+          for (final c in list) c.id: _channelCountFor(c, channelsMap) ?? 0,
+        };
+        list.sort((a, b) => counts[b.id]!.compareTo(counts[a.id]!));
+        break;
+      case CategorySortOption.defaultOrder:
+        break;
+    }
+
+    _lastCategories = categories;
+    _lastChannelsMap = effectiveMap;
+    _lastFavoriteIds = effectiveFavs;
+    _lastQuery = widget.searchQuery;
+    _lastFilterFavorites = widget.filterFavorites;
+    _lastSortOption = widget.sortOption;
+    _memoizedDisplayList = list;
+    return list;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final categoriesAsync = ref.watch(playzCategoriesProvider);
+    final channelsMap =
+        ref.watch(channelsByCategoryMapProvider.select((v) => v.value));
+    final favoriteIds =
+        widget.filterFavorites ? ref.watch(favoriteChannelIdsProvider) : null;
+    final configuredColumns = ref.watch(
+      uiConfigProvider.select((c) => c.categoriesScreen.categoryGridColumns),
+    );
+    final isFilterActive =
+        widget.filterFavorites || widget.sortOption != CategorySortOption.defaultOrder;
+
+    return Column(
+      key: const ValueKey('categories_list_view'),
+      children: [
+        Container(
+          color: widget.headerBg,
+          child: SafeArea(
+            bottom: false,
+            child: SearchPillCard(
+              controller: widget.searchController,
+              focusNode: widget.searchFocusNode,
+              hintText: 'Search categories...',
+              isFilterActive: isFilterActive,
+              onChanged: (val) => widget.onSearchChanged(val.trim().toLowerCase()),
+              onClear: widget.onSearchCleared,
+              onFilterTap: widget.onFilterTap,
+            ),
+          ),
+        ),
+        Expanded(
+          child: categoriesAsync.when(
+            data: (categories) {
+              final displayList =
+                  _resolveDisplayList(categories, channelsMap, favoriteIds);
+
+              if (displayList.isEmpty) {
+                final isFav = widget.filterFavorites;
+                final isSearch = widget.searchQuery.isNotEmpty;
+                return _CategoriesEmptyState(
+                  icon: isFav ? Icons.star_border_rounded : Icons.category_outlined,
+                  message: isSearch
+                      ? 'No categories match "${widget.searchQuery}"'
+                      : isFav
+                          ? 'No categories contain favorite channels'
+                          : 'No categories available',
+                  actionLabel: isSearch
+                      ? 'Clear Search'
+                      : isFav
+                          ? 'Show All Categories'
+                          : 'Refresh',
+                  onAction: () {
+                    if (isSearch) {
+                      widget.searchController.clear();
+                    } else if (isFav) {
+                      widget.onClearFavoriteFilter();
+                    } else {
+                      ref.invalidate(playzCategoriesProvider);
+                    }
+                  },
+                );
+              }
+
+              final columns =
+                  _calculateCategoryColumnsForWidth(context, configuredColumns);
+              return RefreshIndicator(
+                color: Theme.of(context).colorScheme.primary,
+                onRefresh: () async {
+                  HapticFeedback.mediumImpact();
+                  await ref
+                      .read(catalogRepositoryProvider)
+                      .refreshM3uDirectly(force: true);
+                },
+                child: GridView.builder(
+                  key: const PageStorageKey('categories_grid_page_storage'),
+                  controller: widget.scrollController,
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 88),
+                  cacheExtent: 250.0,
+                  physics: const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: columns,
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
+                    childAspectRatio:
+                        _calculateCategoryAspectRatioForColumns(columns),
+                  ),
+                  itemCount: displayList.length,
+                  itemBuilder: (context, index) {
+                    final category = displayList[index];
+                    return _CategoryPillCard(
+                      key: ValueKey(category.id),
+                      category: category,
+                      channelCount: _channelCountFor(category, channelsMap),
+                      focusNode: widget.getFocusNode(category.id),
+                      iconProviderBuilder: widget.iconProviderBuilder,
+                      onTap: () => widget.onCategoryTapped(category),
+                    );
+                  },
+                ),
+              );
+            },
+            loading: () => _buildSkeleton(context, configuredColumns),
+            error: (err, _) => _CategoriesErrorState(
+              message: 'Failed to load categories',
+              onRetry: () => ref.invalidate(playzCategoriesProvider),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSkeleton(BuildContext context, int configuredColumns) {
+    final columns = _calculateCategoryColumnsForWidth(context, configuredColumns);
+
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 88),
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: columns,
+        crossAxisSpacing: 8,
+        mainAxisSpacing: 8,
+        childAspectRatio: _calculateCategoryAspectRatioForColumns(columns),
+      ),
+      itemCount: columns * 6,
+      itemBuilder: (context, index) {
+        return Container(
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Color(0xFF202226),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 70,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF222428),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: 45,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1D1F23),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ==========================================
+//         SCREEN 2: CHANNELS GRID
+// ==========================================
+class _CategoryChannelsPage extends ConsumerStatefulWidget {
+  final Category category;
+  final Color headerBg;
+  final TextEditingController searchController;
+  final FocusNode searchFocusNode;
+  final String searchQuery;
+  final bool filterFavorites;
+  final ChannelSortOption sortOption;
+  final ValueChanged<String> onSearchChanged;
+  final VoidCallback onSearchCleared;
+  final VoidCallback onFilterTap;
+  final VoidCallback onClearFavoriteFilter;
+  final VoidCallback onBack;
+  final VoidCallback onRefresh;
+
+  const _CategoryChannelsPage({
+    super.key,
+    required this.category,
+    required this.headerBg,
+    required this.searchController,
+    required this.searchFocusNode,
+    required this.searchQuery,
+    required this.filterFavorites,
+    required this.sortOption,
+    required this.onSearchChanged,
+    required this.onSearchCleared,
+    required this.onFilterTap,
+    required this.onClearFavoriteFilter,
+    required this.onBack,
+    required this.onRefresh,
+  });
+
+  @override
+  ConsumerState<_CategoryChannelsPage> createState() =>
+      _CategoryChannelsPageState();
+}
+
+class _CategoryChannelsPageState extends ConsumerState<_CategoryChannelsPage> {
+  final ScrollController _scrollController = ScrollController();
+
+  List<Channel>? _lastChannels;
+  Set<String>? _lastFavoriteIds;
+  String? _lastQuery;
+  bool? _lastFilterFavorites;
+  ChannelSortOption? _lastSortOption;
+  List<Channel> _memoizedDisplayList = const [];
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  List<Channel> _resolveDisplayList(
+    List<Channel> channels,
+    Set<String>? favoriteIds,
+  ) {
+    final effectiveFavs = widget.filterFavorites ? favoriteIds : null;
+    if (identical(_lastChannels, channels) &&
+        identical(_lastFavoriteIds, effectiveFavs) &&
+        _lastQuery == widget.searchQuery &&
+        _lastFilterFavorites == widget.filterFavorites &&
+        _lastSortOption == widget.sortOption) {
+      return _memoizedDisplayList;
+    }
+
+    var list = channels;
+    if (widget.searchQuery.isNotEmpty) {
+      list = list
+          .where((c) => c.name.toLowerCase().contains(widget.searchQuery))
+          .toList();
+    }
+    if (widget.filterFavorites && favoriteIds != null) {
+      list = list.where((c) => favoriteIds.contains(c.id)).toList();
+    }
+
+    if (widget.sortOption != ChannelSortOption.defaultOrder) {
+      if (identical(list, channels)) {
+        list = channels.toList();
+      }
+      final lower = {for (final c in list) c.id: c.name.toLowerCase()};
+      if (widget.sortOption == ChannelSortOption.nameAsc) {
+        list.sort((a, b) => lower[a.id]!.compareTo(lower[b.id]!));
+      } else {
+        list.sort((a, b) => lower[b.id]!.compareTo(lower[a.id]!));
+      }
+    }
+
+    _lastChannels = channels;
+    _lastFavoriteIds = effectiveFavs;
+    _lastQuery = widget.searchQuery;
+    _lastFilterFavorites = widget.filterFavorites;
+    _lastSortOption = widget.sortOption;
+    _memoizedDisplayList = list;
+    return list;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final category = widget.category;
+    final channelsAsync = ref.watch(playzCategoryChannelsProvider(category));
+    final favoriteIds =
+        widget.filterFavorites ? ref.watch(favoriteChannelIdsProvider) : null;
+    final cs = Theme.of(context).colorScheme;
+    final isFilterActive =
+        widget.filterFavorites || widget.sortOption != ChannelSortOption.defaultOrder;
+
+    return Column(
+      children: [
+        Container(
+          color: widget.headerBg,
+          child: SafeArea(
+            bottom: false,
+            child: SearchPillCard(
+              controller: widget.searchController,
+              focusNode: widget.searchFocusNode,
+              hintText: 'Search in ${category.name}...',
+              isFilterActive: isFilterActive,
+              onChanged: (val) => widget.onSearchChanged(val.trim().toLowerCase()),
+              onClear: widget.onSearchCleared,
+              onFilterTap: widget.onFilterTap,
+              leading: IconButton(
+                icon: Icon(Icons.arrow_back_rounded, color: cs.onSurface, size: 24),
+                tooltip: 'Back to Categories',
+                splashRadius: 20,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+                onPressed: widget.onBack,
+              ),
+            ),
+          ),
+        ),
+        Expanded(
+          child: channelsAsync.when(
+            data: (channels) {
+              final displayList = _resolveDisplayList(channels, favoriteIds);
+
+              if (displayList.isEmpty) {
+                return _CategoriesEmptyState(
+                  icon: widget.filterFavorites
+                      ? Icons.star_border_rounded
+                      : Icons.tv_off_rounded,
+                  message: widget.searchQuery.isNotEmpty
+                      ? 'No channels match "${widget.searchQuery}"'
+                      : widget.filterFavorites
+                          ? 'No favorite channels in ${category.name}'
+                          : 'No channels available in ${category.name}',
+                  actionLabel: widget.searchQuery.isNotEmpty
+                      ? 'Clear Search'
+                      : widget.filterFavorites
+                          ? 'Show All'
+                          : 'Retry',
+                  onAction: () {
+                    if (widget.searchQuery.isNotEmpty) {
+                      widget.searchController.clear();
+                    } else if (widget.filterFavorites) {
+                      widget.onClearFavoriteFilter();
+                    } else {
+                      widget.onRefresh();
+                    }
+                  },
+                );
+              }
+
+              return LayoutBuilder(
+                builder: (context, constraints) {
+                  final availableWidth =
+                      constraints.maxWidth - (_kCategoryGridEdgeInset * 2);
+                  final gridDelegate =
+                      _buildChannelGridDelegateForWidth(context, availableWidth);
+
+                  return RefreshIndicator(
+                    color: cs.primary,
+                    onRefresh: () async {
+                      HapticFeedback.mediumImpact();
+                      if (category.hasM3uUrl) {
+                        await ref
+                            .read(catalogRepositoryProvider)
+                            .refreshM3uCategoryIfDue(category, force: true);
+                      } else {
+                        ref.invalidate(playzCategoryChannelsProvider(category));
+                      }
+                    },
+                    child: GridView.builder(
+                      key: PageStorageKey('category_channels_${category.id}'),
+                      controller: _scrollController,
+                      padding: const EdgeInsets.fromLTRB(
+                        _kCategoryGridEdgeInset,
+                        8,
+                        _kCategoryGridEdgeInset,
+                        88,
+                      ),
+                      cacheExtent: 250.0,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      gridDelegate: gridDelegate,
+                      itemCount: displayList.length,
+                      itemBuilder: (context, index) {
+                        final ch = displayList[index];
+                        return RepaintBoundary(
+                          child: ChannelCard(
+                            key: ValueKey(ch.id),
+                            channel: ch,
+                            scope: displayList,
+                          ),
+                        );
+                      },
+                    ),
+                  );
+                },
+              );
+            },
+            loading: () => _buildSkeleton(context),
+            error: (err, _) => _CategoriesErrorState(
+              message: 'Failed to load channels for ${category.name}',
+              onRetry: widget.onRefresh,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSkeleton(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availableWidth =
+            constraints.maxWidth - (_kCategoryGridEdgeInset * 2);
+        final gridDelegate =
+            _buildChannelGridDelegateForWidth(context, availableWidth);
+
+        return GridView.builder(
+          padding: const EdgeInsets.fromLTRB(
+            _kCategoryGridEdgeInset,
+            8,
+            _kCategoryGridEdgeInset,
+            88,
+          ),
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: gridDelegate,
+          itemCount: 12,
+          itemBuilder: (context, index) => const _ChannelShimmerCard(),
+        );
+      },
+    );
+  }
+}
+
+// ==========================================
+//             HELPER WIDGETS
+// ==========================================
+class _CategoriesEmptyState extends StatelessWidget {
+  final IconData icon;
+  final String message;
+  final String actionLabel;
+  final VoidCallback onAction;
+
+  const _CategoriesEmptyState({
+    required this.icon,
+    required this.message,
+    required this.actionLabel,
+    required this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -1267,8 +1476,19 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
       ),
     );
   }
+}
 
-  Widget _buildErrorState(String message, VoidCallback onRetry) {
+class _CategoriesErrorState extends StatelessWidget {
+  final String message;
+  final VoidCallback onRetry;
+
+  const _CategoriesErrorState({
+    required this.message,
+    required this.onRetry,
+  });
+
+  @override
+  Widget build(BuildContext context) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -1310,33 +1530,137 @@ class _CategoriesScreenState extends ConsumerState<CategoriesScreen> {
 // ==========================================
 //    PILL CATEGORY CARD (2-COLUMN GRID)
 // ==========================================
-class _CategoryPillCard extends ConsumerWidget {
+class _CategoryPillCard extends ConsumerStatefulWidget {
   final Category category;
   final int? channelCount;
   final VoidCallback onTap;
   final FocusNode? focusNode;
+  final CategoryIconProviderBuilder? iconProviderBuilder;
 
   const _CategoryPillCard({
+    super.key,
     required this.category,
     this.channelCount,
     required this.onTap,
     this.focusNode,
+    this.iconProviderBuilder,
   });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final catConfig = ref.watch(uiConfigProvider).categoriesScreen;
-    final visuals = CategoryVisuals.resolve(category);
-    final count = channelCount;
+  ConsumerState<_CategoryPillCard> createState() => _CategoryPillCardState();
+}
+
+class _CategoryPillCardState extends ConsumerState<_CategoryPillCard> {
+  late Category _displayed;
+  Category? _pendingCategory;
+  String? _loadingUrl;
+  ImageStream? _pendingStream;
+  ImageStreamListener? _pendingListener;
+  ImageProvider? _readyImage;
+
+  @override
+  void initState() {
+    super.initState();
+    _displayed = widget.category;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _prepareIcon();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CategoryPillCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.category.name != widget.category.name ||
+        oldWidget.category.iconUrl != widget.category.iconUrl ||
+        oldWidget.iconProviderBuilder != widget.iconProviderBuilder) {
+      _prepareIcon();
+    }
+  }
+
+  void _stopListening() {
+    final listener = _pendingListener;
+    if (listener != null) _pendingStream?.removeListener(listener);
+    _pendingStream = null;
+    _pendingListener = null;
+    _loadingUrl = null;
+    _pendingCategory = null;
+  }
+
+  void _prepareIcon() {
+    final next = widget.category;
+    final url = next.iconUrl?.trim() ?? '';
+    if (url.isEmpty) {
+      _stopListening();
+      _displayed = next;
+      _readyImage = null;
+      return;
+    }
+    if (_readyImage != null && (_displayed.iconUrl?.trim() ?? '') == url) {
+      _stopListening();
+      _displayed = next;
+      return;
+    }
+    if (_loadingUrl == url && _pendingStream != null) {
+      _pendingCategory = next;
+      return;
+    }
+
+    _stopListening();
+    _loadingUrl = url;
+    _pendingCategory = next;
+
+    final image = widget.iconProviderBuilder?.call(url) ??
+        ResizeImage(CachedNetworkImageProvider(url), width: 80, height: 80);
+    final stream = image.resolve(createLocalImageConfiguration(context));
+    final listener = ImageStreamListener(
+      (info, synchronous) {
+        info.dispose();
+        final committed = _pendingCategory ?? next;
+        _stopListening();
+        void commit() {
+          _displayed = committed;
+          _readyImage = image;
+        }
+        if (synchronous) {
+          commit();
+        } else if (mounted) {
+          setState(commit);
+        }
+      },
+      onError: (Object error, StackTrace? stack) {
+        _stopListening();
+      },
+    );
+    _pendingStream = stream;
+    _pendingListener = listener;
+    stream.addListener(listener);
+  }
+
+  @override
+  void dispose() {
+    _stopListening();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final category = _displayed;
+    final catConfig = ref.watch(
+      uiConfigProvider.select((c) => c.categoriesScreen),
+    );
+    final hasIconUrl = category.iconUrl?.trim().isNotEmpty ?? false;
+    final visuals = hasIconUrl ? null : CategoryVisuals.resolve(category);
+    final count = widget.channelCount;
     final countText = (count != null && count > 0)
         ? '$count ${count == 1 ? 'channel' : 'channels'}'
         : null;
 
-
-
     return TvFocusable(
-      focusNode: focusNode,
-      onTap: onTap,
+      focusNode: widget.focusNode,
+      onTap: widget.onTap,
       borderRadius: BorderRadius.circular(10),
       focusedScale: 1.03,
       semanticLabel: countText != null
@@ -1345,7 +1669,6 @@ class _CategoryPillCard extends ConsumerWidget {
       child: Container(
         decoration: BoxDecoration(
           color: Theme.of(context).cardColor,
-
           borderRadius: BorderRadius.circular(10),
         ),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -1354,7 +1677,7 @@ class _CategoryPillCard extends ConsumerWidget {
             // Avatar plate (40x40)
             if (catConfig.showCategoryEmblems) ...[
               RepaintBoundary(
-                child: _buildAvatar(visuals),
+                child: _buildAvatar(context, visuals, hasIconUrl),
               ),
               const SizedBox(width: 10),
             ],
@@ -1412,19 +1735,29 @@ class _CategoryPillCard extends ConsumerWidget {
     );
   }
 
-  Widget _buildAvatar(CategoryVisuals visuals) {
-    final hasIconUrl = category.iconUrl != null && category.iconUrl!.isNotEmpty;
+  Widget _buildAvatar(
+    BuildContext context,
+    CategoryVisuals? visuals,
+    bool hasIconUrl,
+  ) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final placeholderColor = isDark
+        ? const Color(0xFF202226)
+        : Theme.of(context).colorScheme.surfaceContainerHighest;
 
     return Container(
       width: 40,
       height: 40,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: visuals.gradientColors,
-        ),
+        color: hasIconUrl ? placeholderColor : null,
+        gradient: (!hasIconUrl && visuals != null)
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: visuals.gradientColors,
+              )
+            : null,
         border: Border.all(
           color: const Color(0x24FFFFFF),
           width: 1.0,
@@ -1438,17 +1771,18 @@ class _CategoryPillCard extends ConsumerWidget {
         ],
       ),
       clipBehavior: Clip.antiAlias,
-      child: hasIconUrl
-          ? CachedNetworkImage(
-              imageUrl: category.iconUrl!,
+      child: _readyImage != null
+          ? Image(
+              image: _readyImage!,
               fit: BoxFit.cover,
-              memCacheWidth: 80,
-              memCacheHeight: 80,
-              fadeInDuration: const Duration(milliseconds: 150),
-              placeholder: (context, url) => _buildFallbackVisual(visuals),
-              errorWidget: (context, url, error) => _buildFallbackVisual(visuals),
+              gaplessPlayback: true,
+              errorBuilder: (_, _, _) => const SizedBox.expand(),
             )
-          : _buildFallbackVisual(visuals),
+          : hasIconUrl
+              ? const SizedBox.expand(
+                  key: ValueKey('category_icon_neutral_placeholder'),
+                )
+              : _buildFallbackVisual(visuals!),
     );
   }
 

@@ -2,6 +2,7 @@ import type { PresenceAggregator } from "./presence_do";
 
 export interface WorkerEnv {
   SUPABASE_URL: string;
+  WORKER_CACHE_ENABLED?: string;
   ROUTING_MODE: string; // "blue" | "green" | "canary"
   CANARY_PERCENT: string;
   FLUSH_INTERVAL_MS: string;

@@ -125,6 +125,12 @@ class CategoryM3uSyncService {
     String url, {
     required bool force,
   }) async {
+    final wasStored = _cache.getLocalCategories().any((c) => c.id == category.id);
+    bool isCurrent() {
+      final current = _cache.getLocalCategories().where((c) => c.id == category.id).firstOrNull;
+      return current == null ? !wasStored : current.active && current.effectiveM3uUrl == url;
+    }
+    if (!isCurrent()) return false;
     final prevMeta = _cache.getCategoryM3uMeta(category.id);
     final cachedChannels = _cache.getCategoryM3uChannels(category.id);
     final urlChanged = prevMeta == null || prevMeta.m3uUrl != url;
@@ -167,6 +173,7 @@ class CategoryM3uSyncService {
         );
       }
 
+      if (!isCurrent()) return false;
       final syncedAt = _now();
 
       if (response.statusCode == 304) {
@@ -209,7 +216,7 @@ class CategoryM3uSyncService {
       }
 
       final parsed = await parseCategoryM3uInBackground(rawBody, category.id);
-      if (parsed.isEmpty) {
+      if (parsed.isEmpty || !isCurrent()) {
         return false;
       }
 

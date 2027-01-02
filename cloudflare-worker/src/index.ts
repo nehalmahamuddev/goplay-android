@@ -2,6 +2,7 @@ import { PresenceAggregator } from "./presence_do";
 import {
   buildSupabaseForwardHeaders,
   handleCachedCategoryM3u,
+  handleUncachedCategoryM3u,
   handleCachedRestGet,
   handleCachedTrendingRpc,
   purgeCacheScope,
@@ -40,6 +41,7 @@ async function proxyToSupabaseDirect(request: Request, env: WorkerEnv, modeLabel
     method: request.method,
     headers: forwardHeaders,
     redirect: "manual",
+    ...(env.WORKER_CACHE_ENABLED !== "true" ? { cache: "no-store" as const } : {}),
   };
   if (request.method !== "GET" && request.method !== "HEAD") {
     init.body = request.body;
@@ -47,6 +49,7 @@ async function proxyToSupabaseDirect(request: Request, env: WorkerEnv, modeLabel
 
   const upstreamResp = await fetch(upstreamUrl.toString(), init);
   const outHeaders = new Headers(upstreamResp.headers);
+  if (env.WORKER_CACHE_ENABLED !== "true") outHeaders.set("Cache-Control", "no-store");
   outHeaders.set("X-GoPlay-Mode", modeLabel);
   outHeaders.set("X-GoPlay-Cache", "PASS-THROUGH");
   applyCorsHeaders(outHeaders, request);
@@ -102,6 +105,9 @@ export default {
         // Default to "all" if body is empty
       }
 
+      if (env.WORKER_CACHE_ENABLED !== "true") {
+        return jsonResponse({ ok: true, cache_disabled: true }, request);
+      }
       const result = await purgeCacheScope(env, scope, categoryId);
       console.log(JSON.stringify({ event: "cache_purged", ...result }));
       return jsonResponse({ ok: true, ...result }, request);
@@ -149,7 +155,9 @@ export default {
       if (!categoryId) {
         return jsonResponse({ error: "Missing categoryId" }, request, 400);
       }
-      return handleCachedCategoryM3u(request, env, ctx, categoryId);
+      return env.WORKER_CACHE_ENABLED === "true"
+        ? handleCachedCategoryM3u(request, env, ctx, categoryId)
+        : handleUncachedCategoryM3u(request, env, categoryId);
     }
 
     // ─── Blue-Green Decision for Supabase Reverse Proxy Routes ──
@@ -214,12 +222,12 @@ export default {
     }
 
     // ─── Green: Edge-Cached Dynamic Trending RPC ────────────────
-    if (pathname === "/rest/v1/rpc/get_trending_channels" && request.method === "POST") {
+    if (env.WORKER_CACHE_ENABLED === "true" && pathname === "/rest/v1/rpc/get_trending_channels" && request.method === "POST") {
       return handleCachedTrendingRpc(request, env, ctx);
     }
 
     // ─── Green: Edge Cache API + KV Double-Layer for Read-Heavy Tables ───
-    if (request.method === "GET") {
+    if (env.WORKER_CACHE_ENABLED === "true" && request.method === "GET") {
       // Admin dashboard requests carrying x-admin-token bypass public edge cache for instant write-after-read visibility
       const isAdminBypass = Boolean(request.headers.get("x-admin-token"));
       if (!isAdminBypass) {

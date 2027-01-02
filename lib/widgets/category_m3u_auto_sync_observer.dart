@@ -82,10 +82,25 @@ class _CategoryM3uAutoSyncObserverState
 
   Future<void> _onAppResumed() async {
     await Future.wait([
-      _pollM3u(),
       _pollEvents(),
+      _syncOnResume(),
     ]);
-    await _checkCategoryVersions(cooldown: widget.resumeVersionCooldown);
+  }
+
+  Future<void> _syncOnResume() async {
+    if (!mounted) return;
+    try {
+      final repo = ref.read(catalogRepositoryProvider);
+      final changed = await repo.checkForCategoryChangesIfDue(
+        cooldown: widget.resumeVersionCooldown,
+        m3uMinInterval: const Duration(seconds: 15),
+      );
+      if (!changed && mounted) {
+        await _pollM3u();
+      }
+    } catch (e) {
+      debugPrint('CategoryM3uAutoSyncObserver: resume sync failed: $e');
+    }
   }
 
   Future<void> _pollEvents() async {
@@ -121,10 +136,8 @@ class _CategoryM3uAutoSyncObserverState
     if (!mounted) return;
     try {
       final repo = ref.read(catalogRepositoryProvider);
-      if (forceM3uIfUnchanged) {
-        await repo.refreshM3uDirectly(force: true);
-      }
-      await repo.checkForCategoryChangesIfDue(cooldown: cooldown);
+      final changed = await repo.checkForCategoryChangesIfDue(cooldown: cooldown);
+      if (forceM3uIfUnchanged && !changed) await _pollM3u();
     } catch (e) {
       debugPrint('CategoryM3uAutoSyncObserver: version check failed: $e');
     }

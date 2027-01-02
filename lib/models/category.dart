@@ -101,4 +101,38 @@ class Category {
       active: active ?? this.active,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is Category &&
+        other.id == id &&
+        other.name == name &&
+        other.icon == icon &&
+        other.iconUrl == iconUrl &&
+        other.type == type &&
+        other.playzEndpoint == playzEndpoint &&
+        other.m3uUrl == m3uUrl &&
+        other.xorKey == xorKey &&
+        other.hasHeader == hasHeader &&
+        other.hasVpnDetection == hasVpnDetection &&
+        other.sortOrder == sortOrder &&
+        other.active == active;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        name,
+        icon,
+        iconUrl,
+        type,
+        playzEndpoint,
+        m3uUrl,
+        xorKey,
+        hasHeader,
+        hasVpnDetection,
+        sortOrder,
+        active,
+      );
 }

@@ -12,6 +12,7 @@
   "vars": {
     "SUPABASE_URL": "https://hqmhuvsjlykrdusfkmeg.supabase.co",
     "ROUTING_MODE": "green",
+    "WORKER_CACHE_ENABLED": "false",
     "CANARY_PERCENT": "100",
     "FLUSH_INTERVAL_MS": "180000",
     "FLUSH_MAX_BATCH": "200",

@@ -148,8 +148,13 @@ class PlayzSelectedCategoryNotifier extends Notifier<Category?> {
 final playzCategoryChannelsProvider =
     FutureProvider.family<List<Channel>, Category>((ref, category) async {
   if (!category.active) return const [];
+  final repository = ref.watch(catalogRepositoryProvider);
+  if (category.isDirectM3u) {
+    ref.watch(catalogRevisionsProvider.select((r) => r.categories));
+    return repository.loadCategoryChannels(category);
+  }
   final liveCatalog = await ref.watch(channelsProvider.future);
-  return ref.watch(catalogRepositoryProvider).loadCategoryChannels(
+  return repository.loadCategoryChannels(
         category,
         liveCatalog: liveCatalog,
       );

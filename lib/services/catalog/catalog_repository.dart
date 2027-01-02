@@ -637,19 +637,11 @@ class CatalogRepository {
         final remoteChannels = results[0] as List<Channel>;
         final remoteCategories = results[1] as List<Category>;
 
-        // Clean up any DB channels belonging to active Direct M3U categories
-        final m3uCategoryKeys = <String>{};
-        for (final cat in remoteCategories.where((c) => c.active && c.isDirectM3u)) {
-          final idKey = cat.id.trim().toLowerCase();
-          final nameKey = cat.name.trim().toLowerCase();
-          if (idKey.isNotEmpty) m3uCategoryKeys.add(idKey);
-          if (nameKey.isNotEmpty) m3uCategoryKeys.add(nameKey);
-        }
-
-        final filteredChannels = remoteChannels.where((ch) {
-          final chCat = (ch.category ?? '').trim().toLowerCase();
-          return !m3uCategoryKeys.contains(chCat);
-        }).toList(growable: false);
+        final prevChannels = _store.getLocalChannels();
+        final filteredChannels = _filterNonM3uChannels(
+          remoteChannels,
+          remoteCategories,
+        );
 
         await _store.saveLocalChannels(filteredChannels);
         await _store.saveLocalCategories(remoteCategories);
@@ -657,11 +649,11 @@ class CatalogRepository {
           await _store.saveLocalChannelsVersion(remoteChannelsVer);
         }
 
-        await _m3uSync.reconcileCategories(remoteCategories);
-        changedSections.addAll([
-          CatalogSection.channels,
-          CatalogSection.categories,
-        ]);
+        final m3uChanged = await _m3uSync.reconcileCategories(remoteCategories);
+        changedSections.add(CatalogSection.categories);
+        if (m3uChanged || _channelsListChanged(prevChannels, filteredChannels)) {
+          changedSections.add(CatalogSection.channels);
+        }
       } else {
         final m3uChanged = await _m3uSync.syncAllActiveCategories(
           force: forceM3uRefresh,
@@ -781,6 +773,7 @@ class CatalogRepository {
   /// while backgrounded.
   Future<bool> checkForCategoryChangesIfDue({
     Duration cooldown = const Duration(minutes: 2),
+    Duration? m3uMinInterval,
   }) async {
     final now = _now();
     if (_lastCategoryVersionCheckAt != null &&
@@ -803,21 +796,69 @@ class CatalogRepository {
         ]);
         final remoteCategories = results[0] as List<Category>;
         final remoteChannels = results[1] as List<Channel>;
+        final prevChannels = _store.getLocalChannels();
+        final filteredChannels = _filterNonM3uChannels(
+          remoteChannels,
+          remoteCategories,
+        );
 
         await _store.saveLocalCategories(remoteCategories);
-        await _store.saveLocalChannels(remoteChannels);
+        await _store.saveLocalChannels(filteredChannels);
         await _store.saveLocalChannelsVersion(remoteChannelsVer);
 
-        await _m3uSync.reconcileCategories(remoteCategories);
-        _notify({CatalogSection.channels, CatalogSection.categories});
+        final m3uChanged = await _m3uSync.reconcileCategories(remoteCategories);
+        final sections = <CatalogSection>{CatalogSection.categories};
+        if (m3uChanged || _channelsListChanged(prevChannels, filteredChannels)) {
+          sections.add(CatalogSection.channels);
+        }
+        _notify(sections);
         return true;
       }
 
-      return await refreshM3uDirectly();
+      return await refreshM3uDirectly(minInterval: m3uMinInterval);
     } catch (e) {
       debugPrint('CatalogRepository: Category change check failed: $e');
       return false;
     }
+  }
+
+  List<Channel> _filterNonM3uChannels(
+    List<Channel> remoteChannels,
+    List<Category> remoteCategories,
+  ) {
+    final m3uCategoryKeys = <String>{};
+    for (final cat in remoteCategories.where((c) => c.active && c.isDirectM3u)) {
+      final idKey = cat.id.trim().toLowerCase();
+      final nameKey = cat.name.trim().toLowerCase();
+      if (idKey.isNotEmpty) m3uCategoryKeys.add(idKey);
+      if (nameKey.isNotEmpty) m3uCategoryKeys.add(nameKey);
+    }
+
+    if (m3uCategoryKeys.isEmpty) {
+      return remoteChannels;
+    }
+
+    return remoteChannels.where((ch) {
+      final chCat = (ch.category ?? '').trim().toLowerCase();
+      return !m3uCategoryKeys.contains(chCat);
+    }).toList(growable: false);
+  }
+
+  bool _channelsListChanged(List<Channel> prev, List<Channel> next) {
+    if (prev.length != next.length) return true;
+    for (var i = 0; i < prev.length; i++) {
+      final a = prev[i];
+      final b = next[i];
+      if (a.id != b.id ||
+          a.name != b.name ||
+          a.streamUrl != b.streamUrl ||
+          a.category != b.category ||
+          a.isLive != b.isLive ||
+          a.logo != b.logo) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool _hasExpiredTokenizedStreams(
